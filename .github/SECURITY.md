@@ -4,7 +4,7 @@ Please report security vulnerabilities in CodeWrench privately. Do not open a pu
 request for them.
 
 - Preferred: use GitHub's private reporting, **Security → Report a vulnerability**, on
-  [github.com/Savage-Digital-Solutions/codewrench](https://github.com/Savage-Digital-Solutions/codewrench/security/advisories/new).
+  [github.com/savagedigitalsolutions/codewrench](https://github.com/savagedigitalsolutions/codewrench/security/advisories/new).
 - Otherwise email [support@savagesolutions.io](mailto:support@savagesolutions.io) with "CodeWrench
   security" in the subject.
 

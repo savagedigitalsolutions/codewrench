@@ -22,6 +22,8 @@
         "mobile-native-client.ts",
         "preview-upgrade-smoke.mjs",
         "setup-worktree.ts",
+        "smoke-cli-archive.ts",
+        "windows-cross/prefetch-electron.cjs",
         "tidy-threads-apply.mjs",
         "tidy-threads-report.mjs",
       ],
