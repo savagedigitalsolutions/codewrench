@@ -1,0 +1,378 @@
+/* Character avatars (AgentCharacter.tsx). Transforms and opacity only; every animation follows
+   --visible-animation-state, which pauses it off screen, in a hidden tab and with reduced motion. */
+[data-wb-character] > svg {
+  overflow: visible;
+}
+[data-wb-character]
+  :is(
+    [data-wbc="bob"],
+    [data-wbc="shadow"],
+    [data-wbc="blink"],
+    [data-wbc="wander"],
+    [data-wbc="eyeglow"],
+    [data-wbc="glint"],
+    [data-wbc="rec"],
+    [data-wbc="led"],
+    [data-wbc="led2"],
+    [data-wbc="led3"],
+    [data-wbc="sig"],
+    [data-wbc="sig2"],
+    [data-wbc="talk"],
+    [data-wbc="spin"],
+    [data-wbc^="ripple"],
+    [data-wbc="halo"],
+    [data-wbc="beacon"],
+    [data-wbc="bar"]
+  ) {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation-play-state: var(--visible-animation-state, paused);
+}
+[data-wb-character] [data-wbc="body"] {
+  transition: opacity 0.35s ease;
+}
+[data-wb-character] [data-wbc="pose"] {
+  transition: transform 0.35s cubic-bezier(0.3, 0.7, 0.4, 1);
+}
+[data-wb-character] [data-wbc="badge"] {
+  stroke: var(--card, var(--background));
+  stroke-width: 3.5;
+}
+
+/* Idle: a slow bob, blinking eyes that wander, a breathing glow. */
+[data-wb-character] [data-wbc="bob"] {
+  animation: wbc-bob 4.6s ease-in-out infinite;
+}
+[data-wb-character] [data-wbc="shadow"] {
+  animation: wbc-shadow 4.6s ease-in-out infinite;
+}
+[data-wb-character] [data-wbc="blink"] {
+  animation: wbc-blink 5.6s infinite;
+}
+[data-wb-character] [data-wbc="wander"] {
+  animation: wbc-wander 12s ease-in-out infinite;
+}
+[data-wb-character] [data-wbc="eyeglow"] {
+  animation: wbc-breathe 4.6s ease-in-out infinite;
+}
+[data-wb-character] :is([data-wbc="glint"]) {
+  animation: wbc-flicker 3.2s ease-in-out infinite;
+}
+[data-wb-character] [data-wbc="rec"] {
+  animation: wbc-rec 1.8s steps(1) infinite;
+}
+[data-wb-character] :is([data-wbc="led"], [data-wbc="led2"], [data-wbc="led3"]) {
+  animation: wbc-led 2.4s steps(1) infinite;
+}
+[data-wb-character] [data-wbc="led2"] {
+  animation-delay: 0.8s;
+}
+[data-wb-character] [data-wbc="led3"] {
+  animation-delay: 1.6s;
+}
+[data-wb-character] :is([data-wbc="sig"], [data-wbc="sig2"]) {
+  animation: wbc-sig 2.4s ease-out infinite;
+}
+[data-wb-character] [data-wbc="sig2"] {
+  animation-delay: 0.35s;
+}
+
+/* Working: head down, eyes scanning, one orbiting ring in the department colour. */
+[data-wb-character][data-state="working"] [data-wbc="pose"] {
+  transform: translate(0, 2.4px);
+}
+[data-wb-character][data-state="working"] [data-wbc="wander"] {
+  animation: wbc-scan 1.7s ease-in-out infinite;
+}
+[data-wb-character] [data-wbc="track"],
+[data-wb-character] [data-wbc="arc"] {
+  fill: none;
+  stroke: var(--wbc-c1);
+  stroke-width: 3.4;
+}
+[data-wb-character] [data-wbc="track"] {
+  opacity: 0.16;
+}
+[data-wb-character] [data-wbc="arc"] {
+  stroke-linecap: round;
+}
+[data-wb-character] [data-wbc="spin"] {
+  animation: wbc-spin 2.4s linear infinite;
+}
+
+/* Thinking: eyes up and to the side, a pulse. */
+[data-wb-character][data-state="thinking"] [data-wbc="pose"] {
+  transform: translate(3.2px, -3.6px);
+}
+[data-wb-character][data-state="thinking"] [data-wbc="wander"] {
+  animation: none;
+}
+[data-wb-character] [data-wbc^="ripple"] {
+  fill: none;
+  stroke: var(--wbc-c1);
+  stroke-width: 3;
+  opacity: 0;
+  animation: wbc-ripple 2s cubic-bezier(0.2, 0.6, 0.35, 1) infinite;
+}
+[data-wb-character] [data-wbc="ripple2"] {
+  animation-delay: 1s;
+}
+
+/* Speaking on a Director call: talking mouth and a voice waveform. */
+[data-wb-character] [data-wbc="talk"] {
+  animation: wbc-talk 0.95s ease-in-out infinite;
+}
+[data-wb-character] [data-wbc="bar"] {
+  animation: wbc-bar 0.9s ease-in-out infinite;
+}
+
+/* Needs you: a hop and a soft amber beacon. */
+[data-wb-character][data-state="needsYou"] [data-wbc="wander"] {
+  animation: none;
+}
+[data-wb-character][data-state="needsYou"] [data-wbc="bob"] {
+  animation: wbc-hop 2.4s ease-in-out infinite;
+}
+[data-wb-character][data-state="needsYou"] [data-wbc="shadow"] {
+  animation: none;
+}
+[data-wb-character] [data-wbc="halo"] {
+  fill: none;
+  stroke: #f5a524;
+  stroke-width: 3;
+  opacity: 0.45;
+  animation: wbc-halo 2.2s ease-in-out infinite;
+}
+[data-wb-character] [data-wbc="beacon"] {
+  fill: #f5a524;
+  opacity: 0;
+  animation: wbc-beacon 2s ease-out infinite;
+}
+
+/* Blocked or out of quota: grey, still, sleepy eyes and a clock. */
+[data-wb-character][data-state="blocked"] [data-wbc="body"] {
+  filter: grayscale(1) contrast(0.9);
+  opacity: 0.5;
+}
+[data-wb-character][data-state="blocked"] [data-wbc="body"] * {
+  animation: none;
+}
+[data-wb-character][data-state="blocked"] [data-wbc="pose"] {
+  transform: translate(0, 3px);
+}
+[data-wb-character][data-state="blocked"] [data-wbc="blink"] {
+  transform: scaleY(0.42);
+}
+
+/* Reduced motion: every state is a still frame that still reads. */
+@media (prefers-reduced-motion: reduce) {
+  [data-wb-character] * {
+    animation: none !important;
+    transition: none !important;
+  }
+  [data-wb-character] [data-wbc^="ripple"] {
+    opacity: 0.5;
+  }
+  [data-wb-character] [data-wbc="ripple2"] {
+    opacity: 0.22;
+    transform: scale(1.16);
+  }
+  [data-wb-character] [data-wbc="halo"] {
+    opacity: 0.55;
+  }
+  [data-wb-character] [data-wbc="talk"] {
+    transform: scaleY(0.75);
+  }
+  [data-wb-character] [data-wbc="bar"] {
+    transform: scaleY(0.7);
+  }
+}
+
+@keyframes wbc-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes wbc-bob {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-1.8px);
+  }
+}
+@keyframes wbc-shadow {
+  0%,
+  100% {
+    transform: scaleX(1);
+    opacity: 1;
+  }
+  50% {
+    transform: scaleX(0.9);
+    opacity: 0.7;
+  }
+}
+@keyframes wbc-blink {
+  0%,
+  92%,
+  100% {
+    transform: scaleY(1);
+  }
+  94.5% {
+    transform: scaleY(0.08);
+  }
+  97% {
+    transform: scaleY(1);
+  }
+}
+@keyframes wbc-wander {
+  0%,
+  10% {
+    transform: translate(0, 0);
+  }
+  16%,
+  32% {
+    transform: translate(3.2px, -0.6px);
+  }
+  38%,
+  54% {
+    transform: translate(-3px, 0.8px);
+  }
+  60%,
+  76% {
+    transform: translate(0.8px, 1.8px);
+  }
+  82%,
+  100% {
+    transform: translate(0, 0);
+  }
+}
+@keyframes wbc-scan {
+  0%,
+  100% {
+    transform: translateX(-2.6px);
+  }
+  50% {
+    transform: translateX(2.6px);
+  }
+}
+@keyframes wbc-talk {
+  0%,
+  100% {
+    transform: scaleY(0.3);
+  }
+  22% {
+    transform: scaleY(1);
+  }
+  45% {
+    transform: scaleY(0.5);
+  }
+  70% {
+    transform: scaleY(0.9);
+  }
+}
+@keyframes wbc-hop {
+  0%,
+  58%,
+  100% {
+    transform: translateY(0);
+  }
+  68% {
+    transform: translateY(-3.6px);
+  }
+  78% {
+    transform: translateY(0);
+  }
+  86% {
+    transform: translateY(-1.2px);
+  }
+  92% {
+    transform: translateY(0);
+  }
+}
+@keyframes wbc-breathe {
+  0%,
+  100% {
+    opacity: 0.4;
+  }
+  50% {
+    opacity: 0.75;
+  }
+}
+@keyframes wbc-flicker {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+@keyframes wbc-led {
+  0% {
+    opacity: 1;
+  }
+  33% {
+    opacity: 0.25;
+  }
+}
+@keyframes wbc-rec {
+  0% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.2;
+  }
+}
+@keyframes wbc-sig {
+  0% {
+    opacity: 0;
+  }
+  25% {
+    opacity: 1;
+  }
+  70%,
+  100% {
+    opacity: 0;
+  }
+}
+@keyframes wbc-ripple {
+  0% {
+    transform: scale(0.96);
+    opacity: 0.75;
+  }
+  100% {
+    transform: scale(1.3);
+    opacity: 0;
+  }
+}
+@keyframes wbc-halo {
+  0%,
+  100% {
+    opacity: 0.2;
+  }
+  50% {
+    opacity: 0.75;
+  }
+}
+@keyframes wbc-beacon {
+  0% {
+    transform: scale(1);
+    opacity: 0.6;
+  }
+  75%,
+  100% {
+    transform: scale(2.4);
+    opacity: 0;
+  }
+}
+@keyframes wbc-bar {
+  0%,
+  100% {
+    transform: scaleY(0.3);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}

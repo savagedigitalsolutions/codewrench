@@ -1,0 +1,166 @@
+[
+  {
+    "segmentId": "0",
+    "revision": 1,
+    "text": "A",
+    "startMs": 0,
+    "endMs": 1000,
+    "expected": "A"
+  },
+  {
+    "segmentId": "0",
+    "revision": 2,
+    "text": "B",
+    "startMs": 5000,
+    "endMs": 6000,
+    "expected": "A B",
+    "pause": true
+  },
+  {
+    "segmentId": "0",
+    "revision": 3,
+    "text": "A",
+    "startMs": 0,
+    "endMs": 1000,
+    "expected": "A B"
+  },
+  {
+    "segmentId": "0",
+    "revision": 4,
+    "text": "ambiguous tail",
+    "startMs": 5500,
+    "endMs": 7000,
+    "expected": "A B"
+  },
+  {
+    "segmentId": "0",
+    "revision": 5,
+    "text": "A B",
+    "startMs": 0,
+    "endMs": 6000,
+    "final": true,
+    "expected": "A B"
+  },
+  {
+    "segmentId": "1",
+    "revision": 1,
+    "text": "Keep this.",
+    "pause": true,
+    "expected": "A B Keep this."
+  },
+  {
+    "segmentId": "1",
+    "revision": 2,
+    "text": "Continue",
+    "expected": "A B Keep this. Continue"
+  },
+  {
+    "segmentId": "1",
+    "revision": 3,
+    "text": "Keep this. Continue now.",
+    "startMs": 0,
+    "endMs": 3000,
+    "expected": "A B Keep this. Continue now."
+  },
+  {
+    "segmentId": "1",
+    "revision": 4,
+    "text": "Keep this. Continue now.",
+    "startMs": 0,
+    "endMs": 3000,
+    "final": true,
+    "expected": "A B Keep this. Continue now."
+  },
+  {
+    "segmentId": "2",
+    "revision": 1,
+    "text": "Yes.",
+    "startMs": 0,
+    "endMs": 1000,
+    "expected": "A B Keep this. Continue now. Yes."
+  },
+  {
+    "segmentId": "2",
+    "revision": 2,
+    "text": "Yes.",
+    "startMs": 2000,
+    "endMs": 3000,
+    "pause": true,
+    "expected": "A B Keep this. Continue now. Yes. Yes."
+  },
+  {
+    "segmentId": "2",
+    "revision": 3,
+    "text": "Yes.",
+    "startMs": 2000,
+    "endMs": 3000,
+    "final": true,
+    "expected": "A B Keep this. Continue now. Yes. Yes."
+  },
+  {
+    "segmentId": "3",
+    "revision": 1,
+    "text": "A long current hypothesis",
+    "startMs": 0,
+    "endMs": 4000,
+    "expected": "A B Keep this. Continue now. Yes. Yes. A long current hypothesis"
+  },
+  {
+    "segmentId": "3",
+    "revision": 2,
+    "text": "Short.",
+    "startMs": 100,
+    "endMs": 2000,
+    "pause": true,
+    "expected": "A B Keep this. Continue now. Yes. Yes. Short."
+  },
+  {
+    "segmentId": "3",
+    "revision": 3,
+    "text": "ambiguous",
+    "startMs": 500,
+    "endMs": 1500,
+    "expected": "A B Keep this. Continue now. Yes. Yes. Short."
+  },
+  {
+    "segmentId": "3",
+    "revision": 4,
+    "text": "Truncated",
+    "startMs": 100,
+    "endMs": 1000,
+    "expected": "A B Keep this. Continue now. Yes. Yes. Short."
+  },
+  {
+    "segmentId": "3",
+    "revision": 5,
+    "text": "Short. Next.",
+    "startMs": 100,
+    "endMs": 3000,
+    "final": true,
+    "expected": "A B Keep this. Continue now. Yes. Yes. Short. Next."
+  },
+  {
+    "segmentId": "4",
+    "revision": 1,
+    "text": "Sealed.",
+    "startMs": 0,
+    "endMs": 1000,
+    "pause": true,
+    "expected": "A B Keep this. Continue now. Yes. Yes. Short. Next. Sealed."
+  },
+  {
+    "segmentId": "4",
+    "revision": 2,
+    "text": "Sealed corrected.",
+    "startMs": 0,
+    "endMs": 1000,
+    "expected": "A B Keep this. Continue now. Yes. Yes. Short. Next. Sealed corrected."
+  },
+  {
+    "segmentId": "4",
+    "revision": 3,
+    "text": "Continue.",
+    "final": true,
+    "expected": "A B Keep this. Continue now. Yes. Yes. Short. Next. Sealed corrected. Continue."
+  }
+]

@@ -1,0 +1,65 @@
+# One agent's computer: a 1280x800 desktop (TigerVNC + openbox), Chromium with a profile that
+# persists in the agent's home, LibreOffice, and computerd, which serves actions, screenshots,
+# the browser's DevTools pipe and the VNC stream on one unix socket in /run/computer.
+#
+# Runs under rootless podman as user `agents` (see docs/operations/agent-computers.md):
+#   --read-only --tmpfs /tmp --cap-drop=all --security-opt=no-new-privileges --network=pasta
+#   --userns=keep-id:uid=1000,gid=1000 -v <home>:/home/agent -v <run dir>:/run/computer
+# Nothing in the image listens on TCP.
+
+FROM docker.io/library/node:24-trixie-slim AS node
+
+FROM docker.io/library/debian:trixie-slim
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    TZ=UTC
+
+# Debian's chromium is a real package; Ubuntu's is a snap that cannot run in a container.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      chromium \
+      fonts-dejavu-core \
+      fonts-liberation \
+      fonts-noto-color-emoji \
+      fonts-noto-core \
+      imagemagick \
+      libreoffice-calc \
+      libreoffice-impress \
+      libreoffice-writer \
+      openbox \
+      procps \
+      tigervnc-standalone-server \
+      tzdata \
+      x11-utils \
+      xdotool \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+
+# Saved passwords and autofill stay off: sign-ins live in cookies, and passwords come only
+# from the CodeWrench vault, filled by the server, never readable from the browser.
+COPY chromium-policy.json /etc/chromium/policies/managed/codewrench.json
+
+# uid 1000 is mapped to the host user `agents` with --userns=keep-id, so home files on the
+# host belong to agents and stay in its 0700 folders.
+RUN groupadd --gid 1000 agent \
+ && useradd --uid 1000 --gid 1000 --home-dir /home/agent --no-create-home --shell /usr/sbin/nologin agent \
+ && mkdir -p /home/agent /run/computer \
+ && chown agent:agent /home/agent /run/computer
+
+COPY computerd/ /opt/computerd/
+
+USER agent
+WORKDIR /home/agent
+ENV HOME=/home/agent \
+    COMPUTERD_SOCKET=/run/computer/computerd.sock \
+    COMPUTER_WIDTH=1280 \
+    COMPUTER_HEIGHT=800
+
+ENTRYPOINT ["node", "/opt/computerd/main.ts"]
+
+LABEL org.opencontainers.image.title="CodeWrench agent computer" \
+      org.opencontainers.image.source="https://github.com/savagedigitalsolutions/codewrench"

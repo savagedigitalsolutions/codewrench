@@ -1,0 +1,106 @@
+{
+  "comment": "Examples of the host control helper protocol (apps/desktop/src/hostControl/helperProtocol.ts). The app's, the Mac helper's and the Windows helper's tests all read this file: requests must decode, and every line a helper may print must parse.",
+  "requests": [
+    { "id": 1, "op": "hello" },
+    { "id": 2, "op": "configure", "ignorePids": [4242] },
+    { "id": 3, "op": "permissions" },
+    { "id": 4, "op": "apps" },
+    { "id": 5, "op": "frontmost" },
+    { "id": 6, "op": "windowAt", "x": 640, "y": 400 },
+    { "id": 7, "op": "cursor" },
+    {
+      "id": 8,
+      "op": "capture",
+      "appIds": ["com.apple.Safari"],
+      "maxWidth": 1280,
+      "maxHeight": 800
+    },
+    {
+      "id": 9,
+      "op": "capture",
+      "appIds": ["chrome.exe"],
+      "maxWidth": 1280,
+      "maxHeight": 800,
+      "region": { "x": 100, "y": 50, "width": 400, "height": 300 }
+    },
+    { "id": 10, "op": "input", "event": { "type": "move", "x": 10, "y": 20 } },
+    {
+      "id": 11,
+      "op": "input",
+      "event": {
+        "type": "button",
+        "button": "left",
+        "action": "click",
+        "count": 2,
+        "x": 10,
+        "y": 20
+      }
+    },
+    { "id": 12, "op": "input", "event": { "type": "button", "button": "left", "action": "down" } },
+    { "id": 13, "op": "input", "event": { "type": "scroll", "x": 10, "y": 20, "dx": 0, "dy": 3 } },
+    {
+      "id": 14,
+      "op": "input",
+      "event": { "type": "key", "key": "l", "modifiers": ["meta"], "action": "press" }
+    },
+    {
+      "id": 15,
+      "op": "input",
+      "event": { "type": "key", "key": "shift", "modifiers": [], "action": "down" }
+    },
+    { "id": 16, "op": "input", "event": { "type": "text", "text": "Hello, wörld" } },
+    { "id": 17, "op": "watch", "on": true }
+  ],
+  "lines": [
+    { "event": "ready", "protocol": 1, "os": "mac" },
+    { "id": 1, "ok": true, "result": { "protocol": 1, "os": "windows", "version": "1.0.0" } },
+    { "id": 2, "ok": true, "result": {} },
+    { "id": 3, "ok": true, "result": { "accessibility": true, "screenRecording": false } },
+    {
+      "id": 4,
+      "ok": true,
+      "result": { "apps": [{ "id": "com.apple.Safari", "name": "Safari", "pid": 501 }] }
+    },
+    {
+      "id": 5,
+      "ok": true,
+      "result": {
+        "app": { "id": "chrome.exe", "name": "Google Chrome", "pid": 77 },
+        "title": "Docs",
+        "elevated": false
+      }
+    },
+    { "id": 6, "ok": true, "result": { "app": null, "title": null } },
+    { "id": 7, "ok": true, "result": { "x": 12, "y": 34 } },
+    {
+      "id": 8,
+      "ok": true,
+      "result": {
+        "mimeType": "image/png",
+        "dataBase64": "iVBORw0KGgo=",
+        "width": 1280,
+        "height": 800,
+        "screenWidth": 1512,
+        "screenHeight": 945
+      }
+    },
+    {
+      "id": 9,
+      "ok": false,
+      "error": { "code": "permission_denied", "message": "Screen Recording is off." }
+    },
+    {
+      "id": 10,
+      "ok": false,
+      "error": { "code": "elevated_target", "message": "That window runs as administrator." }
+    },
+    { "event": "input", "input": { "kind": "mouse", "dx": 3, "dy": -4 } },
+    { "event": "input", "input": { "kind": "button" } },
+    { "event": "input", "input": { "kind": "key", "key": "escape", "modifiers": [] } },
+    {
+      "event": "input",
+      "input": { "kind": "key", "key": "escape", "modifiers": ["shift", "meta"] }
+    },
+    { "event": "input", "input": { "kind": "key", "key": "other", "modifiers": ["control"] } }
+  ]
+}

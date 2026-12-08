@@ -1,0 +1,998 @@
+import { assert, describe, it } from "@effect/vitest";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { ProviderDriverKind, type ServerProviderModel } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
+import * as TestClock from "effect/testing/TestClock";
+import { HttpClient, HttpClientResponse } from "effect/unstable/http";
+
+import * as ServerConfig from "../config.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as ModelManifest from "./ModelManifest.ts";
+
+/**
+ * Test policy: this file covers manifest machinery, not manifest contents.
+ * Do not add assertions for real model slugs, names, status, aliases, or
+ * profiles when editing model-manifest.json. Add tests only when fetch/cache
+ * behavior or the provider-neutral resolver semantics change, and use
+ * synthetic models for resolver coverage.
+ */
+
+const CODEX = ProviderDriverKind.make("codex");
+const decodeCachedManifestFile = Schema.decodeEffect(
+  Schema.fromJsonString(Schema.Struct({ manifest: Schema.Unknown })),
+);
+const model = (overrides: Partial<ServerProviderModel>): ServerProviderModel => ({
+  slug: "gpt-test",
+  name: "GPT Test",
+  isCustom: false,
+  capabilities: null,
+  ...overrides,
+});
+
+describe("classifyModels", () => {
+  it("classifies qualified Codex families without changing their wire ids", () => {
+    const manifest: ModelManifest.ModelManifestData = {
+      version: 1,
+      currentModels: { codex: ["gpt-test"] },
+    };
+    const models = [
+      model({ slug: "openai.gpt-test", isLegacy: true }),
+      model({ slug: "openai.gpt-old" }),
+    ];
+    assert.deepStrictEqual(
+      ModelManifest.classifyModels(models, manifest, CODEX).map((entry) => [
+        entry.slug,
+        entry.isLegacy ?? false,
+      ]),
+      [
+        ["openai.gpt-test", false],
+        ["openai.gpt-old", true],
+      ],
+    );
+  });
+  it("flags non-current models, clears stale flags, and skips custom models", () => {
+    const manifest: ModelManifest.ModelManifestData = {
+      version: 1,
+      currentModels: { codex: ["current-a", "current-b"] },
+    };
+    const models = [
+      model({ slug: "current-a" }),
+      // Stale flag from a previous classification pass must be cleared.
+      model({ slug: "current-b", isLegacy: true }),
+      model({ slug: "old-model" }),
+      // Custom models are user-defined and never reclassified.
+      model({ slug: "my-own-model", isCustom: true }),
+    ];
+    assert.deepStrictEqual(
+      ModelManifest.classifyModels(models, manifest, CODEX).map((entry) => [
+        entry.slug,
+        entry.isLegacy ?? false,
+      ]),
+      [
+        ["current-a", false],
+        ["current-b", false],
+        ["old-model", true],
+        ["my-own-model", false],
+      ],
+    );
+  });
+});
+
+describe("applyManifestDefault", () => {
+  it("resolves the manifest default to the qualified live model", () => {
+    const manifest: ModelManifest.ModelManifestData = {
+      version: 1,
+      currentModels: {},
+      providers: { codex: { models: [], profiles: {}, defaults: { chat: "gpt-test" } } },
+    };
+    const models = [
+      model({ slug: "openai.gpt-old", isDefault: true }),
+      model({ slug: "openai.gpt-test" }),
+    ];
+    assert.strictEqual(
+      ModelManifest.applyManifestDefault(models, manifest, CODEX).find((entry) => entry.isDefault)
+        ?.slug,
+      "openai.gpt-test",
+    );
+  });
+  it("moves the default flag and its aliases to the manifest's chat default", () => {
+    const driver = ProviderDriverKind.make("antigravity");
+    const manifest: ModelManifest.ModelManifestData = {
+      version: 1,
+      currentModels: {},
+      providers: {
+        antigravity: {
+          defaults: { chat: "gemini-new" },
+          profiles: {},
+          models: [{ slug: "gemini-new", name: "New", status: "current" }],
+        },
+      },
+    };
+    const models = [
+      model({ slug: "gemini-old", isDefault: true, aliases: ["antigravity-default"] }),
+      model({ slug: "gemini-new" }),
+    ];
+    assert.deepStrictEqual(ModelManifest.applyManifestDefault(models, manifest, driver), [
+      model({ slug: "gemini-old" }),
+      model({ slug: "gemini-new", isDefault: true, aliases: ["antigravity-default"] }),
+    ]);
+    // The account does not offer the manifest default: keep the runtime's choice.
+    assert.deepStrictEqual(
+      ModelManifest.applyManifestDefault(models.slice(0, 1), manifest, driver),
+      models.slice(0, 1),
+    );
+  });
+
+  it("matches collapsed Antigravity models via variant aliases and moves only the default alias", () => {
+    const driver = ProviderDriverKind.make("antigravity");
+    const manifest: ModelManifest.ModelManifestData = {
+      version: 1,
+      currentModels: {
+        antigravity: ["gemini-3.8-flash-high", "gemini-3.8-flash-medium", "gemini-3.8-flash-low"],
+      },
+      providers: {
+        antigravity: {
+          defaults: { chat: "gemini-3.8-flash-high" },
+          profiles: {},
+          models: [
+            { slug: "gemini-3.8-flash-high", name: "Gemini 3.8 Flash (High)", status: "current" },
+          ],
+        },
+      },
+    };
+    const models = [
+      model({
+        slug: "gemini-3.8-flash",
+        aliases: ["gemini-3.8-flash-high", "gemini-3.8-flash-medium", "gemini-3.8-flash-low"],
+      }),
+      model({
+        slug: "gemini-3.7-flash",
+        isDefault: true,
+        aliases: ["gemini-3.7-flash-high", "gemini-3.7-flash-low", "antigravity-default"],
+      }),
+    ];
+
+    assert.deepStrictEqual(ModelManifest.classifyModels(models, manifest, driver), [
+      model({
+        slug: "gemini-3.8-flash",
+        aliases: ["gemini-3.8-flash-high", "gemini-3.8-flash-medium", "gemini-3.8-flash-low"],
+      }),
+      model({
+        slug: "gemini-3.7-flash",
+        isDefault: true,
+        isLegacy: true,
+        aliases: ["gemini-3.7-flash-high", "gemini-3.7-flash-low", "antigravity-default"],
+      }),
+    ]);
+
+    assert.deepStrictEqual(ModelManifest.applyManifestDefault(models, manifest, driver), [
+      model({
+        slug: "gemini-3.8-flash",
+        isDefault: true,
+        aliases: [
+          "gemini-3.8-flash-high",
+          "gemini-3.8-flash-medium",
+          "gemini-3.8-flash-low",
+          "antigravity-default",
+        ],
+      }),
+      model({
+        slug: "gemini-3.7-flash",
+        aliases: ["gemini-3.7-flash-high", "gemini-3.7-flash-low"],
+      }),
+    ]);
+  });
+});
+
+describe("resolveProviderCatalog", () => {
+  it("resolves generic model presentation through a reusable profile", () => {
+    const manifest: ModelManifest.ModelManifestData = {
+      version: 1,
+      currentModels: {},
+      providers: {
+        synthetic: {
+          defaults: { chat: "model-next" },
+          profiles: {
+            standard: {
+              capabilities: {
+                optionDescriptors: [
+                  {
+                    id: "mode",
+                    label: "Mode",
+                    type: "select",
+                    options: [{ id: "fast", label: "Fast", isDefault: true }],
+                  },
+                ],
+              },
+              adapter: { opaque: true },
+            },
+          },
+          models: [
+            {
+              slug: "model-next",
+              name: "Model Next",
+              aliases: ["next"],
+              status: "current",
+              badge: "new",
+              profile: "standard",
+            },
+          ],
+        },
+      },
+    };
+
+    const catalog = ModelManifest.resolveProviderCatalog(
+      manifest,
+      ProviderDriverKind.make("synthetic"),
+    );
+    assert.deepStrictEqual(catalog?.models[0], {
+      model: {
+        slug: "model-next",
+        name: "Model Next",
+        aliases: ["next"],
+        badge: "new",
+        isCustom: false,
+        isDefault: true,
+        capabilities: manifest.providers!.synthetic!.profiles.standard!.capabilities!,
+      },
+      adapter: undefined,
+      profileAdapter: { opaque: true },
+    });
+  });
+
+  it("rejects invalid catalog references", () => {
+    const invalidCatalog = (input: {
+      readonly models: NonNullable<ModelManifest.ModelManifestData["providers"]>[string]["models"];
+      readonly defaultChat?: string;
+    }): ModelManifest.ModelManifestData => ({
+      version: 1,
+      currentModels: {},
+      providers: {
+        synthetic: {
+          ...(input.defaultChat ? { defaults: { chat: input.defaultChat } } : {}),
+          profiles: {},
+          models: input.models,
+        },
+      },
+    });
+
+    for (const invalid of [
+      invalidCatalog({
+        models: [
+          { slug: "duplicate", name: "First", status: "current" },
+          { slug: "duplicate", name: "Second", status: "current" },
+        ],
+      }),
+      invalidCatalog({
+        models: [
+          {
+            slug: "missing-profile",
+            name: "Missing Profile",
+            status: "current",
+            profile: "missing",
+          },
+        ],
+      }),
+      invalidCatalog({
+        models: [{ slug: "present", name: "Present", status: "current" }],
+        defaultChat: "absent",
+      }),
+    ]) {
+      assert.isNull(
+        ModelManifest.resolveProviderCatalog(invalid, ProviderDriverKind.make("synthetic")),
+      );
+    }
+  });
+});
+
+describe("mergeManifestWithBundled", () => {
+  it("preserves pinned bundled current models and respects unpinned drops from a strictly newer remote", () => {
+    const bundled: ModelManifest.ModelManifestData = {
+      version: 1,
+      updatedAt: "2026-11-26T20:45:00Z",
+      compatibility: [
+        {
+          driver: "grok",
+          t3CodeRange: ">=0.0.42",
+          recommendedRange: ">=1.0.0",
+          ranges: [{ range: ">=1.0.0", status: "supported" }],
+        },
+        {
+          driver: "antigravity",
+          t3CodeRange: ">=0.1.10",
+          recommendedRange: ">=1.5.12 <2",
+          ranges: [{ range: ">=1.5.0 <2", status: "supported" }],
+        },
+      ],
+      currentModels: {
+        antigravity: [
+          "fork-only-model",
+          "shared-current",
+          "upstream-dropped",
+          "shared-retired",
+          "pinned-retired-remotely",
+        ],
+        codex: ["fork-codex-model", "shared-codex", "codex-dropped"],
+      },
+      providers: {
+        antigravity: {
+          defaults: { chat: "shared-current" },
+          profiles: {
+            "fork-profile": {
+              adapter: { flag: true },
+            },
+          },
+          models: [
+            {
+              slug: "fork-only-model",
+              name: "Fork Only",
+              status: "current",
+              pinned: true,
+              profile: "fork-profile",
+            },
+            { slug: "shared-current", name: "Shared Current", status: "current" },
+            { slug: "upstream-dropped", name: "Upstream Dropped", status: "current" },
+            { slug: "shared-retired", name: "Shared Retired", status: "current" },
+            {
+              slug: "pinned-retired-remotely",
+              name: "Pinned Retired Remotely",
+              status: "current",
+              pinned: true,
+            },
+            { slug: "bundled-legacy", name: "Bundled Legacy", status: "legacy" },
+          ],
+        },
+        codex: {
+          profiles: {},
+          models: [
+            { slug: "fork-codex-model", name: "Fork Codex", status: "current", pinned: true },
+            { slug: "shared-codex", name: "Shared Codex", status: "current" },
+            { slug: "codex-dropped", name: "Codex Dropped", status: "current" },
+          ],
+        },
+      },
+    };
+
+    const remote: ModelManifest.ModelManifestData = {
+      version: 1,
+      updatedAt: "2026-12-02T21:00:00Z",
+      compatibility: [
+        {
+          driver: "antigravity",
+          t3CodeRange: ">=0.1.10",
+          recommendedRange: ">=1.5.22 <2",
+          ranges: [{ range: ">=1.5.0 <2", status: "supported" }],
+        },
+      ],
+      currentModels: {
+        antigravity: ["shared-current", "upstream-new"],
+        codex: ["shared-codex"],
+      },
+      providers: {
+        antigravity: {
+          defaults: { chat: "shared-current" },
+          profiles: {},
+          models: [
+            { slug: "shared-current", name: "Shared Current", status: "current" },
+            { slug: "upstream-new", name: "Upstream New", status: "current" },
+            { slug: "shared-retired", name: "Shared Retired", status: "legacy" },
+            {
+              slug: "pinned-retired-remotely",
+              name: "Pinned Retired Remotely",
+              status: "legacy",
+            },
+          ],
+        },
+      },
+    };
+
+    const merged = ModelManifest.mergeManifestWithBundled(remote, bundled);
+    const antigravity = ProviderDriverKind.make("antigravity");
+
+    // Pinned bundled-only current model survives alongside upstream models,
+    // while an unpinned model dropped by the strictly newer remote stays retired
+    // and explicit remote deprecations always win.
+    assert.deepStrictEqual(
+      ModelManifest.classifyModels(
+        [
+          model({ slug: "fork-only-model" }),
+          model({ slug: "shared-current" }),
+          model({ slug: "upstream-new" }),
+          model({ slug: "upstream-dropped" }),
+          model({ slug: "shared-retired" }),
+          model({ slug: "pinned-retired-remotely" }),
+          model({ slug: "bundled-legacy" }),
+        ],
+        merged,
+        antigravity,
+      ).map((entry) => [entry.slug, entry.isLegacy ?? false]),
+      [
+        ["fork-only-model", false],
+        ["shared-current", false],
+        ["upstream-new", false],
+        ["upstream-dropped", true],
+        ["shared-retired", true],
+        ["pinned-retired-remotely", true],
+        ["bundled-legacy", true],
+      ],
+    );
+
+    // Preserved pinned model's profile is carried over, while dropped unpinned
+    // model is NOT re-injected into the remote provider catalog.
+    const catalog = ModelManifest.resolveProviderCatalog(merged, antigravity);
+    assert.isNotNull(catalog);
+    assert.deepStrictEqual(
+      catalog?.models.find((entry) => entry.model.slug === "fork-only-model")?.profileAdapter,
+      { flag: true },
+    );
+    assert.isUndefined(catalog?.models.find((entry) => entry.model.slug === "upstream-dropped"));
+
+    // Bundled-only provider catalog (`codex`) is preserved when remote omits it,
+    // keeping pinned models current while demoting unpinned models dropped by remote.
+    assert.deepStrictEqual(merged.currentModels.codex, ["shared-codex", "fork-codex-model"]);
+    const codexCatalog = ModelManifest.resolveProviderCatalog(merged, CODEX);
+    assert.isNotNull(codexCatalog);
+    assert.strictEqual(
+      codexCatalog?.models.find((entry) => entry.model.slug === "codex-dropped")?.model.isLegacy,
+      true,
+    );
+
+    // Remote compatibility wins for shared drivers; bundled-only driver survives.
+    assert.deepStrictEqual(
+      merged.compatibility?.map((policy) => [policy.driver, policy.recommendedRange]),
+      [
+        ["antigravity", ">=1.5.22 <2"],
+        ["grok", ">=1.0.0"],
+      ],
+    );
+  });
+
+  it("preserves unpinned bundled current models when bundled is at least as recent as remote", () => {
+    const bundled: ModelManifest.ModelManifestData = {
+      version: 1,
+      updatedAt: "2026-12-06T03:00:00Z",
+      currentModels: {
+        antigravity: ["bundled-current", "shared-current"],
+      },
+      providers: {
+        antigravity: {
+          defaults: { chat: "bundled-current" },
+          profiles: {},
+          models: [
+            { slug: "bundled-current", name: "Bundled Current", status: "current" },
+            { slug: "shared-current", name: "Shared Current", status: "current" },
+          ],
+        },
+      },
+    };
+
+    const sameTimestampRemote: ModelManifest.ModelManifestData = {
+      version: 1,
+      updatedAt: "2026-12-06T03:00:00Z",
+      currentModels: {
+        antigravity: ["shared-current"],
+      },
+      providers: {
+        antigravity: {
+          defaults: { chat: "shared-current" },
+          profiles: {},
+          models: [{ slug: "shared-current", name: "Shared Current", status: "current" }],
+        },
+      },
+    };
+
+    const antigravity = ProviderDriverKind.make("antigravity");
+    const merged = ModelManifest.mergeManifestWithBundled(sameTimestampRemote, bundled);
+    assert.deepStrictEqual(merged.currentModels.antigravity, ["shared-current", "bundled-current"]);
+    assert.isDefined(
+      ModelManifest.resolveProviderCatalog(merged, antigravity)?.models.find(
+        (entry) => entry.model.slug === "bundled-current" && !entry.model.isLegacy,
+      ),
+    );
+  });
+});
+
+// Remote fixtures date after the bundle so a fetch still outranks it.
+const REMOTE_UPDATED_AT = "2099-01-01T00:00:00Z";
+
+const REMOTE_MANIFEST: ModelManifest.ModelManifestData = {
+  version: 1,
+  updatedAt: REMOTE_UPDATED_AT,
+  currentModels: {
+    codex: ["remote-model"],
+    claudeAgent: ["remote-agent-model"],
+  },
+};
+
+const REMOTE_CLAUDE_MANIFEST: ModelManifest.ModelManifestData = {
+  version: 1,
+  updatedAt: REMOTE_UPDATED_AT,
+  currentModels: {},
+  providers: {
+    claudeAgent: {
+      profiles: {
+        synthetic: {
+          adapter: { claudeCode: { effortMap: { extreme: "high" } } },
+        },
+      },
+      models: [
+        {
+          slug: "remote-only-model",
+          name: "Remote Only Model",
+          status: "current",
+          profile: "synthetic",
+        },
+      ],
+    },
+  },
+};
+
+const remoteClaudeManifestWithCompatibility = (
+  compatibility: unknown,
+): ModelManifest.ModelManifestData => ({
+  ...REMOTE_CLAUDE_MANIFEST,
+  providers: {
+    claudeAgent: {
+      profiles: REMOTE_CLAUDE_MANIFEST.providers!.claudeAgent!.profiles,
+      models: REMOTE_CLAUDE_MANIFEST.providers!.claudeAgent!.models.map((model) => ({
+        ...model,
+        adapter: { claudeCode: compatibility },
+      })),
+    },
+  },
+});
+
+const INVALID_REMOTE_MANIFESTS: ReadonlyArray<ModelManifest.ModelManifestData> = [
+  {
+    ...REMOTE_CLAUDE_MANIFEST,
+    providers: {
+      claudeAgent: {
+        profiles: {
+          synthetic: {
+            adapter: { claudeCode: { effortMap: { extreme: 123 } } },
+          },
+        },
+        models: REMOTE_CLAUDE_MANIFEST.providers!.claudeAgent!.models,
+      },
+    },
+  },
+  {
+    ...REMOTE_CLAUDE_MANIFEST,
+    providers: {
+      claudeAgent: {
+        profiles: {},
+        models: REMOTE_CLAUDE_MANIFEST.providers!.claudeAgent!.models,
+      },
+    },
+  },
+  {
+    ...REMOTE_CLAUDE_MANIFEST,
+    providers: {
+      claudeAgent: {
+        profiles: REMOTE_CLAUDE_MANIFEST.providers!.claudeAgent!.profiles,
+        models: [
+          ...REMOTE_CLAUDE_MANIFEST.providers!.claudeAgent!.models,
+          {
+            slug: "remote-only-model",
+            name: "Duplicate Remote Model",
+            status: "current",
+            profile: "synthetic",
+          },
+        ],
+      },
+    },
+  },
+  {
+    ...REMOTE_CLAUDE_MANIFEST,
+    providers: {
+      claudeAgent: {
+        defaults: { chat: "absent-model" },
+        profiles: REMOTE_CLAUDE_MANIFEST.providers!.claudeAgent!.profiles,
+        models: REMOTE_CLAUDE_MANIFEST.providers!.claudeAgent!.models,
+      },
+    },
+  },
+  remoteClaudeManifestWithCompatibility({ minVersion: "2.x" }),
+  remoteClaudeManifestWithCompatibility({ maxVersionExclusive: "2.x" }),
+  remoteClaudeManifestWithCompatibility({
+    minVersion: "2.2",
+    maxVersionExclusive: "2.1",
+  }),
+];
+
+const httpClientLayer = (handler: () => Response) =>
+  Layer.succeed(
+    HttpClient.HttpClient,
+    HttpClient.make((request) => Effect.succeed(HttpClientResponse.fromWeb(request, handler()))),
+  );
+
+const serviceLayers = (input: {
+  readonly prefix: string;
+  readonly response: () => Response;
+  readonly settings?: Parameters<typeof ServerSettings.layerTest>[0];
+}) =>
+  ServerConfig.layerTest(process.cwd(), { prefix: input.prefix }).pipe(
+    Layer.provideMerge(NodeServices.layer),
+    Layer.provideMerge(ServerSettings.layerTest(input.settings ?? {})),
+    Layer.provideMerge(httpClientLayer(input.response)),
+  );
+
+const mergedWithBundle = (remote: ModelManifest.ModelManifestData) =>
+  ModelManifest.mergeManifestWithBundled(remote, ModelManifest.BUNDLED_MODEL_MANIFEST);
+
+describe("ModelManifest service", () => {
+  it.live("explicit refresh bypasses fresh memory and disk caches", () => {
+    let fetchCount = 0;
+    const updated: ModelManifest.ModelManifestData = {
+      ...REMOTE_MANIFEST,
+      currentModels: { codex: ["gpt-reloaded"] },
+    };
+    return Effect.gen(function* () {
+      const service = yield* ModelManifest.make;
+      assert.deepStrictEqual(yield* service.refresh, mergedWithBundle(REMOTE_MANIFEST));
+      assert.deepStrictEqual(yield* service.refresh, mergedWithBundle(REMOTE_MANIFEST));
+      assert.strictEqual(fetchCount, 1);
+
+      const rebooted = yield* ModelManifest.make;
+      assert.deepStrictEqual(yield* rebooted.refresh, mergedWithBundle(REMOTE_MANIFEST));
+      assert.strictEqual(fetchCount, 1);
+      assert.deepStrictEqual(yield* rebooted.forceRefresh, mergedWithBundle(updated));
+      assert.strictEqual(fetchCount, 2);
+      assert.deepStrictEqual(yield* rebooted.current, mergedWithBundle(updated));
+      assert.deepStrictEqual(yield* (yield* ModelManifest.make).current, mergedWithBundle(updated));
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        serviceLayers({
+          prefix: "model-manifest-force-refresh-test",
+          response: () => Response.json(fetchCount++ === 0 ? REMOTE_MANIFEST : updated),
+        }),
+      ),
+    );
+  });
+
+  it.live("explicit refresh retries immediately after failure and preserves last-good data", () => {
+    let fetchCount = 0;
+    return Effect.gen(function* () {
+      const service = yield* ModelManifest.make;
+      assert.deepStrictEqual(yield* service.refresh, mergedWithBundle(REMOTE_MANIFEST));
+      assert.deepStrictEqual(yield* service.forceRefresh, mergedWithBundle(REMOTE_MANIFEST));
+      assert.deepStrictEqual(yield* service.current, mergedWithBundle(REMOTE_MANIFEST));
+      assert.deepStrictEqual(
+        yield* (yield* ModelManifest.make).current,
+        mergedWithBundle(REMOTE_MANIFEST),
+      );
+      assert.strictEqual(fetchCount, 2);
+      assert.deepStrictEqual(yield* service.forceRefresh, mergedWithBundle(REMOTE_MANIFEST));
+      assert.strictEqual(fetchCount, 3);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        serviceLayers({
+          prefix: "model-manifest-force-retry-test",
+          response: () =>
+            fetchCount++ === 1
+              ? new Response(null, { status: 503 })
+              : Response.json(REMOTE_MANIFEST),
+        }),
+      ),
+    );
+  });
+
+  it.live("explicit refresh bypasses the retry delay after an initial failure", () => {
+    let fetchCount = 0;
+    return Effect.gen(function* () {
+      const service = yield* ModelManifest.make;
+      assert.deepStrictEqual(yield* service.refresh, ModelManifest.BUNDLED_MODEL_MANIFEST);
+      assert.deepStrictEqual(yield* service.refresh, ModelManifest.BUNDLED_MODEL_MANIFEST);
+      assert.strictEqual(fetchCount, 1);
+      assert.deepStrictEqual(yield* service.forceRefresh, mergedWithBundle(REMOTE_MANIFEST));
+      assert.strictEqual(fetchCount, 2);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        serviceLayers({
+          prefix: "model-manifest-force-initial-retry-test",
+          response: () =>
+            fetchCount++ === 0
+              ? new Response(null, { status: 503 })
+              : Response.json(REMOTE_MANIFEST),
+        }),
+      ),
+    );
+  });
+
+  it.live("prefers a fetched manifest over the bundle and caches it to disk", () =>
+    Effect.gen(function* () {
+      const service = yield* ModelManifest.make;
+      const refreshed = yield* service.refresh;
+      assert.deepStrictEqual(refreshed, mergedWithBundle(REMOTE_MANIFEST));
+
+      // A fresh service instance sees the disk cache without another fetch:
+      // its HTTP layer is still stubbed, but `current` never fetches at all.
+      const rebooted = yield* ModelManifest.make;
+      assert.deepStrictEqual(yield* rebooted.current, mergedWithBundle(REMOTE_MANIFEST));
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        serviceLayers({
+          prefix: "model-manifest-fetch-test",
+          response: () => Response.json(REMOTE_MANIFEST),
+        }),
+      ),
+    ),
+  );
+
+  it.live("ignores older remote edits without replacing the current manifest or disk cache", () => {
+    let remote = { ...REMOTE_MANIFEST, updatedAt: "2000-01-01T00:00:00Z" };
+    return Effect.gen(function* () {
+      const service = yield* ModelManifest.make;
+      assert.deepStrictEqual(yield* service.refresh, ModelManifest.BUNDLED_MODEL_MANIFEST);
+      assert.deepStrictEqual(yield* service.current, ModelManifest.BUNDLED_MODEL_MANIFEST);
+
+      remote = { ...REMOTE_MANIFEST, updatedAt: REMOTE_UPDATED_AT };
+      assert.deepStrictEqual(yield* service.forceRefresh, mergedWithBundle(REMOTE_MANIFEST));
+      remote = { ...REMOTE_MANIFEST, updatedAt: ModelManifest.BUNDLED_MODEL_MANIFEST.updatedAt! };
+      assert.deepStrictEqual(yield* service.forceRefresh, mergedWithBundle(REMOTE_MANIFEST));
+      const rebooted = yield* ModelManifest.make;
+      assert.deepStrictEqual(yield* rebooted.current, mergedWithBundle(REMOTE_MANIFEST));
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        serviceLayers({
+          prefix: "model-manifest-stale-fetch-test",
+          response: () => Response.json(remote),
+        }),
+      ),
+    );
+  });
+
+  it.live("keeps the bundled manifest when the remote payload is malformed", () =>
+    Effect.gen(function* () {
+      const service = yield* ModelManifest.make;
+      assert.deepStrictEqual(yield* service.refresh, ModelManifest.BUNDLED_MODEL_MANIFEST);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        serviceLayers({
+          prefix: "model-manifest-malformed-test",
+          response: () => Response.json({ version: 999, nonsense: true }),
+        }),
+      ),
+    ),
+  );
+
+  it.effect("preserves the last-good remote cache when later payloads are invalid", () => {
+    let responseIndex = 0;
+    const responses = [REMOTE_CLAUDE_MANIFEST, ...INVALID_REMOTE_MANIFESTS];
+
+    return Effect.gen(function* () {
+      const service = yield* ModelManifest.make;
+      assert.deepStrictEqual(yield* service.refresh, mergedWithBundle(REMOTE_CLAUDE_MANIFEST));
+
+      for (const _invalid of INVALID_REMOTE_MANIFESTS) {
+        yield* TestClock.adjust("1 hour");
+        responseIndex += 1;
+        assert.deepStrictEqual(yield* service.refresh, mergedWithBundle(REMOTE_CLAUDE_MANIFEST));
+      }
+
+      const rebooted = yield* ModelManifest.make;
+      assert.deepStrictEqual(yield* rebooted.current, mergedWithBundle(REMOTE_CLAUDE_MANIFEST));
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        serviceLayers({
+          prefix: "model-manifest-last-good-test",
+          response: () => Response.json(responses[responseIndex]),
+        }),
+      ),
+    );
+  });
+
+  it.live("drops a disk cache of a manifest older than the bundled one", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const config = yield* ServerConfig.ServerConfig;
+      const cachePath = path.join(config.stateDir, "model-manifest.json");
+      // A cache of the manifest as it was before the release edited it. The
+      // fetch time is irrelevant: the remote may be unreachable now, so
+      // `current` must already prefer the bundle.
+      const { updatedAt: _undated, ...undatedManifest } = REMOTE_MANIFEST;
+      for (const stale of [
+        undatedManifest,
+        { ...REMOTE_MANIFEST, updatedAt: "2000-01-01T00:00:00Z" },
+      ]) {
+        yield* fs.writeFileString(
+          cachePath,
+          yield* ModelManifest.encodeManifestCache({ fetchedAtMs: 0, manifest: stale }),
+        );
+        const service = yield* ModelManifest.make;
+        assert.deepStrictEqual(yield* service.current, ModelManifest.BUNDLED_MODEL_MANIFEST);
+      }
+
+      // A cache of a newer edit still outranks the bundle.
+      yield* fs.writeFileString(
+        cachePath,
+        yield* ModelManifest.encodeManifestCache({ fetchedAtMs: 0, manifest: REMOTE_MANIFEST }),
+      );
+      const later = yield* ModelManifest.make;
+      assert.deepStrictEqual(yield* later.current, mergedWithBundle(REMOTE_MANIFEST));
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        serviceLayers({
+          prefix: "model-manifest-newer-bundle-test",
+          response: () => Response.json(REMOTE_MANIFEST),
+        }),
+      ),
+    ),
+  );
+
+  it.live("does not fetch when provider update checks are disabled", () =>
+    Effect.gen(function* () {
+      let fetchCount = 0;
+      const service = yield* ModelManifest.make.pipe(
+        Effect.provide(
+          httpClientLayer(() => {
+            fetchCount += 1;
+            return Response.json(REMOTE_MANIFEST);
+          }),
+        ),
+      );
+      assert.deepStrictEqual(yield* service.refresh, ModelManifest.BUNDLED_MODEL_MANIFEST);
+      assert.deepStrictEqual(yield* service.forceRefresh, ModelManifest.BUNDLED_MODEL_MANIFEST);
+      assert.strictEqual(fetchCount, 0);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        serviceLayers({
+          prefix: "model-manifest-optout-test",
+          response: () => Response.json(REMOTE_MANIFEST),
+          settings: { enableProviderUpdateChecks: false },
+        }),
+      ),
+    ),
+  );
+
+  it.effect(
+    "preserves pinned bundled current models while dropping unpinned ones across strictly newer remote refresh and disk-cache reload",
+    () => {
+      const remoteWithoutBundled: ModelManifest.ModelManifestData = {
+        version: 1,
+        updatedAt: "2099-05-01T00:00:00Z",
+        currentModels: {
+          antigravity: ["remote-only-model"],
+        },
+        providers: {
+          antigravity: {
+            defaults: { chat: "remote-only-model" },
+            profiles: {},
+            models: [
+              {
+                slug: "remote-only-model",
+                name: "Remote Only",
+                status: "current",
+              },
+            ],
+          },
+        },
+      };
+
+      const bundledAntigravityModels =
+        ModelManifest.BUNDLED_MODEL_MANIFEST.providers?.antigravity?.models ?? [];
+      const pinnedBundledSlugs = bundledAntigravityModels
+        .filter((entry) => entry.status === "current" && entry.pinned === true)
+        .map((entry) => entry.slug);
+      const unpinnedBundledSlugs = bundledAntigravityModels
+        .filter((entry) => entry.status === "current" && entry.pinned !== true)
+        .map((entry) => entry.slug);
+
+      return Effect.gen(function* () {
+        assert.isAbove(pinnedBundledSlugs.length, 0);
+        assert.isAbove(unpinnedBundledSlugs.length, 0);
+        const antigravity = ProviderDriverKind.make("antigravity");
+
+        const service = yield* ModelManifest.make;
+        const refreshed = yield* service.refresh;
+
+        const classified = ModelManifest.classifyModels(
+          [...pinnedBundledSlugs, ...unpinnedBundledSlugs, "remote-only-model"].map((slug) =>
+            model({ slug }),
+          ),
+          refreshed,
+          antigravity,
+        );
+        assert.deepStrictEqual(
+          classified.filter((entry) => entry.isLegacy).map((entry) => entry.slug),
+          unpinnedBundledSlugs,
+        );
+
+        // Disk cache stores the raw remote payload; rebooting re-applies the bundle merge.
+        const config = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cachedRaw = yield* fs.readFileString(
+          path.join(config.stateDir, "model-manifest.json"),
+        );
+        const cached = yield* decodeCachedManifestFile(cachedRaw);
+        assert.deepStrictEqual(cached.manifest, remoteWithoutBundled);
+
+        const rebooted = yield* ModelManifest.make;
+        const fromDisk = yield* rebooted.current;
+        const classifiedFromDisk = ModelManifest.classifyModels(
+          [...pinnedBundledSlugs, ...unpinnedBundledSlugs, "remote-only-model"].map((slug) =>
+            model({ slug }),
+          ),
+          fromDisk,
+          antigravity,
+        );
+        assert.deepStrictEqual(
+          classifiedFromDisk.filter((entry) => entry.isLegacy).map((entry) => entry.slug),
+          unpinnedBundledSlugs,
+        );
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          serviceLayers({
+            prefix: "model-manifest-preserve-bundled-test",
+            response: () => Response.json(remoteWithoutBundled),
+          }),
+        ),
+      );
+    },
+  );
+});
+
+it.effect("caches valid compatibility policies and keeps them after a malformed refresh", () => {
+  const remote: ModelManifest.ModelManifestData = {
+    ...REMOTE_MANIFEST,
+    compatibility: [
+      {
+        driver: "codex",
+        t3CodeRange: ">=0.0.42",
+        recommendedVersion: "2.0.0",
+        ranges: [{ range: "=2.0.0", status: "supported" }],
+      },
+    ],
+  };
+  let invalid = false;
+  return Effect.gen(function* () {
+    const service = yield* ModelManifest.make;
+    assert.deepStrictEqual(
+      (yield* service.refresh).compatibility,
+      mergedWithBundle(remote).compatibility,
+    );
+    invalid = true;
+    yield* TestClock.adjust("1 hour");
+    assert.deepStrictEqual(
+      (yield* service.refresh).compatibility,
+      mergedWithBundle(remote).compatibility,
+    );
+    const rebooted = yield* ModelManifest.make;
+    assert.deepStrictEqual(
+      (yield* rebooted.current).compatibility,
+      mergedWithBundle(remote).compatibility,
+    );
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(
+      serviceLayers({
+        prefix: "model-manifest-compatibility-test",
+        response: () =>
+          Response.json(
+            invalid
+              ? {
+                  ...remote,
+                  compatibility: [{ ...remote.compatibility![0], recommendedVersion: "3.0.0" }],
+                }
+              : remote,
+          ),
+      }),
+    ),
+  );
+});

@@ -1,0 +1,4 @@
+# Maintainers review everything. Workflow, release and security files are never merged without them.
+*                       @support318
+/.github/               @support318
+/infra/                 @support318

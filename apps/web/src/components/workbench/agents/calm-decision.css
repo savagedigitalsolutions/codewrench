@@ -1,0 +1,400 @@
+.calm-decision-trigger {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 0.75rem;
+  min-width: 0;
+  text-align: start;
+  cursor: pointer;
+}
+
+.calm-decision-trigger:focus-visible,
+.calm-decision-option:focus-visible,
+.calm-decision-evidence summary:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.calm-decision-sheet {
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
+.calm-decision-body {
+  display: grid;
+  gap: 1.5rem;
+  padding: 0 1.5rem 1.5rem;
+  font-size: 0.875rem;
+}
+
+.calm-decision-body h3 {
+  margin-bottom: 0.5rem;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--muted-foreground);
+}
+
+.calm-decision-body ul {
+  padding-inline-start: 1.125rem;
+  list-style: disc;
+}
+
+.calm-decision-options,
+.calm-decision-reply {
+  display: grid;
+  gap: 0.5rem;
+}
+
+.calm-decision-option {
+  display: grid;
+  gap: 0.25rem;
+  width: 100%;
+  padding: 0.75rem 0.875rem;
+  text-align: start;
+  border: 1px solid transparent;
+  border-radius: 16px;
+  background: rgb(120 120 128 / 8%);
+  cursor: pointer;
+}
+
+.calm-decision-option:hover:enabled {
+  background: color-mix(in srgb, var(--calm-blue) 10%, transparent);
+  border-color: var(--calm-blue);
+}
+
+.calm-decision-option:disabled {
+  opacity: 0.64;
+}
+
+.calm-decision-option > span,
+.calm-decision-tools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.calm-decision-option small,
+.calm-decision-evidence {
+  color: var(--muted-foreground);
+}
+
+.calm-decision-option small {
+  font-size: 0.84375rem;
+}
+
+.calm-decision-evidence {
+  border-top: 1px solid var(--color-border);
+  padding-top: 0.75rem;
+}
+
+.calm-decision-evidence summary {
+  cursor: pointer;
+}
+
+.calm-decision-evidence pre {
+  white-space: pre-wrap;
+}
+
+.calm-decision-option [data-slot="badge"] {
+  border: 0;
+  border-radius: 999px;
+  background: var(--calm-action);
+  color: white;
+}
+
+[data-wb-calm-overlay="sheet"][data-slot="sheet-popup"] {
+  width: min(420px, 100vw);
+  max-width: none;
+  margin: calc(max(50px, var(--workspace-topbar-height)) + 12px) 12px 12px;
+  border-radius: 24px;
+}
+.calm-decision-sheet [data-slot="sheet-title"] {
+  font-size: 22px;
+  line-height: 1.25;
+  letter-spacing: -0.025em;
+}
+.calm-decision-sheet [data-slot="sheet-description"] {
+  color: var(--foreground);
+}
+.calm-decision-sheet [data-slot="sheet-title"]:first-child {
+  padding-inline-end: 32px;
+}
+[data-slot="sheet-backdrop"]:has(+ [data-slot="sheet-viewport"] [data-wb-calm-overlay="sheet"]) {
+  background: transparent;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+@media (min-width: 1200px) {
+  body:has([data-wb-calm-overlay="sheet"][data-open])
+    [data-wb-content]:not([data-wb-agent-peek])
+    > [data-wb-calm-workspace]
+    :is([data-wb-agent-detail], [data-wb-agent-bar]) {
+    margin-inline-end: 432px;
+  }
+}
+@media (max-width: 640px) {
+  [data-wb-calm-overlay="sheet"][data-slot="sheet-popup"] {
+    width: 100vw;
+    margin: 0;
+    border-radius: 0;
+    background: var(--calm-solid);
+  }
+}
+
+.calm-decision-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+  margin-top: 0.5rem;
+}
+
+.calm-decide-group + .calm-decide-group {
+  margin-top: 14px;
+}
+
+.calm-decide-group h3 {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  margin: 0 8px 6px;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--muted-foreground);
+}
+
+.calm-decision-age {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+
+.calm-choice-with-hint {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+
+.calm-choice-with-hint small {
+  font-size: 11px;
+  color: var(--muted-foreground);
+}
+
+.calm-decide-group h3 .calm-group-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.calm-status-groups .calm-decide-group h3 {
+  margin-top: 4px;
+}
+
+.calm-status-end {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 8px;
+}
+
+/* A stuck reason is the point of the row: let it wrap to two lines instead of cutting it off. */
+.calm-copy small.calm-status-reason {
+  display: -webkit-box;
+  white-space: normal;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.calm-status-reason [data-stuck] {
+  font-weight: 600;
+  color: var(--foreground);
+}
+
+.calm-status-reason [data-stuck="waiting_on_you"],
+.calm-status-reason [data-stuck="sign_in"] {
+  color: var(--calm-blue);
+}
+
+.calm-status-reason [data-stuck="failed"],
+.calm-status-reason [data-stuck="usage_limit"] {
+  color: light-dark(#b95400, var(--calm-orange));
+}
+
+.calm-copy small a {
+  color: var(--calm-blue);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.calm-copy small a:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+/*
+ * On a phone, or beside an open watch panel, a status row keeps its whole title and detail: the
+ * text wraps, and the age, badge and Watch button move to their own line under it.
+ */
+@container (max-width: 32rem) {
+  .calm-status-row {
+    flex-wrap: wrap;
+  }
+  .calm-status-row .calm-copy {
+    flex-basis: calc(100% - 42px);
+  }
+  .calm-status-row .calm-copy :is(strong, small) {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .calm-status-row .calm-copy small.calm-status-reason {
+    -webkit-line-clamp: 3;
+  }
+  .calm-status-row .calm-status-end {
+    flex-wrap: wrap;
+    margin-inline-start: 42px;
+  }
+}
+
+.calm-title-line {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.calm-urgency-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  letter-spacing: 0.01em;
+  background: color-mix(in srgb, var(--calm-orange) 16%, transparent);
+  color: light-dark(#b95400, var(--calm-orange));
+}
+
+.calm-urgency-badge[data-urgency="outage"],
+.calm-urgency-badge[data-urgency="client_waiting"] {
+  background: color-mix(in srgb, #e5484d 16%, transparent);
+  color: light-dark(#b42318, #ff8a80);
+}
+
+.calm-urgency-badge[data-urgency="sign_in"] {
+  background: color-mix(in srgb, var(--calm-blue) 14%, transparent);
+  color: var(--calm-blue);
+}
+
+.calm-row[data-selected="true"] {
+  outline: 2px solid color-mix(in srgb, var(--calm-blue) 65%, transparent);
+  outline-offset: -2px;
+  border-radius: 14px;
+}
+
+.calm-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.calm-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border: 1px solid var(--color-border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted-foreground);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.calm-filter-chip[data-active="true"] {
+  background: var(--foreground);
+  border-color: var(--foreground);
+  color: var(--background);
+}
+
+.calm-filter-count {
+  opacity: 0.72;
+  font-variant-numeric: tabular-nums;
+}
+
+.calm-kbd-hint {
+  margin-inline-start: auto;
+  font-size: 11px;
+  color: var(--muted-foreground);
+}
+
+.calm-batch-toggle {
+  margin-inline-start: auto;
+}
+
+.calm-batch-panel {
+  margin-bottom: 16px;
+  padding: 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 16px;
+}
+
+.calm-digest {
+  border: 1px solid var(--color-border);
+  border-radius: 16px;
+  padding: 10px 12px;
+  background: rgb(120 120 128 / 5%);
+}
+
+.calm-digest-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.calm-digest-toggle {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+  text-align: start;
+  cursor: pointer;
+  font-size: 13px;
+}
+
+.calm-digest-meta {
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+
+.calm-digest-body {
+  display: grid;
+  gap: 10px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--color-border);
+  font-size: 13px;
+}
+
+.calm-digest-body h3 {
+  margin: 0 0 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted-foreground);
+}
+
+.calm-digest-body ul {
+  margin: 0;
+  padding-inline-start: 18px;
+  list-style: disc;
+}

@@ -1,0 +1,15 @@
+{
+  "name": "@t3tools/agent-computer",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:image": "bash build-image.sh",
+    "test": "vp test run --config ../../vite.config.ts --dir .",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "typescript": "catalog:",
+    "vite-plus": "catalog:"
+  }
+}

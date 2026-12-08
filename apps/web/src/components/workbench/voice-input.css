@@ -1,0 +1,49 @@
+/* The reference control owns its geometry; legacy toolbar button rules must not reshape it. */
+[data-wb-voice] .vi-input-button {
+  flex: none;
+}
+[data-wb-voice][data-wb-voice] > button[aria-label="Cancel Dictation"] {
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  justify-content: center;
+  border: 0;
+  color: var(--muted-foreground);
+  background: transparent;
+  cursor: pointer;
+}
+[data-wb-voice-host]:empty {
+  display: none;
+}
+[data-wb-voice-strip] {
+  padding: 0 12px 12px;
+  min-width: 0;
+}
+[data-wb-voice-strip] .vi-root {
+  --vi-radius: 8px;
+  --vi-bg: var(--background);
+  --vi-fg: var(--foreground);
+  --vi-accent: var(--primary);
+  --vi-border: var(--border);
+}
+[data-wb-voice-strip] p {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+[data-wb-voice-strip] [role="alert"] {
+  color: var(--destructive);
+}
+
+[data-wb-voice-recovery-actions] {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+[data-wb-voice-recovery-actions] button {
+  min-height: 44px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}

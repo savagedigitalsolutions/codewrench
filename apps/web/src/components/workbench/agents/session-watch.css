@@ -1,0 +1,57 @@
+.calm-watch {
+  width: 100%;
+  min-height: 0;
+  overflow: auto;
+  padding: 1.5rem;
+}
+
+.calm-watch .calm-copy small {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.calm-watch .calm-section-head h3 {
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+.calm-watch pre {
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+[data-wb-content] > [data-wb-runtime][data-wb-calm-watch] {
+  margin: 12px;
+  border-radius: 24px;
+}
+.calm-watch .calm-heading {
+  font-size: 22px;
+}
+.calm-watch .calm-section {
+  margin-top: 24px;
+}
+@media (max-width: 640px) {
+  [data-wb-content] > [data-wb-runtime][data-wb-calm-watch] {
+    margin: 0;
+    border-radius: 0;
+    background: var(--calm-solid);
+  }
+}
+
+@media (min-width: 1101px) {
+  [data-wb-content][data-wb-agent-peek="side"]:has(> [data-wb-calm-watch]) {
+    grid-template-columns: var(--wb-agent-rail-width, 280px) minmax(0, 1fr) 432px;
+  }
+  [data-wb-agent-peek="side"] > [data-wb-runtime][data-wb-calm-watch] {
+    margin: 0 12px 12px 0;
+  }
+}
+.calm-watch .calm-link {
+  display: inline-flex;
+  margin-top: 12px;
+  padding: 7px 14px;
+  border-radius: 999px;
+  background: var(--calm-pill);
+  font-size: 13px;
+}

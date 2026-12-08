@@ -1,0 +1,52 @@
+--- a/examples/common.cpp
++++ b/examples/common.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "common.h"
+ 
++#include <algorithm>
+ #include <cmath>
+ #include <codecvt>
+ #include <cstring>
+--- a/ggml/src/ggml-backend-reg.cpp
++++ b/ggml/src/ggml-backend-reg.cpp
+@@ -532,7 +532,7 @@
+ #endif
+         // default search paths: executable directory, current directory
+         search_paths.push_back(get_executable_path());
+-        search_paths.push_back(fs::current_path());
++        // CodeWrench: load bundled backends only, never project-local DLLs.
+     } else {
+         search_paths.push_back(fs::u8path(user_search_path));
+     }
+--- a/ggml/src/ggml-cpu/arch/x86/cpu-feats.cpp
++++ b/ggml/src/ggml-cpu/arch/x86/cpu-feats.cpp
+@@ -261,11 +261,27 @@
+ #endif
+ 
+ static int ggml_backend_cpu_x86_score() {
+-    // FIXME: this does not check for OS support
+ 
+     int score = 1;
+     cpuid_x86 is;
+ 
++#if defined(_WIN32) && (defined(GGML_AVX) || defined(GGML_AVX2) || defined(GGML_AVX512))
++    // CPUID alone is insufficient when the OS has not enabled AVX state.
++    if (!is.OSXSAVE()) { return 0; }
++#ifdef _MSC_VER
++    const auto xcr0 = _xgetbv(0);
++#else
++    // MinGW (clang or GCC) build: read XCR0 directly; this file is not compiled with -mxsave.
++    unsigned int xcr0_lo, xcr0_hi;
++    __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
++    const unsigned long long xcr0 = ((unsigned long long)xcr0_hi << 32) | xcr0_lo;
++#endif
++    if ((xcr0 & 0x6) != 0x6) { return 0; }
++#ifdef GGML_AVX512
++    if ((xcr0 & 0xe6) != 0xe6) { return 0; }
++#endif
++#endif
++
+ #ifdef GGML_FMA
+     if (!is.FMA()) { return 0; }
+     score += 1;

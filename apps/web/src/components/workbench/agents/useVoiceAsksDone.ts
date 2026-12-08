@@ -1,0 +1,22 @@
+import { useCallback, useMemo } from "react";
+
+import { inboxPut, useInboxState } from "../inboxStateStore";
+
+/**
+ * Which "Finish this on screen" cards were marked done, the same on every device. The card only
+ * points at work to do on screen; marking it done is how it is put away.
+ */
+export function useVoiceAsksDone(environmentId: string | null) {
+  const list = useInboxState(environmentId).voiceAsksDone;
+  const done = useMemo(
+    () => new Set(list.map((entry) => Number(entry.key)).filter(Number.isFinite)),
+    [list],
+  );
+  const markDone = useCallback(
+    (sequence: number) => {
+      if (environmentId) inboxPut(environmentId, "voiceAsksDone", String(sequence));
+    },
+    [environmentId],
+  );
+  return { done, markDone };
+}

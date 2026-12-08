@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>com.savagedigital.workbench.host-control</string>
+  <key>CFBundleName</key><string>codewrench-host-control</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>CodeWrench shows an agent only the apps you approved for a control session, and only while it runs.</string>
+</dict>
+</plist>

@@ -1,0 +1,6 @@
+# Only what the image needs. Podman and Docker both read this file.
+*
+!Containerfile
+!chromium-policy.json
+!computerd/*.ts
+computerd/*.test.ts
