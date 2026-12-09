@@ -1,4 +1,7 @@
 // @vitest-environment jsdom
+// @effect-diagnostics nodeBuiltinImport:off -- reads local CSS stylesheets for specificity regression testing.
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 import { DirectorItemId } from "@t3tools/contracts";
 import { makeBoard, makeItem } from "@t3tools/shared/director2Fixtures";
 import { act } from "react";
@@ -417,4 +420,81 @@ it("routes questions and chat to the Director conversation while preserving an e
   await act(async () => buttonNamed(container, "Send")!.click());
   expect(onAddOutcome).toHaveBeenLastCalledWith("Ship the pricing page update");
   expect(onAskDirector).toHaveBeenCalledTimes(1);
+});
+
+it("keeps active Decide filter chips readable and pill-shaped inside [data-wb-agents]", () => {
+  const calmCss = NodeFS.readFileSync(
+    NodePath.resolve(import.meta.dirname, "calm-decision.css"),
+    "utf8",
+  );
+  const workbenchCss = NodeFS.readFileSync(
+    NodePath.resolve(import.meta.dirname, "../workbench.css"),
+    "utf8",
+  );
+  const legacyButtonRules = [
+    workbenchCss.match(/\[data-wb-agents\] button \{[^}]+\}/)?.[0],
+    workbenchCss.match(/\[data-wb-agents\] button\[aria-pressed="true"\] \{[^}]+\}/)?.[0],
+  ]
+    .filter(Boolean)
+    .join("\n");
+  expect(legacyButtonRules).toContain('[data-wb-agents] button[aria-pressed="true"]');
+
+  // Put calm-decision.css BEFORE the legacy rules so the test proves specificity wins
+  // regardless of stylesheet bundle order.
+  const style = document.createElement("style");
+  style.textContent = `${calmCss}\n${legacyButtonRules}`;
+  document.head.append(style);
+
+  try {
+    const props = todayProps(
+      makeBoard({
+        mode: "live",
+        items: [
+          makeItem({
+            id: DirectorItemId.make("urgent_chip"),
+            state: "needs_owner",
+            priority: "urgent",
+            title: "Approve Deploy",
+          }),
+          makeItem({
+            id: DirectorItemId.make("normal_chip"),
+            state: "needs_owner",
+            priority: "normal",
+            title: "Confirm Copy",
+          }),
+        ],
+      }),
+    );
+    act(() => {
+      root.render(
+        <div data-wb-agents="">
+          <TodayView {...props} />
+        </div>,
+      );
+    });
+
+    const activeChip = container.querySelector<HTMLButtonElement>(
+      '.calm-filter-chip[data-active="true"]',
+    );
+    const inactiveChip = container.querySelector<HTMLButtonElement>(
+      '.calm-filter-chip:not([data-active="true"])',
+    );
+    expect(activeChip).not.toBeNull();
+    expect(inactiveChip).not.toBeNull();
+
+    const activeStyle = window.getComputedStyle(activeChip!);
+    const activeBg = activeStyle.getPropertyValue("background") || activeStyle.backgroundColor;
+    expect(activeStyle.borderRadius).toBe("999px");
+    expect(activeBg).toContain("var(--foreground)");
+    expect(activeStyle.color).toContain("var(--background)");
+    expect(activeBg).not.toContain("var(--accent)");
+
+    const inactiveStyle = window.getComputedStyle(inactiveChip!);
+    expect(inactiveStyle.borderRadius).toBe("999px");
+
+    // Hovering an active chip must also out-specify [data-wb-agents] button:hover.
+    expect(calmCss).toContain('[data-wb-agents] button.calm-filter-chip[data-active="true"]:hover');
+  } finally {
+    style.remove();
+  }
 });
