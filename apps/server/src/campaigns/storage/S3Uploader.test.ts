@@ -205,7 +205,7 @@ describe("S3Uploader", () => {
         // signed shows up here.
         assert.strictEqual(
           expected.signature,
-          "4d04a9b682681226e0ac46417f1a9845c5eeb0b74a1938a4920324d45f3e8042",
+          "821e29b69a383d17e4038b3bcd18dbdce180380fe092d67cdd18e4976fcdfbf5",
         );
         assert.include(
           request.headers["authorization"] ?? "",

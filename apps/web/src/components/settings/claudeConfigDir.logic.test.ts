@@ -61,7 +61,7 @@ describe("findSharedClaudeConfigDir", () => {
     expect(
       findSharedClaudeConfigDir({
         instanceId: "claude-2",
-        homePath: "C:/Users/developer/.claude/",
+        homePath: "C:/Users/owner/.claude/",
         instances,
         platformOs: "win32",
       }),

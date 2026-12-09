@@ -132,14 +132,14 @@ describe("previewPageAgent", () => {
   });
 
   it("types into a field so frameworks that listen for input see the change", async () => {
-    const { window, run } = page(`<input id="name" value="Ry" />`);
+    const { window, run } = page(`<input id="name" value="Al" />`);
     let seen = "";
     window.document.getElementById("name")?.addEventListener("input", (event: Event) => {
       seen = (event.target as HTMLInputElement).value;
     });
     window.eval(`document.getElementById("name").setSelectionRange(2, 2)`);
-    expect((await run("type", { selector: "#name", text: "an" })).ok).toBe(true);
-    expect(seen).toBe("Owner");
+    expect((await run("type", { selector: "#name", text: "ex" })).ok).toBe(true);
+    expect(seen).toBe("Alex");
     expect((await run("type", { selector: "#name", text: "Sam", clear: true })).ok).toBe(true);
     expect(seen).toBe("Sam");
   });

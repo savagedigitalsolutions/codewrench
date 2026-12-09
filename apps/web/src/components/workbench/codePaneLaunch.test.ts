@@ -22,7 +22,7 @@ it("never types a model slug that could break out of its quotes", () => {
 });
 
 it("passes an opening prompt as one quoted word that cannot act as keys or flags", () => {
-  expect(launchCommand("claude", undefined, undefined, "Fix the owner's bug\nthen\u0003stop")).toBe(
+  expect(launchCommand("claude", undefined, undefined, "Fix Owner's bug\nthen\u0003stop")).toBe(
     `${claude} 'Fix Owner'\\''s bug then stop'`,
   );
   expect(launchCommand("codex", "gpt-6-sol", undefined, "--help me")).toBe(
