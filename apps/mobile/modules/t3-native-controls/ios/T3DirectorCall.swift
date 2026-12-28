@@ -389,8 +389,11 @@ final class DirectorCall: NSObject, CXProviderDelegate, CXCallObserverDelegate, 
       if activate { try AVAudioSession.sharedInstance().setActive(true) }
       try audio.start()
     } catch {
-      if !call.connected { fail(call, reason: "audio") }
-      else if call.downSince == nil { call.downSince = .now() }
+      if !call.connected {
+        fail(call, reason: "audio")
+      } else if call.downSince == nil {
+        call.downSince = .now()
+      }
       if call.reopenAfter != nil { call.reopenAfter = .now() + Self.interruptionRetry }
       return
     }

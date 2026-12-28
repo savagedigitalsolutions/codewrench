@@ -213,8 +213,11 @@ final class DirectorPhone: NSObject, PKPushRegistryDelegate, @unchecked Sendable
       // An unusable topic is not worth losing the call for.
       ring = DirectorRing(id: id, environment: environment, topic: opaque(sent["topicId"]))
       remaining = expires - now
-      if seen.contains(id) { refusal = .duplicate }
-      else if remaining < -Self.clockSlack { refusal = .expired }
+      if seen.contains(id) {
+        refusal = .duplicate
+      } else if remaining < -Self.clockSlack {
+        refusal = .expired
+      }
       seen = Array((seen + [id]).suffix(50))
     } else {
       ring = DirectorRing(id: UUID().uuidString, environment: "", topic: nil)

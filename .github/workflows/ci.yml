@@ -420,7 +420,7 @@ jobs:
     # Skip only on an explicit "no": a gate job that failed or errored leaves the
     # output empty, and that must run the lint rather than silently skip it.
     if: ${{ !cancelled() && needs.mobile_native_changes.outputs.changed != 'false' }}
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 10
     steps:
       - name: Checkout
@@ -439,6 +439,9 @@ jobs:
           run-install: |
             args:
               - --filter=@t3tools/scripts...
+
+      - name: Parse Director Swift Sources
+        run: swiftc -frontend -parse apps/mobile/modules/t3-native-controls/ios/T3Director*.swift
 
       - name: Install mobile native static analysis tools
         run: brew bundle install --file apps/mobile/Brewfile

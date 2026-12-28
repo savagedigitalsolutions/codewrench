@@ -119,8 +119,7 @@ public final class T3DirectorSpeechModule: Module, DirectorPhoneListener {
       self.phone.answered(id: id)
     }.runOnQueue(queue)
 
-    AsyncFunction("queueAudio") {
-      (id: String, utterance: String, audioBase64: String, sampleRate: Double) -> Bool in
+    AsyncFunction("queueAudio") { (id: String, utterance: String, audioBase64: String, sampleRate: Double) -> Bool in
       guard let audio = Data(base64Encoded: audioBase64) else { return false }
       return self.phone.play(id: id, utterance: utterance, audio: audio, sampleRate: sampleRate)
     }.runOnQueue(queue)
@@ -339,9 +338,13 @@ public final class T3DirectorSpeechModule: Module, DirectorPhoneListener {
       // A normal turn can keep gathering audio and levels even if Speech exits early.
       turn.text = ""
       turn.stopRecognition()
-      if turn.finishing != nil { complete(turn) }
-      else if turn.inCall { listenAgain(turn) }
-      else if turn.url == nil { fail(turn) }
+      if turn.finishing != nil {
+        complete(turn)
+      } else if turn.inCall {
+        listenAgain(turn)
+      } else if turn.url == nil {
+        fail(turn)
+      }
       return
     }
     // bestTranscription replaces the whole hypothesis, including revisions to earlier words.
@@ -354,8 +357,11 @@ public final class T3DirectorSpeechModule: Module, DirectorPhoneListener {
     emit(turn)
     if final {
       turn.request = nil
-      if turn.finishing != nil { complete(turn) }
-      else if turn.inCall { listenAgain(turn) }
+      if turn.finishing != nil {
+        complete(turn)
+      } else if turn.inCall {
+        listenAgain(turn)
+      }
     }
   }
 
@@ -538,8 +544,9 @@ private final class SpeechTurn {
   func takeRecent() throws -> AVAudioPCMBuffer {
     let last = Array(samples.suffix(Int(Self.lookback * DirectorSpeechConverter.sampleRate)))
     samples = last
+    guard let format = DirectorSpeechConverter.format else { throw DirectorAudioError.unsupportedFormat }
     guard let buffer = AVAudioPCMBuffer(
-      pcmFormat: DirectorSpeechConverter.format, frameCapacity: AVAudioFrameCount(max(1, last.count))
+      pcmFormat: format, frameCapacity: AVAudioFrameCount(max(1, last.count))
     ), let output = buffer.floatChannelData?[0] else { throw DirectorAudioError.unsupportedFormat }
     for (i, sample) in last.enumerated() { output[i] = Float(sample) / 32_767 }
     buffer.frameLength = AVAudioFrameCount(last.count)

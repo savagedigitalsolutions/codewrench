@@ -19,14 +19,15 @@ private final class PendingBuffer: @unchecked Sendable {
 /// survives a change from the phone to AirPods or the car.
 final class DirectorSpeechConverter {
   static let sampleRate = 16_000.0
-  static let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1)!
+  static let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1)
 
   private let converter: AVAudioConverter
   private let ratio: Double
 
   init?(sampleRate: Double) {
     guard let input = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1),
-          let converter = AVAudioConverter(from: input, to: Self.format) else { return nil }
+          let format = Self.format,
+          let converter = AVAudioConverter(from: input, to: format) else { return nil }
     self.converter = converter
     ratio = Self.sampleRate / sampleRate
   }
@@ -34,7 +35,8 @@ final class DirectorSpeechConverter {
   /// Nil means the audio is unusable. An empty buffer only means the converter wants more.
   func convert(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
     let capacity = AVAudioFrameCount((Double(buffer.frameLength) * ratio).rounded(.up)) + 64
-    guard let output = AVAudioPCMBuffer(pcmFormat: Self.format, frameCapacity: capacity) else {
+    guard let format = Self.format,
+          let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else {
       return nil
     }
     let pending = PendingBuffer(buffer)
@@ -326,8 +328,7 @@ final class DirectorCallAudio: @unchecked Sendable {
       guard pieces[index].buffer.format.sampleRate == playbackRate else { break }
       guard !pieces[index].scheduled else { continue }
       pieces[index].scheduled = true
-      player.scheduleBuffer(pieces[index].buffer, completionCallbackType: .dataPlayedBack) {
-        [weak self] _ in
+      player.scheduleBuffer(pieces[index].buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
         self?.queue.async { self?.played(thisRun) }
       }
     }
@@ -354,7 +355,7 @@ final class DirectorCallAudio: @unchecked Sendable {
     let count = data.count / 2
     let size = Int(format.sampleRate / 4)
     var buffers: [AVAudioPCMBuffer] = []
-    data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Void in
+    data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
       for offset in stride(from: 0, to: count, by: size) {
         let length = min(size, count - offset)
         guard let buffer = AVAudioPCMBuffer(
@@ -379,7 +380,7 @@ final class DirectorCallAudio: @unchecked Sendable {
     var rate = 0
     var offset = 12
     while offset + 8 <= bytes.count {
-      let name = String(decoding: bytes[offset..<offset + 4], as: UTF8.self)
+      let name = String(bytes: bytes[offset..<offset + 4], encoding: .utf8)
       let start = offset + 8
       // A streamed file may carry a placeholder length.
       let end = min(bytes.count, start + number(offset + 4, 4))

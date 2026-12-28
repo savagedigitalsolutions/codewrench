@@ -753,6 +753,7 @@ private class DiffCanvasView(context: Context) : View(context) {
   var onVisibleRowsChanged: ((Int, Int) -> Unit)? = null
 
   fun prepareRows() = drawing.prepareRows(tokensByRowId, style, width)
+
   fun useCodeLayouts(layouts: CodeLayoutCache) {
     drawing.codeLayouts = layouts
   }
