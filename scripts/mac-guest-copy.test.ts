@@ -29,7 +29,12 @@ case "$1" in
   clone) touch "$here/vm" ;;
   set) ;;
   run) echo $$ > "$here/run.pid"; exec sleep 300 ;;
-  stop) kill "$(cat "$here/run.pid")" ;;
+  stop)
+    # Like the real one, it comes back once the guest has ended, or after ten seconds.
+    guest=$(cat "$here/run.pid")
+    kill "$guest"
+    for _ in {1..200}; do kill -0 "$guest" 2>/dev/null || break; sleep 0.05; done
+    ;;
   delete) rm "$here/vm" ;;
   exec)
     shift
