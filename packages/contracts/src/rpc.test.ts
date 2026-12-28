@@ -108,8 +108,13 @@ describe("Director wire compatibility", () => {
     ],
     [
       WS_METHODS.directorCommand,
-      { _tag: "board.update", globalConcurrency: 6 },
-      { _tag: "board.update", globalConcurrency: 7 },
+      { _tag: "board.update", globalConcurrency: 12 },
+      { _tag: "board.update", globalConcurrency: 13 },
+    ],
+    [
+      WS_METHODS.directorCommand,
+      { _tag: "lane.update", agentId: "agent_1", maxConcurrent: 6 },
+      { _tag: "lane.update", agentId: "agent_1", maxConcurrent: 7 },
     ],
     [WS_METHODS.directorEventsPage, { kindPrefix: "shadow.", limit: 50 }, { limit: 500 }],
   ] as const)("retains request validation for %s", (method, valid, invalid) => {

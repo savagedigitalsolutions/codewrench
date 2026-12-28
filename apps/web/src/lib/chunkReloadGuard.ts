@@ -29,6 +29,30 @@ export function reloadOnceForChunkLoadError(
   return true;
 }
 
+let chunkFailedWhileRunning = false;
+
+/** True once a page of the running app failed to download, so its error is about the connection. */
+export function didChunkFailWhileRunning(): boolean {
+  return chunkFailedWhileRunning;
+}
+
+/**
+ * For a chunk that fails once the app is running. Offline, or with the server away, a reload would
+ * swap the whole app for the browser's error page, so reload only when the server answers.
+ */
+export async function reloadOnceIfServerAnswers(
+  probe: () => Promise<{ readonly ok: boolean }> = () => fetch("/", { cache: "no-store" }),
+  reloadOnce: () => boolean = reloadOnceForChunkLoadError,
+): Promise<boolean> {
+  chunkFailedWhileRunning = true;
+  try {
+    if (!(await probe()).ok) return false;
+  } catch {
+    return false;
+  }
+  return reloadOnce();
+}
+
 /** Clears the guard after a successful boot so a later stale deploy can reload again. */
 export function clearChunkReloadGuard(getStorage: () => Storage = () => window.sessionStorage) {
   try {

@@ -15,10 +15,13 @@ import type {
   DirectorEvidenceSpec,
   DirectorItemId,
   DirectorItemState,
+  DirectorJobKind,
   DirectorPriority,
   ProjectId,
 } from "@t3tools/contracts";
 
+import { INTAKE_QUESTION_LIMIT, isUrgentWork } from "./DirectorUrgency.ts";
+import { objectiveKey } from "./DirectorPolicy.ts";
 import { iso } from "./DirectorDecide.ts";
 
 export type ScoutSource = "threads" | "leads" | "health" | "goals";
@@ -38,11 +41,29 @@ export interface ScoutFinding {
   readonly acceptance: ReadonlyArray<DirectorEvidenceSpec>;
   readonly priority: DirectorPriority;
   readonly expectedMinutes: number;
+  /** Optional explicit job kind; if omitted, `scoutFindingJobKind` derives it from the finding. */
+  readonly jobKind?: DirectorJobKind;
   readonly review?: Pick<ScoutFinding, "title" | "spec" | "acceptance" | "expectedMinutes">;
   readonly projectId?: ProjectId | null;
   /** A project named by the source itself (an agent-state entry's project), for routing. */
   readonly project?: string;
 }
+
+/**
+ * Resolves the job kind a Scout finding should be filed with so `ModelGuide` picks the run model
+ * instead of falling back to an agent's local `helperModelSelection`.
+ * - Explicit `finding.jobKind` wins when provided.
+ * - Findings with a review step or from `"leads"` use `"copy"`.
+ * - Goal findings from `"goals"` use `"planning"`.
+ * - Operational/engineering findings from `"threads"`, `"health"`, or any other non-`"leads"`
+ *   source default to `"build"`.
+ */
+export const scoutFindingJobKind = (finding: ScoutFinding): DirectorJobKind => {
+  if (finding.jobKind) return finding.jobKind;
+  if (finding.review || finding.source === "leads") return "copy";
+  if (finding.source === "goals") return "planning";
+  return "build";
+};
 
 /** The part of an agent that routing reads. */
 export interface ScoutRouteAgent {
@@ -152,6 +173,7 @@ export interface ScoutItemView {
   readonly id: DirectorItemId;
   readonly state: DirectorItemState;
   readonly updatedAt: string;
+  readonly withdrawnBySource?: boolean;
 }
 
 export interface ScoutCaps {
@@ -205,6 +227,9 @@ export interface ScoutReconcileInput {
   readonly items: ReadonlyMap<DirectorItemId, ScoutItemView>;
   /** Items the scout made today, per source. */
   readonly createdToday: ReadonlyMap<ScoutSource, number>;
+  /** Includes work filed outside the scout, without charging it to the scout caps. */
+  readonly openObjectives?: ReadonlyArray<ReadonlyArray<DirectorEvidenceSpec>>;
+  readonly openQuestions?: number;
   readonly caps: ScoutCaps;
   readonly now: number;
 }
@@ -220,9 +245,13 @@ const eligible = (
   if (row.seenScans < CONFIRM_SCANS) return { ok: false, held: null };
   const review = row.reviewItemId === null ? undefined : items.get(row.reviewItemId);
   if (review && isOpenItemState(review.state)) return { ok: false, held: null };
-  if (row.openedCount === 0 || row.itemId === null) return { ok: true };
+  if (row.itemId === null) return { ok: true };
   const item = items.get(row.itemId);
   if (item !== undefined && isOpenItemState(item.state)) return { ok: false, held: null };
+  // A clear resets the per-run cap, never a live item or a dismissal. A source
+  // withdrawal (unstarted work) is not Owner saying "not now".
+  if (row.openedCount === 0 && (!item || item.state === "done" || item.withdrawnBySource))
+    return { ok: true };
   if (row.openedCount >= MAX_OPENS_PER_RUN) return { ok: false, held: "keeps_coming_back" };
   const finishedAt = Date.parse(item?.updatedAt ?? row.lastOpenedAt ?? row.firstSeenAt);
   const dismissed = item !== undefined && (item.state === "cancelled" || item.state === "failed");
@@ -320,12 +349,20 @@ export const reconcileScout = (input: ScoutReconcileInput): ScoutPlan => {
       a.row.firstSeenAt.localeCompare(b.row.firstSeenAt) ||
       a.finding.key.localeCompare(b.finding.key),
   );
+  const occupied = new Set(input.openObjectives?.map(objectiveKey));
   for (const candidate of ordered) {
+    const key = objectiveKey(candidate.finding.acceptance);
+    if (key && occupied.has(key)) continue;
     const source = candidate.finding.source;
     const thisScan = perSource.get(source) ?? 0;
     const today = (input.createdToday.get(source) ?? 0) + thisScan;
     const slots = candidate.finding.review ? 2 : 1;
     if (
+      ((input.openQuestions ?? 0) > INTAKE_QUESTION_LIMIT &&
+        !isUrgentWork({
+          priority: candidate.finding.priority,
+          sourceKey: candidate.finding.key,
+        })) ||
       openLeft < slots ||
       thisScan + slots > input.caps.perScan ||
       today + slots > input.caps.perDay
@@ -335,6 +372,7 @@ export const reconcileScout = (input: ScoutReconcileInput): ScoutPlan => {
     }
     perSource.set(source, thisScan + slots);
     openLeft -= slots;
+    if (key) occupied.add(key);
     create.push(candidate);
   }
   return { ledger: [...ledger.values()], create, close, deferred, held };

@@ -29,6 +29,7 @@ import { OtlpTracer, OtlpSerialization } from "effect/unstable/observability";
 
 import * as ServerConfig from "./config.ts";
 import { ASSET_ROUTE_PREFIX, resolveAsset } from "./assets/AssetAccess.ts";
+import { gitBlobResponse } from "./assets/GitBlobResponse.ts";
 import { githubMediaResponse } from "./assets/GitHubMediaFetch.ts";
 import { statMediaFile, streamMediaFile, type OpenMediaFile } from "./assets/MediaFile.ts";
 import {
@@ -420,6 +421,18 @@ export const assetRouteLayer = HttpRouter.add(
             headers: { "cache-control": "private, no-store", "x-content-type-options": "nosniff" },
           }),
         ),
+      );
+    }
+    if (asset.kind === "git-blob") {
+      return yield* gitBlobResponse(asset).pipe(
+        Effect.tapError((cause) =>
+          Effect.logWarning("Failed to read a changed image from Git.", {
+            objectId: asset.objectId,
+            cause,
+          }),
+        ),
+        // Cleaned-up worktrees and pruned objects outlive their links.
+        Effect.orElseSucceed(() => HttpServerResponse.text("Not Found", { status: 404 })),
       );
     }
     return yield* assetFileResponse(

@@ -684,6 +684,12 @@ interface ComposerDraftStoreState {
   ) => void;
   removeTerminalContext: (threadRef: ComposerThreadTarget, contextId: string) => void;
   clearTerminalContexts: (threadRef: ComposerThreadTarget) => void;
+  editReviewNote: (
+    threadRef: ComposerThreadTarget,
+    kind: "preview" | "code",
+    id: string,
+    text: string,
+  ) => void;
   addPreviewAnnotation: (
     threadRef: ComposerThreadTarget,
     annotation: PreviewAnnotationPayload,
@@ -3941,6 +3947,42 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               nextDraftsByThreadKey[threadKey] = nextDraft;
             }
             return { draftsByThreadKey: nextDraftsByThreadKey };
+          });
+        },
+        editReviewNote: (threadRef, kind, id, text) => {
+          const threadKey = resolveComposerDraftKey(get(), threadRef);
+          if (!threadKey) return;
+          set((state) => {
+            const draft = state.draftsByThreadKey[threadKey];
+            if (!draft) return state;
+            let next;
+            if (kind === "preview") {
+              const previous = draft.previewAnnotations.find((note) => note.id === id);
+              if (!previous || previous.comment === text) return state;
+              const edited = { ...previous, comment: text };
+              const reference = previewAnnotationContextReference(edited);
+              next = {
+                ...draft,
+                previewAnnotations: draft.previewAnnotations.map((note) =>
+                  note === previous ? edited : note,
+                ),
+                prompt: replaceComposerContextReferences(draft.prompt, (link) =>
+                  link.contextId === reference.contextId && link.kind === reference.kind
+                    ? formatInlineContextReference(reference)
+                    : link.source,
+                ),
+              };
+            } else {
+              const previous = draft.reviewComments.find((note) => note.id === id);
+              if (!previous || previous.text === text) return state;
+              next = {
+                ...draft,
+                reviewComments: draft.reviewComments.map((note) =>
+                  note === previous ? { ...note, text } : note,
+                ),
+              };
+            }
+            return { draftsByThreadKey: { ...state.draftsByThreadKey, [threadKey]: next } };
           });
         },
         addPreviewAnnotation: (threadRef, annotation, options) => {

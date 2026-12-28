@@ -7,8 +7,8 @@ import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { setTimelineInsertions, type TimelineInsertedRow } from "../../chat/timelineInsertions";
 
 /**
- * Confirms in the Director's own chat each outcome Owner added, by voice, typing or Today's box:
- * a chip at the moment it was added that names the items it became, and opens Today.
+ * Confirms in the Director's own chat each outcome Owner added, by voice, typing or the Inbox:
+ * a chip at the moment it was added that names the items it became, and opens Inbox.
  */
 export function useOutcomeChips({
   environmentId,
@@ -81,7 +81,7 @@ function OutcomeChipRow({ chip, onOpen }: { chip: OutcomeChip; onOpen: () => voi
         type="button"
         data-wb-task-chip=""
         data-wb-chip-status={planning ? "working" : "done"}
-        aria-label={`${label}: ${chip.title}. Open Today`}
+        aria-label={`${label}: ${chip.title}. Open Inbox`}
         onClick={onOpen}
       >
         <span data-wb-chip-icon="">{icon}</span>

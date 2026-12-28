@@ -1,4 +1,8 @@
-import type { DirectorBoard, WorkspaceAgent } from "@t3tools/contracts";
+import {
+  DIRECTOR_GLOBAL_CONCURRENCY_MAX,
+  type DirectorBoard,
+  type WorkspaceAgent,
+} from "@t3tools/contracts";
 import { Archive, ArrowLeft, ArrowRight, Check, Plus, ShieldCheck, X } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 
@@ -299,11 +303,13 @@ export function FirstRun({
               value={concurrency}
               onChange={(event) => setConcurrency(Number(event.target.value))}
             >
-              {[1, 2, 3, 4, 5, 6].map((n) => (
-                <option key={n} value={n}>
-                  {n}
-                </option>
-              ))}
+              {Array.from({ length: DIRECTOR_GLOBAL_CONCURRENCY_MAX }, (_, index) => index + 1).map(
+                (n) => (
+                  <option key={n} value={n}>
+                    {n}
+                  </option>
+                ),
+              )}
             </select>
           </div>
           <label data-wb-checkbox="" data-wb-d2-suggest="">

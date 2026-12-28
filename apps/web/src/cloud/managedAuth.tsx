@@ -75,7 +75,7 @@ export function ManagedRelayAuthProvider({ children }: { readonly children: Reac
 
     if (!isSignedIn || !userId) {
       deactivateManagedRelayAuthentication();
-      if (previousAccount !== null) {
+      if (previousAccount !== undefined && previousAccount !== null) {
         void queueAccountCleanup();
       }
     } else {

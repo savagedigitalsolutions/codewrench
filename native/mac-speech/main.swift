@@ -1,6 +1,6 @@
 // codewrench-speech: on-device dictation for the CodeWrench desktop app (macOS only).
 //
-// Reads the default microphone itself and prints newline-delimited JSON on stdout:
+// Normally reads the default microphone itself and prints newline-delimited JSON on stdout:
 //   {"type":"ready"}                          listening has begun
 //   {"type":"segment", "sessionId":..., "segmentId":..., "revision":..., "text":..., "final":...}
 //   {"type":"final","text":"..."}             the whole transcript, once, then the helper exits
@@ -36,6 +36,14 @@ let arguments = CommandLine.arguments
 var locale = Locale.current
 if let index = arguments.firstIndex(of: "--locale"), index + 1 < arguments.count {
   locale = Locale(identifier: arguments[index + 1])
+}
+
+// Also pass --probe so an older binary that ignores --stdin-pcm16 exits
+// without starting microphone dictation or requesting any permissions.
+if arguments.contains("--stdin-pcm16") {
+  let call = CallSpeech()
+  call.start(locale: locale)
+  dispatchMain()
 }
 
 if arguments.contains("--probe") {

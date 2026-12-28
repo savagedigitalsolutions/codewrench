@@ -14,6 +14,7 @@ import { GitHubRoutingSettings } from "./GitHubRoutingSettings";
 export function ConnectionsRouteScreen() {
   const {
     connectedEnvironments,
+    onPairAgainEnvironment,
     onReconnectEnvironment,
     onRemoveEnvironmentPress,
     onSetEnvironmentEnabled,
@@ -23,7 +24,13 @@ export function ConnectionsRouteScreen() {
   } = useRemoteConnections();
   const navigation = useNavigation();
   const insets = useSafeAreaInsets();
-  const [expandedId, setExpandedId] = useState<EnvironmentId | null>(null);
+  const [expandedId, setExpandedId] = useState<EnvironmentId | null>(
+    () =>
+      connectedEnvironments.find(
+        (environment) =>
+          environment.isEnabled && !environment.isRelayManaged && environment.credentialRejected,
+      )?.environmentId ?? null,
+  );
   const handleToggle = useCallback((environmentId: EnvironmentId) => {
     setExpandedId((prev) => (prev === environmentId ? null : environmentId));
   }, []);
@@ -65,6 +72,7 @@ export function ConnectionsRouteScreen() {
           environments={connectedEnvironments}
           expandedId={expandedId}
           onToggle={handleToggle}
+          onPairAgain={onPairAgainEnvironment}
           onReconnect={onReconnectEnvironment}
           onRemove={onRemoveEnvironmentPress}
           onSetEnabled={onSetEnvironmentEnabled}

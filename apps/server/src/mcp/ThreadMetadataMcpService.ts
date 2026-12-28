@@ -121,6 +121,13 @@ function metadataCommand(input: {
         threadId: input.threadId,
         linkedPullRequest: null,
       };
+    case "move_project":
+      return {
+        type: "thread.metadata.update",
+        commandId: input.commandId,
+        threadId: input.threadId,
+        projectId: input.update.projectId!,
+      };
   }
 }
 
@@ -132,6 +139,7 @@ function resultFromThread(input: {
 }): ThreadMetadataMcpUpdateResult {
   return {
     threadId: input.thread.id,
+    projectId: input.thread.projectId,
     action: input.action,
     commandId: input.commandId,
     sequence: input.sequence,
@@ -225,6 +233,19 @@ const make = Effect.gen(function* () {
               [],
             )
             .pipe(Effect.mapError(threadLookupFailure));
+    if (input.action === "move_project" && input.projectId !== parent.thread.projectId) {
+      const settings = yield* serverSettings.getSettings.pipe(
+        Effect.mapError((error) =>
+          failure("orchestration_error", `Unable to read server settings: ${errorMessage(error)}`),
+        ),
+      );
+      if (!settings.enableAgentCrossProjectAccess) {
+        return yield* failure(
+          "capability_denied",
+          "Cross-project access is disabled; enable cross-project agent access to move threads to another project.",
+        );
+      }
+    }
     const requestKey =
       input.clientRequestId === undefined
         ? yield* crypto.randomUUIDv4.pipe(Effect.orDie)

@@ -1,3 +1,6 @@
+/** `Notifications.DEFAULT_ACTION_IDENTIFIER`, kept here so these helpers load without the app. */
+const DEFAULT_ACTION = "expo.modules.notifications.actions.DEFAULT";
+
 function dataFromNotificationResponse(response: unknown): Record<string, unknown> | null {
   if (typeof response !== "object" || response === null) {
     return null;
@@ -148,11 +151,17 @@ export function extractDirectorNotificationTarget(
   if (environmentId.length > 0 && decisionKey.length > 0) {
     return { environmentId, focusDecisionKey: decisionKey };
   }
-  if (typeof data.deepLink === "string" && data.deepLink.startsWith("/director?")) {
+  if (
+    typeof data.deepLink === "string" &&
+    /^\/(?:director(?:\/today)?|today)\?/.test(data.deepLink)
+  ) {
     try {
       const url = new URL(data.deepLink, "https://codewrench.local");
       const envFromLink = url.searchParams.get("environmentId")?.trim() ?? "";
-      const keyFromLink = url.searchParams.get("focusDecisionKey")?.trim() ?? "";
+      const keyFromLink =
+        (url.searchParams.get("focusDecisionKey") ?? url.searchParams.get("decisionKey"))?.trim() ??
+        "";
+      if (environmentId && environmentId !== envFromLink) return null;
       if (envFromLink.length > 0 && keyFromLink.length > 0) {
         return { environmentId: envFromLink, focusDecisionKey: keyFromLink };
       }
@@ -174,20 +183,45 @@ export function isAgentSummaryNotification(response: unknown): boolean {
   );
 }
 
+export interface DirectorCallTap {
+  readonly environmentId: string;
+  readonly topicId: string;
+}
+
+/** What to call the Director about, when the alert itself was tapped and not one of its buttons. */
+export function extractDirectorCallTap(response: unknown): DirectorCallTap | null {
+  const data = dataFromNotificationResponse(response);
+  const environmentId = typeof data?.environmentId === "string" ? data.environmentId.trim() : "";
+  const topicId = typeof data?.topicId === "string" ? data.topicId.trim() : "";
+  // The server takes only this shape; anything else would fail the call instead of starting one.
+  if (!environmentId || !/^[\w:.-]{1,100}$/.test(topicId)) return null;
+  const action = (response as { readonly actionIdentifier?: unknown }).actionIdentifier;
+  return action === DEFAULT_ACTION ? { environmentId, topicId } : null;
+}
+
 export function routeAgentNotificationResponseOnce(input: {
   readonly handledResponseIds: Set<string>;
   readonly response: unknown;
   readonly navigate: (deepLink: string) => void;
+  /** The screen opens as always; the call goes over it. */
+  readonly callDirector?: (tap: DirectorCallTap) => void;
 }): void {
   const responseId = identifierFromNotificationResponse(input.response);
   if (responseId && input.handledResponseIds.has(responseId)) {
     return;
   }
-  if (responseId) {
-    input.handledResponseIds.add(responseId);
+  let deepLink = extractAgentNotificationDeepLink(input.response);
+  if (!deepLink) {
+    const target = extractDirectorNotificationTarget(input.response);
+    if (target) {
+      deepLink = `/director?environmentId=${encodeURIComponent(target.environmentId)}&focusDecisionKey=${encodeURIComponent(target.focusDecisionKey)}&focusNonce=${Date.now()}`;
+    } else if (isAgentSummaryNotification(input.response)) {
+      deepLink = "/notifications";
+    }
   }
-  const deepLink = extractAgentNotificationDeepLink(input.response);
-  if (deepLink) {
-    input.navigate(deepLink);
-  }
+  if (!deepLink) return;
+  input.navigate(deepLink);
+  const tap = extractDirectorCallTap(input.response);
+  if (tap) input.callDirector?.(tap);
+  if (responseId) input.handledResponseIds.add(responseId);
 }

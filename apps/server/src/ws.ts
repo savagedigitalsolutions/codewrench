@@ -58,6 +58,8 @@ import {
   type FileManagerRevealKind,
   type OrchestrationClientOrigin,
   type OrchestrationV2Command,
+  type OrchestrationV2ServerCommand,
+  type OrchestrationV2ThreadLaunchInput,
   type GitActionProgressEvent,
   type GitManagerServiceError,
   type MessageId,
@@ -173,6 +175,7 @@ import {
   buildBoundedThreadProjection,
   THREAD_HISTORY_PAGE_POLICY,
   THREAD_HISTORY_QUERY_BYTE_BUDGET,
+  THREAD_INITIAL_QUERY_BYTE_BUDGET,
   THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
 } from "./orchestration-v2/threadHistoryPaging.ts";
 import {
@@ -255,6 +258,7 @@ import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import {
   isOwnerSession,
   workspaceFileReachForSession,
+  requiredScopeForAssetUrl,
   requiredScopeForDeviceList,
   requiredScopeForRpcMethod,
 } from "./auth/RpcAuthorization.ts";
@@ -614,6 +618,58 @@ export function releaseQuotaAfterResetCredit(input: {
   });
 }
 
+type ClientSession = Parameters<typeof isOwnerSession>[0];
+
+/** A client's command with its provenance written by the server, from the session that sent it. */
+export const stampClientCommand = (
+  session: ClientSession,
+  command: OrchestrationV2Command,
+): OrchestrationV2ServerCommand =>
+  ThreadManagementService.withOwnerSession(
+    ThreadManagementService.withCreationProvenance(command, {
+      createdBy: "user",
+      creationSource: "creationSource" in command ? command.creationSource : "web",
+    }),
+    isOwnerSession(session),
+  );
+
+/** A client's thread launch, with the same provenance for its first message. */
+export const clientLaunchInput = (
+  session: ClientSession,
+  input: OrchestrationV2ThreadLaunchInput,
+): ThreadLaunchService.ThreadLaunchInput => ({
+  ...(input.prepareOnly === undefined ? {} : { prepareOnly: input.prepareOnly }),
+  commandId: input.commandId,
+  ...(input.threadId === undefined ? {} : { threadId: input.threadId }),
+  ...(input.reuseExistingThread === undefined
+    ? {}
+    : { reuseExistingThread: input.reuseExistingThread }),
+  projectId: input.projectId,
+  title: input.title,
+  ...(input.generateTitle === undefined ? {} : { generateTitle: input.generateTitle }),
+  modelSelection: input.modelSelection,
+  runtimeMode: input.runtimeMode,
+  interactionMode: input.interactionMode,
+  workspaceStrategy: input.workspaceStrategy,
+  ...(input.initialMessage === undefined
+    ? {}
+    : {
+        initialMessage: {
+          ...(input.initialMessage.messageId === undefined
+            ? {}
+            : { messageId: input.initialMessage.messageId }),
+          text: input.initialMessage.text,
+          attachments: input.initialMessage.attachments,
+          ...(input.initialMessage.context === undefined
+            ? {}
+            : { context: input.initialMessage.context }),
+        },
+      }),
+  createdBy: "user",
+  ...(isOwnerSession(session) ? { ownerSession: true } : {}),
+  creationSource: input.creationSource ?? "web",
+});
+
 export function shouldUseBoundedThreadSnapshot(input: {
   readonly acceptBoundedSnapshot?: boolean;
 }): boolean {
@@ -889,7 +945,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
         useBoundedSnapshot
           ? threadManagement.getThreadSnapshotWindow(input.threadId, {
               rowLimit: THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
-              byteBudget: THREAD_HISTORY_QUERY_BYTE_BUDGET,
+              byteBudget: THREAD_INITIAL_QUERY_BYTE_BUDGET,
               userTurnLimit: THREAD_HISTORY_PAGE_POLICY.maxUserTurns,
             })
           : threadManagement.getThreadSnapshot(input.threadId)
@@ -937,6 +993,11 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
       );
       if (input.afterSequence > highWater) {
         return yield* snapshotThenLive();
+      }
+      // The live stream subscribes before reading the persisted tail. An
+      // up-to-date cursor needs neither a replay estimate nor an empty page.
+      if (input.afterSequence === highWater) {
+        return Stream.concat(completionMarker, eventStreamFrom(highWater));
       }
       const stats = yield* applicationEvents
         .getAgentReplayStats({
@@ -2033,10 +2094,7 @@ const makeWsRpcLayer = (
             startup
               .enqueueCommand(
                 ThreadMessageIntake.dispatchCommand(
-                  ThreadManagementService.withCreationProvenance(command, {
-                    createdBy: "user",
-                    creationSource: "creationSource" in command ? command.creationSource : "web",
-                  }),
+                  stampClientCommand(currentSession, command),
                 ).pipe(Effect.provide(intakeContext)),
               )
               .pipe(
@@ -2178,39 +2236,9 @@ const makeWsRpcLayer = (
             ORCHESTRATION_V2_WS_METHODS.launchThread,
             startup
               .enqueueCommand(
-                ThreadMessageIntake.launchThread({
-                  ...(input.prepareOnly === undefined ? {} : { prepareOnly: input.prepareOnly }),
-                  commandId: input.commandId,
-                  ...(input.threadId === undefined ? {} : { threadId: input.threadId }),
-                  ...(input.reuseExistingThread === undefined
-                    ? {}
-                    : { reuseExistingThread: input.reuseExistingThread }),
-                  projectId: input.projectId,
-                  title: input.title,
-                  ...(input.generateTitle === undefined
-                    ? {}
-                    : { generateTitle: input.generateTitle }),
-                  modelSelection: input.modelSelection,
-                  runtimeMode: input.runtimeMode,
-                  interactionMode: input.interactionMode,
-                  workspaceStrategy: input.workspaceStrategy,
-                  ...(input.initialMessage === undefined
-                    ? {}
-                    : {
-                        initialMessage: {
-                          ...(input.initialMessage.messageId === undefined
-                            ? {}
-                            : { messageId: input.initialMessage.messageId }),
-                          text: input.initialMessage.text,
-                          attachments: input.initialMessage.attachments,
-                          ...(input.initialMessage.context === undefined
-                            ? {}
-                            : { context: input.initialMessage.context }),
-                        },
-                      }),
-                  createdBy: "user",
-                  creationSource: input.creationSource ?? "web",
-                }).pipe(Effect.provide(intakeContext)),
+                ThreadMessageIntake.launchThread(clientLaunchInput(currentSession, input)).pipe(
+                  Effect.provide(intakeContext),
+                ),
               )
               .pipe(
                 Effect.tap(() =>
@@ -3659,6 +3687,12 @@ const makeWsRpcLayer = (
                   workspaceRoot: input.resource.cwd,
                 });
               }
+              if (input.resource._tag === "review-image") {
+                return yield* issueAssetUrl({
+                  resource: input.resource,
+                  reviewImage: yield* review.locateImage(input.resource),
+                });
+              }
               if (input.resource._tag === "project-favicon") {
                 const project = yield* projectStore
                   .findActiveByWorkspaceRoot(input.resource.cwd)
@@ -3720,6 +3754,7 @@ const makeWsRpcLayer = (
                 workspaceRoot: thread.thread.worktreePath ?? project.value.workspaceRoot,
               });
             }).pipe(
+              (issue) => authorizeEffect(requiredScopeForAssetUrl(input.resource), issue),
               // A phone can only show the reason it is sent; the host keeps the path too.
               Effect.tapError((error) =>
                 Effect.logWarning("assets.createUrl failed", {

@@ -477,7 +477,7 @@ describe("environment shell synchronization", () => {
               ),
             ),
         });
-        const shellState = yield* makeEnvironmentShellState().pipe(
+        const shellState = yield* makeEnvironmentShellState({ wakeDelayMs: 100 }).pipe(
           Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
           Effect.provideService(Persistence.EnvironmentCacheStore, cache),
           Effect.provideService(ShellSnapshotLoader.ShellSnapshotLoader, snapshotLoader),
@@ -511,7 +511,9 @@ describe("environment shell synchronization", () => {
         // The supervisor confirmed the socket after the app came back. The list
         // waits a moment so the open thread refreshes first.
         yield* Queue.offer(wakeConfirmations, undefined);
-        yield* TestClock.adjust("1 second");
+        yield* TestClock.adjust("99 millis");
+        expect(yield* Ref.get(capturedAfterSequences)).toEqual([10]);
+        yield* TestClock.adjust("1 millis");
         for (let attempt = 0; attempt < 100; attempt += 1) {
           if ((yield* Ref.get(capturedAfterSequences)).length >= 2) break;
           yield* Effect.yieldNow;
@@ -520,7 +522,7 @@ describe("environment shell synchronization", () => {
         yield* Queue.offer(events, { kind: "synchronized" });
 
         yield* Queue.offer(wakeConfirmations, undefined);
-        yield* TestClock.adjust("1 second");
+        yield* TestClock.adjust("100 millis");
         for (let attempt = 0; attempt < 100; attempt += 1) {
           if ((yield* Ref.get(capturedAfterSequences)).length >= 3) break;
           yield* Effect.yieldNow;

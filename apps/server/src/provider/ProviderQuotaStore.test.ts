@@ -3,13 +3,14 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import { assert, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import type { ServerProvider } from "@t3tools/contracts";
+import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as DateTime from "effect/DateTime";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as TestClock from "effect/testing/TestClock";
 import * as KeyValueStore from "effect/unstable/persistence/KeyValueStore";
+import * as ServerSettings from "../serverSettings.ts";
 import * as Quota from "./ProviderQuotaStore.ts";
 import { grokUsageResponseToLimits } from "./Layers/grokUsageLimits.ts";
 
@@ -711,4 +712,175 @@ it.effect(
       assert.isTrue(Quota.blocksModel(wide, "claude-fable-5-2"));
       assert.isTrue(Quota.blocksModel(wide, "claude-opus-5-5"));
     }).pipe(Effect.provide(testLayer)),
+);
+
+it.effect(
+  "bounds unknown-reset holds on telemetry-less custom-endpoint instances and self-recovers after cooldown",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* Quota.ProviderQuotaStore;
+      const localProvider = {
+        instanceId: "local",
+        driver: "claudeAgent",
+        models: [{ slug: "qwen3-coder-next", name: "Qwen3 Coder Next", isCustom: true }],
+        usageLimits: {
+          checkedAt: "1970-01-01T00:00:00.000Z",
+          windows: [],
+          unavailable: { reason: "probeFailed" as const },
+        },
+      } as unknown as ServerProvider;
+
+      yield* store.record("local", null, localProvider);
+      const duringCooldown = yield* store.inspect(localProvider);
+      assert.isTrue(duringCooldown.blocked);
+      assert.equal(
+        duringCooldown.resetAt,
+        DateTime.formatIso(DateTime.makeUnsafe(Quota.CUSTOM_ENDPOINT_UNKNOWN_RESET_TTL_MS)),
+      );
+
+      yield* TestClock.adjust(`${Quota.CUSTOM_ENDPOINT_UNKNOWN_RESET_TTL_MS} millis`);
+      assert.deepEqual(yield* store.inspect(localProvider), { blocked: false, resetAt: null });
+    }).pipe(
+      Effect.provide(
+        Quota.layer.pipe(
+          Layer.provide(KeyValueStore.layerMemory),
+          Layer.provide(
+            ServerSettings.layerTest({
+              providerInstances: {
+                [ProviderInstanceId.make("local")]: {
+                  driver: ProviderDriverKind.make("claudeAgent"),
+                  displayName: "Local LiteLLM",
+                  environment: [
+                    {
+                      name: "ANTHROPIC_BASE_URL",
+                      value: "http://127.0.0.1:4017",
+                      sensitive: false,
+                    },
+                  ],
+                },
+              },
+            }),
+          ),
+        ),
+      ),
+    ),
+);
+
+it.effect(
+  "self-heals an already-persisted resetAt=null record on a custom-endpoint instance without manual release",
+  () =>
+    Effect.gen(function* () {
+      const backing = yield* KeyValueStore.KeyValueStore;
+      const store = yield* Quota.ProviderQuotaStore;
+      // Simulate the pre-fix persisted file: {"reportedAt":0,"resetAt":null}
+      yield* backing.set("instance:local", `{"reportedAt":0,"resetAt":null}`);
+      yield* backing.set("bootstrapped:local", "1");
+
+      const localProvider = {
+        instanceId: "local",
+        driver: "claudeAgent",
+        // Even if models look built-in, ServerSettings ANTHROPIC_BASE_URL identifies the custom endpoint.
+        models: [{ slug: "claude-sonnet-4-6", name: "Sonnet 4.6", isCustom: false }],
+        usageLimits: {
+          checkedAt: "1970-01-01T00:00:00.000Z",
+          windows: [],
+          unavailable: { reason: "unsupported" as const },
+        },
+      } as unknown as ServerProvider;
+
+      // Before the cooldown ceiling elapses, the hold exposes a finite resetAt instead of null.
+      yield* TestClock.adjust("30 seconds");
+      const bounded = yield* store.inspect(localProvider);
+      assert.isTrue(bounded.blocked);
+      assert.equal(
+        bounded.resetAt,
+        DateTime.formatIso(DateTime.makeUnsafe(Quota.CUSTOM_ENDPOINT_UNKNOWN_RESET_TTL_MS)),
+      );
+
+      // After the cooldown ceiling elapses, the pre-existing resetAt=null hold lifts automatically.
+      yield* TestClock.adjust(`${Quota.CUSTOM_ENDPOINT_UNKNOWN_RESET_TTL_MS} millis`);
+      assert.deepEqual(yield* store.inspect(localProvider), { blocked: false, resetAt: null });
+    }).pipe(
+      Effect.provide(
+        Quota.layer.pipe(
+          Layer.provideMerge(KeyValueStore.layerMemory),
+          Layer.provide(
+            ServerSettings.layerTest({
+              providerInstances: {
+                [ProviderInstanceId.make("local")]: {
+                  driver: ProviderDriverKind.make("claudeAgent"),
+                  displayName: "Local LiteLLM",
+                  environment: [
+                    {
+                      name: "ANTHROPIC_BASE_URL",
+                      value: "http://127.0.0.1:4017",
+                      sensitive: false,
+                    },
+                  ],
+                },
+              },
+            }),
+          ),
+        ),
+      ),
+    ),
+);
+
+it.effect(
+  "preserves indefinite unknown-reset holds for standard Claude SaaS subscription accounts",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* Quota.ProviderQuotaStore;
+      const saasClaude = {
+        instanceId: "claude",
+        driver: "claudeAgent",
+        models: [{ slug: "claude-sonnet-4-6", name: "Sonnet 4.6", isCustom: false }],
+        usageLimits: {
+          checkedAt: "1970-01-01T00:00:00.000Z",
+          windows: [],
+          unavailable: { reason: "probeFailed" as const },
+        },
+      } as unknown as ServerProvider;
+
+      yield* store.record("claude", null, saasClaude);
+      yield* TestClock.adjust("30 days");
+      const held = yield* store.inspect(saasClaude);
+      assert.isTrue(held.blocked);
+      assert.isNull(held.resetAt);
+
+      // Fresh SaaS usage-window telemetry releases the hold as usual.
+      const recovered = {
+        ...saasClaude,
+        usageLimits: {
+          checkedAt: DateTime.formatIso(DateTime.makeUnsafe(30 * 24 * 60 * 60_000)),
+          windows: [
+            {
+              id: "five_hour",
+              kind: "session" as const,
+              label: "5h",
+              usedPercent: 12,
+              resetsAt: null,
+            },
+          ],
+        },
+      } as unknown as ServerProvider;
+      assert.deepEqual(yield* store.inspect(recovered), { blocked: false, resetAt: null });
+    }).pipe(
+      Effect.provide(
+        Quota.layer.pipe(
+          Layer.provide(KeyValueStore.layerMemory),
+          Layer.provide(
+            ServerSettings.layerTest({
+              providerInstances: {
+                [ProviderInstanceId.make("claude")]: {
+                  driver: ProviderDriverKind.make("claudeAgent"),
+                  displayName: "Claude SaaS",
+                  environment: [],
+                },
+              },
+            }),
+          ),
+        ),
+      ),
+    ),
 );

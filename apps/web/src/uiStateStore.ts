@@ -32,6 +32,8 @@ export interface PersistedUiState {
   sidebarProjectScopeKey?: string | null;
   sidebarThreadStatusFilter?: string;
   sidebarHideAutomation?: boolean;
+  sidebarGroupByProject?: boolean;
+  sidebarProjectGroupCollapsedByKey?: Record<string, boolean>;
   threadChangedFilesExpansionVersion?: number;
   threadChangedFilesExpandedById?: Record<string, Record<string, boolean>>;
   pullRequestMergeMethod?: string;
@@ -48,6 +50,10 @@ export interface UiProjectState {
   sidebarThreadStatusFilter: SidebarThreadStatusFilter;
   // Scheduled and Director threads stay out of the list until one needs the user.
   sidebarHideAutomation: boolean;
+  // Group active threads below Pinned into collapsible project folders.
+  sidebarGroupByProject: boolean;
+  // Per-project-folder collapse overrides when sidebarGroupByProject is active.
+  sidebarProjectGroupCollapsedByKey: Record<string, boolean>;
 }
 
 export interface UiThreadState {
@@ -72,6 +78,8 @@ const initialState: UiState = {
   sidebarProjectScopeKey: null,
   sidebarThreadStatusFilter: "all",
   sidebarHideAutomation: true,
+  sidebarGroupByProject: false,
+  sidebarProjectGroupCollapsedByKey: {},
   threadLastVisitedAtById: {},
   threadChangedFilesExpandedById: {},
   defaultAdvertisedEndpointKey: null,
@@ -167,6 +175,10 @@ export function parsePersistedState(parsed: PersistedUiState): UiState {
     sidebarProjectScopeKey: sanitizeOptionalKey(parsed.sidebarProjectScopeKey),
     sidebarThreadStatusFilter: normalizeThreadAttentionFilter(parsed.sidebarThreadStatusFilter),
     sidebarHideAutomation: parsed.sidebarHideAutomation !== false,
+    sidebarGroupByProject: parsed.sidebarGroupByProject === true,
+    sidebarProjectGroupCollapsedByKey: sanitizeBooleanRecord(
+      parsed.sidebarProjectGroupCollapsedByKey,
+    ),
     pullRequestMergeMethod: isPullRequestMergeMethod(parsed.pullRequestMergeMethod)
       ? parsed.pullRequestMergeMethod
       : initialState.pullRequestMergeMethod,
@@ -243,6 +255,8 @@ export function persistState(state: UiState): void {
         sidebarProjectScopeKey: state.sidebarProjectScopeKey,
         sidebarThreadStatusFilter: state.sidebarThreadStatusFilter,
         sidebarHideAutomation: state.sidebarHideAutomation,
+        sidebarGroupByProject: state.sidebarGroupByProject,
+        sidebarProjectGroupCollapsedByKey: state.sidebarProjectGroupCollapsedByKey,
         threadChangedFilesExpansionVersion: THREAD_CHANGED_FILES_EXPANSION_VERSION,
         threadChangedFilesExpandedById: state.threadChangedFilesExpandedById,
         pullRequestMergeMethod: state.pullRequestMergeMethod,
@@ -454,6 +468,8 @@ interface UiStateStore extends UiState {
   setSidebarProjectScopeKey: (projectKey: string | null) => void;
   setSidebarThreadStatusFilter: (filter: SidebarThreadStatusFilter) => void;
   setSidebarHideAutomation: (hide: boolean) => void;
+  setSidebarGroupByProject: (grouped: boolean) => void;
+  toggleSidebarProjectGroupCollapsed: (projectKey: string) => void;
   setPullRequestMergeMethod: (method: PullRequestMergeMethod) => void;
   setProjectExpanded: (projectIds: string | readonly string[], expanded: boolean) => void;
   reorderProjects: (
@@ -481,6 +497,20 @@ export const useUiStateStore = create<UiStateStore>((set) => ({
     set((state) =>
       state.sidebarHideAutomation === hide ? state : { ...state, sidebarHideAutomation: hide },
     ),
+  setSidebarGroupByProject: (grouped) =>
+    set((state) =>
+      state.sidebarGroupByProject === grouped
+        ? state
+        : { ...state, sidebarGroupByProject: grouped },
+    ),
+  toggleSidebarProjectGroupCollapsed: (projectKey) =>
+    set((state) => ({
+      ...state,
+      sidebarProjectGroupCollapsedByKey: {
+        ...state.sidebarProjectGroupCollapsedByKey,
+        [projectKey]: !state.sidebarProjectGroupCollapsedByKey[projectKey],
+      },
+    })),
   setPullRequestMergeMethod: (method) => set((state) => setPullRequestMergeMethod(state, method)),
   setProjectExpanded: (projectIds, expanded) =>
     set((state) => setProjectExpanded(state, projectIds, expanded)),

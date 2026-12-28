@@ -15,6 +15,11 @@ export interface ComputerLayoutConfig {
   readonly image: string;
   readonly cpus: number;
   readonly memory: string;
+  /** Total RAM + swap limit (`--memory-swap`), capping swap bleed instead of Podman's 2x default. */
+  readonly memorySwap?: string;
+  /** The shared browser holds every thread's tabs and needs more RAM headroom than a single agent. */
+  readonly sharedBrowserMemory?: string;
+  readonly sharedBrowserMemorySwap?: string;
   readonly pidsLimit: number;
   /**
    * The shared browser's own limit. Every thread's tabs live in that one Chromium, and each tab
@@ -27,8 +32,13 @@ export const CONTAINER_LABEL = "codewrench.computer";
 export const AGENT_LABEL = "codewrench.computer.agent";
 /** The pids limit a container was created with, so a stopped one on an older limit is replaced. */
 export const PIDS_LABEL = "codewrench.computer.pids-limit";
+/** The memory limit a container was created with, so a stopped one on an older limit is replaced. */
+export const MEMORY_LABEL = "codewrench.computer.memory";
+/** The memory+swap limit a container was created with, so a stopped one on an older limit is replaced. */
+export const MEMORY_SWAP_LABEL = "codewrench.computer.memory-swap";
 /** What every container got before the label existed. */
 const UNLABELLED_PIDS_LIMIT = 1024;
+const UNLABELLED_MEMORY = "4g";
 const SOCKET_FILE = "computerd.sock";
 
 /**
@@ -91,6 +101,28 @@ export const createdPidsLimit = (
   return Number.isInteger(value) && value > 0 ? value : UNLABELLED_PIDS_LIMIT;
 };
 
+/** The memory limit a computer should run with. */
+export const memoryFor = (config: ComputerLayoutConfig, agentId: string): string =>
+  agentId === SHARED_BROWSER_AGENT_ID
+    ? (config.sharedBrowserMemory ?? config.memory)
+    : config.memory;
+
+/** The memory+swap limit (`--memory-swap`) a computer should run with, if configured. */
+export const memorySwapFor = (config: ComputerLayoutConfig, agentId: string): string | undefined =>
+  agentId === SHARED_BROWSER_AGENT_ID
+    ? (config.sharedBrowserMemorySwap ?? config.memorySwap)
+    : config.memorySwap;
+
+/** The memory limit a container was created with, read from its labels. */
+export const createdMemory = (
+  labels: Readonly<Record<string, string>> | null | undefined,
+): string => labels?.[MEMORY_LABEL] || UNLABELLED_MEMORY;
+
+/** The memory+swap limit a container was created with, read from its labels. */
+export const createdMemorySwap = (
+  labels: Readonly<Record<string, string>> | null | undefined,
+): string | undefined => labels?.[MEMORY_SWAP_LABEL] || undefined;
+
 export const containerNameFor = (computerId: string) => `codewrench-computer-${computerId}`;
 
 export const computerPaths = (config: ComputerLayoutConfig, computerId: string) => {
@@ -116,6 +148,8 @@ export const podmanRunArgs = (
 ): ReadonlyArray<string> => {
   const paths = computerPaths(config, input.computerId);
   const pidsLimit = pidsLimitFor(config, input.agentId);
+  const memory = memoryFor(config, input.agentId);
+  const memorySwap = memorySwapFor(config, input.agentId);
   return [
     "run",
     "--detach",
@@ -127,6 +161,9 @@ export const podmanRunArgs = (
     `${AGENT_LABEL}=${input.agentId}`,
     "--label",
     `${PIDS_LABEL}=${pidsLimit}`,
+    "--label",
+    `${MEMORY_LABEL}=${memory}`,
+    ...(memorySwap === undefined ? [] : ["--label", `${MEMORY_SWAP_LABEL}=${memorySwap}`]),
     // The shared computer keeps a fixed hostname: Chromium's profile lock names the host that
     // holds it, so a new container id would leave the signed-in profile looking busy.
     ...(input.agentId === SHARED_BROWSER_AGENT_ID
@@ -140,7 +177,8 @@ export const podmanRunArgs = (
     "--cap-drop=all",
     "--security-opt=no-new-privileges",
     `--cpus=${config.cpus}`,
-    `--memory=${config.memory}`,
+    `--memory=${memory}`,
+    ...(memorySwap === undefined ? [] : [`--memory-swap=${memorySwap}`]),
     `--pids-limit=${pidsLimit}`,
     // Outbound only. No --publish: nothing on the host listens for this container.
     "--network=pasta",

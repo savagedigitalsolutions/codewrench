@@ -1,159 +1,257 @@
-import type { VoiceDirectorAgendaItem, VoiceDirectorScreenAction } from "@t3tools/contracts";
-import { type ComponentRef, useEffect, useRef, useState } from "react";
+import { NOT_ANSWERED } from "@t3tools/client-runtime/voice-conversation/director-talk";
+import type { VoiceMeter } from "@t3tools/client-runtime/voice-conversation/meter";
+import { MenuView } from "@react-native-menu/menu";
+import { type ComponentRef, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Keyboard,
   KeyboardAvoidingView,
   Modal,
+  PanResponder,
   Platform,
   Pressable,
   ScrollView,
   TextInput,
   View,
+  useWindowDimensions,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { SymbolView } from "../../components/AppSymbol";
 import { AppText as Text } from "../../components/AppText";
+import { ControlPillMenu } from "../../components/ControlPill";
+import { GlassSurface } from "../../components/GlassSurface";
 import { cn } from "../../lib/cn";
-import { useMobileDirectorCall, type MobileDirectorCallPhase } from "./mobileDirectorCallContext";
+import { DirectorCallGlow } from "./DirectorCallGlow";
+import {
+  CallActionCard,
+  CallAgenda,
+  CallConfirmCard,
+  CallErrorCard,
+  CallIconButton,
+  CallPanel,
+  CallPrompts,
+  CallScreenCard,
+  CallTranscriptLine,
+  CallWorkCard,
+} from "./DirectorCallParts";
+import { DirectorMiniEqualizer, DirectorVoiceOrb } from "./DirectorVoiceOrb";
+import { DirectorVoiceSettings } from "./DirectorVoiceSettingsSheet";
+import { useDirectorCallColors } from "./directorCallColors";
+import {
+  useMobileDirectorCall,
+  type MobileDirectorCallPhase,
+  type MobileDirectorCallStep,
+} from "./mobileDirectorCallContext";
+import { directorActionKey } from "./speechChunks";
 
-function phaseCopy(phase: MobileDirectorCallPhase, handsFree: boolean): string {
+// The shared Android menu draws in the app's own layer, which this full-screen window covers.
+const CallMenu = Platform.OS === "android" ? MenuView : ControlPillMenu;
+
+const STEP_COPY: Record<MobileDirectorCallStep, string> = {
+  lookup: "Looking It Up…",
+  confirm: "Confirming…",
+  send: "Sending It to the Agent…",
+  stop: "Stopping the Work…",
+};
+
+function phaseCopy(
+  phase: MobileDirectorCallPhase,
+  step: MobileDirectorCallStep | null,
+  handsFree: boolean,
+  isHoldingToTalk: boolean,
+): string {
   switch (phase) {
     case "connecting":
       return "Connecting to Director…";
     case "speaking":
-      return "Speaking — tap mic to interrupt";
+      return step === "lookup" ? "Looking It Up · Tap to interrupt" : "Speaking · Tap to interrupt";
     case "listening":
-      return handsFree ? "Listening — auto-sends when you pause" : "Listening — tap to send";
+      if (isHoldingToTalk) return "Listening · Release to send";
+      return handsFree ? "Listening · Pause to send" : "Listening · Tap to send";
     case "transcribing":
       return "Transcribing…";
     case "thinking":
-      return "Checking the board…";
+      return step ? STEP_COPY[step] : "Thinking…";
     case "idle":
-      return "Tap mic to talk";
+      return "Ready · Tap or hold to talk";
   }
 }
 
-function phaseDotClassName(phase: MobileDirectorCallPhase): string {
-  switch (phase) {
-    case "listening":
-      return "bg-emerald-500";
-    case "speaking":
-      return "bg-primary";
-    case "connecting":
-    case "transcribing":
-    case "thinking":
-      return "bg-amber-500";
-    case "idle":
-      return "bg-foreground-muted";
-  }
-}
-
-function actionIcon(kind: VoiceDirectorScreenAction["kind"]) {
-  switch (kind) {
-    case "open_provider_auth":
-      return "person.crop.circle" as const;
-    case "open_sign_in":
-      return "globe" as const;
-    case "open_visual":
-      return "eye" as const;
-    case "open_thread":
-      return "text.bubble" as const;
-    case "open_url":
-      return "arrow.triangle.pull" as const;
-    case "open_item":
-    case "open_today":
-      return "bolt.circle" as const;
-  }
-}
-
-function agendaBadge(kind: VoiceDirectorAgendaItem["kind"]): {
-  readonly label: string;
-  readonly bgClassName: string;
-  readonly textClassName: string;
-} {
-  switch (kind) {
-    case "sign_in":
-      return {
-        label: "Sign-In",
-        bgClassName: "border border-warning-border bg-warning",
-        textClassName: "text-warning-foreground",
-      };
-    case "approval":
-      return {
-        label: "Approval",
-        bgClassName: "bg-primary/15",
-        textClassName: "text-primary-text",
-      };
-    case "question":
-      return {
-        label: "Question",
-        bgClassName: "bg-primary/15",
-        textClassName: "text-primary-text",
-      };
-    case "externalInbox":
-      return {
-        label: "Client",
-        bgClassName: "bg-adaptive-sky-500-a12-a16",
-        textClassName: "text-adaptive-sky-700-300",
-      };
-    case "pr":
-      return {
-        label: "PR",
-        bgClassName: "bg-adaptive-emerald-500-a12-a16",
-        textClassName: "text-adaptive-emerald-700-300",
-      };
-    case "stopped":
-      return {
-        label: "Stopped",
-        bgClassName: "border border-danger-border bg-danger",
-        textClassName: "text-danger-foreground",
-      };
-  }
-}
-
-const QUICK_PROMPTS = [
+const FALLBACK_PROMPTS = [
   "Walk me through what's open",
-  "Open sign-in",
   "Board status",
+  "Open sign-in",
   "Open visual",
 ] as const;
 
+const END_CALL_RED = "#ff3b30";
+
 export function MobileDirectorCallOverlay() {
   const call = useMobileDirectorCall();
+  return call.active ? <ActiveDirectorCall key={call.environmentId} /> : null;
+}
+
+function ActiveDirectorCall() {
+  const call = useMobileDirectorCall();
   const insets = useSafeAreaInsets();
+  const { height } = useWindowDimensions();
+  const colors = useDirectorCallColors();
+  const [driving, setDriving] = useState(false);
+  const previousHandsFree = useRef(false);
+  const { setHandsFree } = call;
+  useEffect(() => {
+    if (driving) return () => setHandsFree(previousHandsFree.current);
+  }, [driving, setHandsFree]);
   const [draft, setDraft] = useState("");
+  const [typing, setTyping] = useState(false);
+  const [panel, setPanel] = useState<"agenda" | "voice" | null>(null);
   const transcriptScrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
+  const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const didLongPressHoldRef = useRef(false);
+  const releaseHoldRef = useRef(call.releaseHoldToTalk);
+  useEffect(() => {
+    releaseHoldRef.current = call.releaseHoldToTalk;
+  }, [call.releaseHoldToTalk]);
+  // Android's Back button closes the keyboard but leaves the field focused.
+  useEffect(() => {
+    const hidden = Keyboard.addListener("keyboardDidHide", () => setTyping(false));
+    return () => hidden.remove();
+  }, []);
 
   const lineCount = call.lines.length;
+  // The orb fills the screen until the owner asks for the conversation or starts typing.
+  const showConversation = call.displayMode === "hybrid" || typing;
   useEffect(() => {
-    if (!call.active || call.minimized || lineCount === 0) return;
+    if (!call.active || call.minimized || !showConversation || lineCount === 0) return;
     const timer = setTimeout(() => {
       transcriptScrollRef.current?.scrollToEnd({ animated: true });
     }, 60);
     return () => clearTimeout(timer);
-  }, [call.active, call.minimized, lineCount]);
+  }, [call.active, call.minimized, lineCount, showConversation]);
+  // The newest words are at the end, in both views.
+  const liveWords = call.liveWords?.trim() || null;
+  useEffect(() => {
+    if (liveWords) transcriptScrollRef.current?.scrollToEnd({ animated: false });
+  }, [liveWords]);
+
+  useEffect(() => {
+    if (!call.active || call.minimized || !call.environmentId) return;
+    return () => {
+      if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
+      // The button goes away with the screen, so its release would never arrive.
+      if (didLongPressHoldRef.current) void releaseHoldRef.current();
+      didLongPressHoldRef.current = false;
+    };
+  }, [call.active, call.environmentId, call.minimized]);
+
+  const swipeDownResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onMoveShouldSetPanResponder: (_evt, gesture) =>
+          gesture.dy > 14 && Math.abs(gesture.dy) > Math.abs(gesture.dx) * 1.4,
+        onPanResponderRelease: (_evt, gesture) => {
+          if (gesture.dy >= 56 || gesture.vy >= 0.7) {
+            call.setMinimized(true);
+          }
+        },
+      }),
+    [call],
+  );
 
   if (!call.active) return null;
 
+  const voiceNote =
+    call.error || !call.voiceNote
+      ? null
+      : call.voiceNote === "device"
+        ? "Using this phone’s voice. The server’s voice can’t be reached."
+        : call.voiceNote === "ignored"
+          ? NOT_ANSWERED
+          : "The voice stopped. The rest of the answer is here in text.";
+  const canCancel =
+    call.phase === "thinking" && call.canCancel === true && !(driving && call.pending);
+  const callState = call.error
+    ? "Call Interrupted"
+    : call.phase === "idle" && (call.onHold || call.muted)
+      ? call.onHold
+        ? "On Hold"
+        : "Muted"
+      : call.reconnecting
+        ? "Reconnecting…"
+        : phaseCopy(call.phase, call.callStep ?? null, call.handsFree, call.isHoldingToTalk);
+  const callStatus =
+    canCancel && !call.error
+      ? `${callState.replace(/…$/u, "")} · Tap the orb to cancel`
+      : callState;
   const isListening = call.phase === "listening";
   const isSpeaking = call.phase === "speaking";
   const isBusy =
     call.phase === "connecting" || call.phase === "transcribing" || call.phase === "thinking";
+  const canRetake = call.phase === "transcribing" && !call.pending && !call.screen;
+  const openAgendaItems = call.agenda.filter((entry) => entry.kind !== "stopped");
+  const rawSuggestions = call.workStatus
+    ? []
+    : call.error || call.pending || call.screen
+      ? []
+      : call.suggestions.length > 0
+        ? call.suggestions
+        : FALLBACK_PROMPTS;
+
   let latestDirectorLine: (typeof call.lines)[number] | undefined;
+  let latestUserLine: (typeof call.lines)[number] | undefined;
   for (let i = call.lines.length - 1; i >= 0; i -= 1) {
-    if (call.lines[i]?.who === "Director") {
-      latestDirectorLine = call.lines[i];
-      break;
+    const entry = call.lines[i];
+    if (!latestDirectorLine && entry?.who === "Director") {
+      latestDirectorLine = entry;
     }
+    if (!latestUserLine && entry?.who === "You") {
+      latestUserLine = entry;
+    }
+    if (latestDirectorLine && latestUserLine) break;
   }
 
   const handlePrimaryMicPress = () => {
-    if (isSpeaking) {
+    if (didLongPressHoldRef.current) {
+      didLongPressHoldRef.current = false;
+      return;
+    }
+    if (call.error) {
+      void call.retryCall();
+      return;
+    }
+    if (driving && call.pending) return;
+    if (isSpeaking || canRetake || canCancel) {
       void call.interruptAndListen();
       return;
     }
     if (isBusy) return;
     void call.toggleListening();
+  };
+
+  const silenceOnPressIn = () => {
+    if (isSpeaking && !call.error && !(driving && call.pending)) call.stopSpeaking?.();
+  };
+
+  const handleMicPressIn = () => {
+    didLongPressHoldRef.current = false;
+    if (call.error || isBusy || isListening) return;
+    // Silence immediately, but wait for a committed tap or hold to open the mic.
+    silenceOnPressIn();
+    if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
+    holdTimerRef.current = setTimeout(() => {
+      didLongPressHoldRef.current = true;
+      void call.startHoldToTalk();
+    }, 280);
+  };
+
+  const handleMicPressOut = () => {
+    if (holdTimerRef.current) {
+      clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
+    }
+    if (didLongPressHoldRef.current || call.isHoldingToTalk) {
+      void call.releaseHoldToTalk();
+    }
   };
 
   const handleSendDraft = () => {
@@ -163,9 +261,9 @@ export function MobileDirectorCallOverlay() {
     void call.sendText(trimmed);
   };
 
-  // Minimized persistent floating call bar: stays live while the owner signs in,
-  // inspects a visual preview in the collaborative browser, or reviews a thread.
-  // Positioned cleanly above the iOS Liquid Glass Home toolbar and bottom composers.
+  // Minimized Liquid Glass floating capsule: stays live while the owner signs in,
+  // inspects a visual preview, or reviews a thread. Positioned cleanly above the
+  // iOS Liquid Glass toolbar.
   if (call.minimized) {
     const minimizedBottom =
       Platform.OS === "ios" ? Math.max(insets.bottom, 20) + 96 : Math.max(insets.bottom, 16) + 84;
@@ -174,536 +272,650 @@ export function MobileDirectorCallOverlay() {
         pointerEvents="box-none"
         style={{
           position: "absolute",
-          left: 12,
-          right: 12,
+          left: 14,
+          right: 14,
           bottom: minimizedBottom,
           zIndex: 80,
         }}
       >
-        <View className="flex-row items-center gap-2.5 overflow-hidden rounded-2xl border border-border bg-card px-3.5 py-2.5 shadow-lg">
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={isListening ? "Stop talking and send" : "Talk to Director"}
-            disabled={isBusy}
-            onPress={handlePrimaryMicPress}
-            className={cn(
-              "h-10 w-10 shrink-0 items-center justify-center rounded-full",
-              isListening
-                ? "bg-emerald-600"
-                : isSpeaking
-                  ? "bg-primary"
-                  : "border border-border bg-grouped-card",
-              isBusy && "opacity-60",
-            )}
-          >
-            <SymbolView
-              name={isListening ? "stop.fill" : "mic"}
-              size={18}
-              tintColor={isListening ? "#ffffff" : undefined}
-              tintColorClassName={
-                isListening ? undefined : isSpeaking ? "accent-primary-foreground" : "accent-icon"
+        <GlassSurface
+          className="rounded-full"
+          fallbackClassName="bg-card"
+          style={{ borderRadius: 999 }}
+        >
+          <View className="flex-row items-center gap-2.5 px-3 py-2">
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={
+                isListening
+                  ? "Stop talking and send"
+                  : canCancel
+                    ? "Cancel This Request"
+                    : "Talk to Director"
               }
-              type="monochrome"
-              weight="semibold"
-            />
-          </Pressable>
-
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Expand Director call"
-            onPress={() => call.setMinimized(false)}
-            className="min-w-0 flex-1 gap-0.5"
-          >
-            <View className="min-w-0 flex-row items-center gap-1.5">
-              <View
-                className={cn("h-2 w-2 shrink-0 rounded-full", phaseDotClassName(call.phase))}
+              disabled={isBusy && !canRetake && !canCancel}
+              onPress={handlePrimaryMicPress}
+              onPressIn={silenceOnPressIn}
+              hitSlop={4}
+              className={cn(
+                "h-10 w-10 shrink-0 items-center justify-center rounded-full",
+                isBusy && "opacity-60",
+              )}
+            >
+              <DirectorVoiceOrb
+                status={call.error ? "offline" : call.pending ? "attention" : "ready"}
+                phase={call.phase}
+                size="mini"
               />
-              <Text
-                className="min-w-0 flex-1 font-t3-bold text-sm text-foreground"
-                numberOfLines={1}
-              >
-                {call.directorName} · {phaseCopy(call.phase, call.handsFree)}
-              </Text>
-            </View>
-            {latestDirectorLine ? (
-              <Text className="text-xs text-foreground-muted" numberOfLines={1}>
-                {latestDirectorLine.text}
-              </Text>
-            ) : null}
-          </Pressable>
+            </Pressable>
 
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Expand call controls"
-            onPress={() => call.setMinimized(false)}
-            className="h-9 w-9 shrink-0 items-center justify-center rounded-full border border-border bg-grouped-card active:opacity-70"
-          >
-            <SymbolView
-              name="chevron.up"
-              size={16}
-              tintColorClassName="accent-icon"
-              type="monochrome"
-              weight="semibold"
-            />
-          </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Expand Director call"
+              onPress={() => call.setMinimized(false)}
+              className="min-w-0 flex-1 gap-0.5"
+            >
+              <View className="min-w-0 flex-row items-center gap-2">
+                <Text
+                  className="min-w-0 flex-1 font-t3-bold text-sm text-foreground"
+                  numberOfLines={1}
+                >
+                  {call.workStatus ? call.environmentLabel : call.directorName} ·{" "}
+                  {callStatus.split(" · ")[0]}
+                </Text>
+                {/* Nobody is talking while it works, and the words need the room. */}
+                {isBusy ? null : (
+                  <DirectorMiniEqualizer phase={call.phase} meter={call.meter} height={12} />
+                )}
+              </View>
+              {liveWords || latestDirectorLine ? (
+                <Text
+                  className="text-xs text-foreground-muted"
+                  numberOfLines={1}
+                  ellipsizeMode={liveWords ? "head" : "tail"}
+                >
+                  {liveWords ? `“${liveWords}”` : latestDirectorLine?.text}
+                </Text>
+              ) : null}
+            </Pressable>
 
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Hang up Director call"
-            onPress={() => void call.hangUp()}
-            className="h-9 w-9 shrink-0 items-center justify-center rounded-full border border-danger-border bg-danger active:opacity-70"
-          >
-            <SymbolView
-              name="xmark"
-              size={16}
-              tintColorClassName="accent-danger-foreground"
-              type="monochrome"
-              weight="semibold"
-            />
-          </Pressable>
-        </View>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Expand call controls"
+              onPress={() => call.setMinimized(false)}
+              className="h-[44px] w-[44px] shrink-0 items-center justify-center rounded-full active:opacity-60"
+            >
+              <SymbolView
+                name="chevron.up"
+                size={15}
+                tintColorClassName="accent-icon"
+                type="monochrome"
+                weight="semibold"
+              />
+            </Pressable>
+
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Hang up Director call"
+              onPress={() => void call.hangUp()}
+              className="h-[44px] w-[44px] shrink-0 items-center justify-center rounded-full active:opacity-70"
+              style={{ backgroundColor: END_CALL_RED }}
+            >
+              <SymbolView
+                name="phone.down.fill"
+                size={18}
+                tintColor="#ffffff"
+                type="monochrome"
+                weight="semibold"
+              />
+            </Pressable>
+          </View>
+        </GlassSurface>
       </View>
     );
   }
 
-  // Full conversational Live Voice Director sheet inside a native full-screen Modal
-  // so it never bleeds over the Home screen, native headers, or bottom glass toolbar.
-  // Keep pulseScale bounded within the 64px mic slot (56 * 1.14 = 63.8px) so the halo
-  // never overlaps adjacent buttons, quick prompts, or the text input.
-  const pulseScale = isListening ? 1 + Math.min(0.14, call.audioLevel * 0.14) : 1;
-  const emptyConversationCopy =
-    call.phase === "connecting"
-      ? "Connecting to Director…"
-      : call.error
-        ? "Tap Retry above once this machine finishes syncing."
-        : "Tap the mic or pick a prompt below to start talking.";
+  const orbLabel = call.error
+    ? "Try the call again"
+    : canCancel
+      ? "Cancel This Request"
+      : isSpeaking || canRetake
+        ? "Interrupt Director and talk"
+        : isListening
+          ? "Stop talking and send"
+          : call.muted
+            ? "Unmute and talk"
+            : "Tap or hold orb to talk";
+  const orbDisabled = isBusy && !canRetake && !canCancel && !call.error;
+  const quiet = Boolean(call.error || call.muted || call.onHold);
+  // The size is picked once from the screen, so nothing in a call can make the orb grow or shrink.
+  const orbSize = Math.round(Math.max(112, Math.min(260, height * 0.5 - 164)));
+  const status = (
+    <CallStatus
+      text={callStatus}
+      large={driving}
+      phase={call.phase}
+      meter={call.meter}
+      quiet={quiet}
+    />
+  );
+
+  if (driving) {
+    const exit = () => {
+      setDriving(false);
+    };
+    return (
+      <Modal visible animationType="fade" presentationStyle="fullScreen" onRequestClose={exit}>
+        <View className="flex-1 bg-screen">
+          <DirectorCallGlow phase={call.phase} meter={call.meter} quiet={quiet} />
+          <View
+            className="flex-1 justify-between gap-4 px-6"
+            style={{ paddingTop: insets.top + 12, paddingBottom: insets.bottom + 16 }}
+          >
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Exit Driving Mode"
+              onPress={exit}
+              className="min-h-14 items-center justify-center active:opacity-60"
+            >
+              <Text className="font-t3-medium text-lg text-foreground">Exit Driving Mode</Text>
+            </Pressable>
+            <View className="min-h-0 flex-1 items-center justify-center gap-6">
+              <View style={{ opacity: call.muted ? 0.45 : 1 }}>
+                <DirectorVoiceOrb
+                  phase={call.phase}
+                  status={call.error ? "offline" : "ready"}
+                  dimension={orbSize}
+                  onPress={handlePrimaryMicPress}
+                  onPressIn={silenceOnPressIn}
+                  accessibilityLabel={canCancel ? "Cancel This Request" : "Director Microphone"}
+                />
+              </View>
+              {call.pending && !call.error ? (
+                <Text
+                  accessibilityLiveRegion="polite"
+                  className="text-center font-t3-bold text-2xl text-foreground"
+                >
+                  Review When Parked
+                </Text>
+              ) : (
+                status
+              )}
+            </View>
+            {call.phoneCall ? (
+              <GlassSurface chrome="none" fallbackClassName="bg-card" style={{ borderRadius: 36 }}>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => call.toggleMute?.()}
+                  className="min-h-[72px] items-center justify-center active:opacity-60"
+                >
+                  <Text className="font-t3-bold text-xl text-foreground">
+                    {call.muted ? "Unmute" : "Mute"}
+                  </Text>
+                </Pressable>
+              </GlassSurface>
+            ) : null}
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="End Director call"
+              onPress={() => void call.hangUp()}
+              className="min-h-[72px] flex-row items-center justify-center gap-3 rounded-full active:opacity-80"
+              style={{ backgroundColor: END_CALL_RED }}
+            >
+              <SymbolView
+                name="phone.down.fill"
+                size={26}
+                tintColor="#ffffff"
+                type="monochrome"
+                weight="semibold"
+              />
+              <Text className="font-t3-bold text-xl text-white">End Call</Text>
+            </Pressable>
+          </View>
+        </View>
+      </Modal>
+    );
+  }
+
+  const spotlightAction = call.actions[0] ?? latestDirectorLine?.actions?.[0] ?? null;
+  const currentCards = new Set(latestDirectorLine?.actions?.map(directorActionKey));
+  const normalizedSpotlightLabel = spotlightAction?.label.trim().toLowerCase() ?? null;
+  const visibleSuggestions = rawSuggestions.filter((prompt) => {
+    if (!normalizedSpotlightLabel || call.error) return true;
+    return prompt.trim().toLowerCase() !== normalizedSpotlightLabel;
+  });
+
+  const startDriving = () => {
+    previousHandsFree.current = call.handsFree;
+    call.setHandsFree(true);
+    setPanel(null);
+    setDriving(true);
+    if (call.phase === "idle" && !call.pending && !call.error && !call.muted) {
+      void call.toggleListening();
+    }
+  };
+  // In a hands-free phone call the microphone is already open, so its button mutes. Otherwise it
+  // is the button to talk.
+  const mutes = call.phoneCall === true && (call.handsFree || call.muted === true);
+  const hasDraft = draft.trim().length > 0;
+  const menuActions = [
+    // Mute stays one tap further away whenever the bar shows another button in its place.
+    ...(call.phoneCall && (!mutes || hasDraft)
+      ? [{ id: "mute", title: call.muted ? "Unmute" : "Mute" }]
+      : []),
+    { id: "voice", title: call.workStatus ? "Voice and Speed" : "Speed" },
+    ...(call.error ? [] : [{ id: "driving", title: "Driving Mode" }]),
+    {
+      id: "conversation",
+      title: call.displayMode === "hybrid" ? "Hide Conversation" : "Show Conversation",
+    },
+    ...(call.environmentLabel && !call.workStatus
+      ? [
+          {
+            id: "server",
+            title: `Connected to ${call.environmentLabel}`,
+            attributes: { disabled: true },
+          },
+        ]
+      : []),
+  ];
+  const handleMenuAction = (id: string) => {
+    if (id === "mute") call.toggleMute?.();
+    else if (id === "voice") setPanel("voice");
+    else if (id === "driving") startDriving();
+    else if (id === "conversation") {
+      call.setDisplayMode(call.displayMode === "hybrid" ? "ambient" : "hybrid");
+    }
+  };
+
+  const intro = call.workStatus
+    ? "Try “Catch me up” or “Show preview.” Say “Stop work” to interrupt the agent. Your computer asks before sharing an app."
+    : call.phase === "connecting"
+      ? "Waking up your Director…"
+      : "What would you like to talk about?";
+  const lastLine = call.lines.at(-1);
+  // While it thinks, show what it heard instead of the last answer.
+  const heard = isBusy && lastLine?.who === "You" ? lastLine : null;
+  const words = liveWords ?? heard?.text;
+  const caption = words ? `“${words}”` : (latestDirectorLine?.text ?? intro);
 
   return (
     <Modal
-      visible
+      visible={call.active}
       animationType="slide"
       presentationStyle="fullScreen"
       onRequestClose={() => call.setMinimized(true)}
     >
-      <View className="flex-1 bg-screen" style={{ paddingTop: Math.max(insets.top, 14) }}>
-        <KeyboardAvoidingView
-          behavior={Platform.OS === "ios" ? "padding" : undefined}
-          className="flex-1 bg-screen"
+      <View className="flex-1 bg-screen">
+        <DirectorCallGlow phase={call.phase} meter={call.meter} quiet={quiet} />
+        <View
+          className="flex-1"
+          style={{ paddingTop: insets.top, paddingBottom: Math.max(insets.bottom, 12) }}
         >
-          {/* Top Call Header: two-row layout so title, badge, and Hide/End actions never collide */}
-          <View className="gap-1.5 border-b border-border bg-screen px-4 pb-3 pt-1">
-            <View className="flex-row items-center justify-between gap-3">
-              <View className="min-w-0 flex-1 flex-row items-center gap-2">
-                <View
-                  className={cn("h-2.5 w-2.5 shrink-0 rounded-full", phaseDotClassName(call.phase))}
-                />
-                <Text
-                  className="min-w-0 flex-1 font-t3-bold text-lg text-foreground"
-                  numberOfLines={1}
-                >
-                  {call.directorName}
-                </Text>
+          <KeyboardAvoidingView
+            className="flex-1"
+            behavior={Platform.OS === "ios" ? "padding" : undefined}
+          >
+            {/* Pull the header down to shrink the call into its floating bar. */}
+            <View
+              {...swipeDownResponder.panHandlers}
+              className="min-h-[60px] flex-row items-center justify-between px-4 py-2"
+            >
+              <View
+                pointerEvents="box-none"
+                className="absolute inset-0 items-center justify-center"
+              >
+                {showConversation ? (
+                  <View style={{ opacity: call.muted ? 0.45 : 1 }}>
+                    <DirectorVoiceOrb
+                      phase={call.phase}
+                      status={call.error ? "offline" : "ready"}
+                      size="compact"
+                      dimension={56}
+                      onPress={handlePrimaryMicPress}
+                      onPressIn={handleMicPressIn}
+                      onPressOut={handleMicPressOut}
+                      accessibilityLabel={orbLabel}
+                      accessibilityDisabled={orbDisabled}
+                    />
+                  </View>
+                ) : (
+                  <Text className="font-t3-bold text-lg text-foreground" numberOfLines={1}>
+                    {call.directorName}
+                  </Text>
+                )}
               </View>
+              <CallIconButton
+                icon="chevron.down"
+                accessibilityLabel="Minimize call to floating pill"
+                onPress={() => call.setMinimized(true)}
+              />
+              <GlassSurface chrome="none" fallbackClassName="bg-card" style={{ borderRadius: 22 }}>
+                <View className="flex-row items-center">
+                  {!call.workStatus ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={
+                        panel === "agenda" ? "Hide open agenda" : "Show open agenda"
+                      }
+                      onPress={() => setPanel(panel === "agenda" ? null : "agenda")}
+                      className="h-[44px] min-w-[44px] flex-row items-center justify-center gap-1.5 pl-3.5 pr-1.5 active:opacity-60"
+                    >
+                      <SymbolView
+                        name="list.bullet"
+                        size={17}
+                        tintColorClassName="accent-icon"
+                        type="monochrome"
+                        weight="semibold"
+                      />
+                      {openAgendaItems.length > 0 ? (
+                        <Text className="font-t3-bold text-sm text-foreground">
+                          {openAgendaItems.length > 99 ? "99+" : openAgendaItems.length}
+                        </Text>
+                      ) : null}
+                    </Pressable>
+                  ) : null}
+                  <CallMenu
+                    title=""
+                    actions={menuActions}
+                    onPressAction={({ nativeEvent }) => handleMenuAction(nativeEvent.event)}
+                  >
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="Call options"
+                      className="h-[44px] w-[44px] items-center justify-center active:opacity-60"
+                    >
+                      <SymbolView
+                        name="ellipsis"
+                        size={18}
+                        tintColorClassName="accent-icon"
+                        type="monochrome"
+                        weight="semibold"
+                      />
+                    </Pressable>
+                  </CallMenu>
+                </View>
+              </GlassSurface>
+            </View>
 
-              <View className="shrink-0 flex-row items-center gap-2">
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="Minimize call to floating bar"
-                  onPress={() => call.setMinimized(true)}
-                  className="h-9 flex-row items-center gap-1 rounded-full border border-border bg-grouped-card px-3 active:opacity-70"
+            {showConversation ? (
+              <>
+                {/* An open panel ends mid-screen and would cut this line in half. */}
+                <View style={{ opacity: panel ? 0 : 1 }}>{status}</View>
+                <ScrollView
+                  ref={transcriptScrollRef}
+                  className="min-h-0 flex-1"
+                  contentContainerClassName="gap-5 px-5 py-4"
+                  keyboardShouldPersistTaps="handled"
                 >
-                  <SymbolView
-                    name="chevron.down"
-                    size={14}
-                    tintColorClassName="accent-icon"
-                    type="monochrome"
-                    weight="semibold"
+                  {call.lines.length === 0 && !liveWords && !call.error ? (
+                    <Text className="text-lg leading-7 text-foreground-muted">{intro}</Text>
+                  ) : (
+                    call.lines.map((line) => (
+                      <CallTranscriptLine
+                        key={line.id}
+                        line={line}
+                        cards={(line.actions ?? []).filter(
+                          (action) =>
+                            line === latestDirectorLine ||
+                            !currentCards.has(directorActionKey(action)),
+                        )}
+                      />
+                    ))
+                  )}
+                  {liveWords ? (
+                    <CallTranscriptLine
+                      line={{ id: "live", who: "You", text: liveWords, createdAt: 0 }}
+                      cards={[]}
+                    />
+                  ) : null}
+                </ScrollView>
+              </>
+            ) : (
+              <>
+                <View
+                  className="items-center pt-2"
+                  style={{ opacity: call.muted && !call.error ? 0.45 : 1 }}
+                >
+                  <DirectorVoiceOrb
+                    phase={call.phase}
+                    status={call.error ? "offline" : "ready"}
+                    dimension={orbSize}
+                    onPress={handlePrimaryMicPress}
+                    onPressIn={handleMicPressIn}
+                    onPressOut={handleMicPressOut}
+                    accessibilityLabel={orbLabel}
+                    accessibilityDisabled={orbDisabled}
                   />
-                  <Text className="font-t3-medium text-xs text-foreground">Hide</Text>
-                </Pressable>
+                </View>
+                {/* An open panel ends mid-screen and would cut this line in half. */}
+                <View style={{ opacity: panel ? 0 : 1 }}>{status}</View>
+                <ScrollView
+                  key={liveWords ? "live" : lineCount}
+                  ref={transcriptScrollRef}
+                  className="min-h-0 flex-1"
+                  contentContainerClassName="grow px-6 pb-4 pt-2"
+                >
+                  {call.error && lineCount === 0 && !liveWords ? null : (
+                    <Text
+                      className={cn(
+                        "text-center font-t3-medium",
+                        caption.length < 90
+                          ? "text-2xl leading-8"
+                          : caption.length < 220
+                            ? "text-xl leading-7"
+                            : "text-lg leading-7",
+                        isBusy || call.error ? "text-foreground-muted" : "text-foreground",
+                      )}
+                    >
+                      {caption}
+                    </Text>
+                  )}
+                </ScrollView>
+              </>
+            )}
+
+            <View className="shrink-0 gap-2.5 px-4 pt-1">
+              {voiceNote ? (
+                <Text
+                  accessibilityRole="alert"
+                  className="px-2 text-center text-sm leading-5 text-foreground-muted"
+                >
+                  {voiceNote}
+                </Text>
+              ) : null}
+              <CallWorkCard busy={isBusy} />
+              {call.error ? (
+                <CallErrorCard />
+              ) : call.pending ? (
+                <CallConfirmCard screen={showConversation ? null : call.screen} />
+              ) : showConversation ? null : (
+                <>
+                  {call.screen ? <CallScreenCard screen={call.screen} /> : null}
+                  {spotlightAction ? (
+                    <CallActionCard action={spotlightAction} spoken={caption} />
+                  ) : null}
+                </>
+              )}
+              {typing ? null : <CallPrompts prompts={visibleSuggestions} busy={isBusy} />}
+
+              <View className="flex-row items-center gap-2.5">
+                <GlassSurface
+                  chrome="none"
+                  fallbackClassName="bg-card"
+                  className="min-w-0 flex-1"
+                  style={{ borderRadius: 28 }}
+                >
+                  <View className="h-14 flex-row items-center pl-5 pr-[5px]">
+                    <TextInput
+                      value={draft}
+                      onChangeText={setDraft}
+                      onSubmitEditing={handleSendDraft}
+                      onFocus={() => setTyping(true)}
+                      onBlur={() => setTyping(false)}
+                      placeholder={call.muted ? "Type, or unmute" : "Ask or just talk"}
+                      placeholderTextColor={colors.hint}
+                      accessibilityLabel={`Message ${call.directorName}`}
+                      returnKeyType="send"
+                      editable={!isBusy}
+                      className="h-14 min-w-0 flex-1 text-base text-foreground"
+                    />
+                    {hasDraft ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel="Send message to Director"
+                        disabled={isBusy}
+                        onPress={handleSendDraft}
+                        className="h-[46px] w-[46px] shrink-0 items-center justify-center rounded-full active:opacity-70"
+                        style={{ backgroundColor: colors.tint }}
+                      >
+                        <SymbolView
+                          name="arrow.up"
+                          size={19}
+                          tintColor={colors.onTint}
+                          type="monochrome"
+                          weight="bold"
+                        />
+                      </Pressable>
+                    ) : mutes ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={call.muted ? "Unmute" : "Mute"}
+                        accessibilityState={{ selected: call.muted === true }}
+                        onPress={() => call.toggleMute?.()}
+                        className={cn(
+                          "h-[46px] w-[46px] shrink-0 items-center justify-center rounded-full active:opacity-70",
+                          call.muted && "bg-foreground",
+                        )}
+                      >
+                        <SymbolView
+                          name={call.muted ? "mic.slash" : "mic"}
+                          size={21}
+                          tintColorClassName={call.muted ? "accent-screen" : "accent-icon"}
+                          type="monochrome"
+                          weight="semibold"
+                        />
+                      </Pressable>
+                    ) : (
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={
+                          isListening || isSpeaking || canRetake || canCancel
+                            ? orbLabel
+                            : "Tap or hold to talk"
+                        }
+                        disabled={isBusy && !canRetake && !canCancel}
+                        onPress={handlePrimaryMicPress}
+                        onPressIn={handleMicPressIn}
+                        onPressOut={handleMicPressOut}
+                        className={cn(
+                          "h-[46px] w-[46px] shrink-0 items-center justify-center rounded-full active:opacity-70",
+                          isBusy && "opacity-60",
+                        )}
+                        style={{ backgroundColor: isSpeaking ? colors.bubble : colors.tint }}
+                      >
+                        <SymbolView
+                          name={isListening ? "stop.fill" : "mic"}
+                          size={isListening ? 18 : 21}
+                          tintColor={isSpeaking ? colors.tint : colors.onTint}
+                          type="monochrome"
+                          weight="semibold"
+                        />
+                      </Pressable>
+                    )}
+                  </View>
+                </GlassSurface>
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="End Director call"
                   onPress={() => void call.hangUp()}
-                  className="h-9 flex-row items-center gap-1 rounded-full bg-red-600 px-3.5 active:opacity-80"
+                  className="h-14 w-14 shrink-0 items-center justify-center rounded-full active:opacity-80"
+                  style={{ backgroundColor: END_CALL_RED }}
                 >
                   <SymbolView
-                    name="xmark"
-                    size={14}
+                    name="phone.down.fill"
+                    size={24}
                     tintColor="#ffffff"
                     type="monochrome"
                     weight="semibold"
                   />
-                  <Text className="font-t3-bold text-xs text-white">End</Text>
                 </Pressable>
               </View>
             </View>
+          </KeyboardAvoidingView>
+        </View>
 
-            <View className="min-w-0 flex-row items-center gap-2">
-              <View className="shrink-0 rounded-full border border-border bg-grouped-card px-2 py-0.5">
-                <Text className="font-t3-medium text-2xs text-foreground-muted" numberOfLines={1}>
-                  {call.usingLocalVoice ? "$0 Local GPU" : "Device Voice"}
-                </Text>
-              </View>
-              <Text className="min-w-0 flex-1 text-xs text-foreground-muted" numberOfLines={1}>
-                {call.environmentLabel} · {phaseCopy(call.phase, call.handsFree)}
-              </Text>
-            </View>
-          </View>
-
-          {/* Scrollable Stage: Error, Confirmation, Actions, Agenda & Live Transcript */}
-          <ScrollView
-            ref={transcriptScrollRef}
-            className="flex-1 bg-screen"
-            contentContainerClassName="gap-4 px-4 py-4"
-            keyboardShouldPersistTaps="handled"
-            showsVerticalScrollIndicator={false}
-          >
-            {call.error ? (
-              <View className="flex-row items-center justify-between gap-3 rounded-2xl border border-danger-border bg-danger px-3.5 py-3">
-                <Text
-                  accessibilityRole="alert"
-                  className="min-w-0 flex-1 font-t3-medium text-sm text-danger-foreground"
-                >
-                  {call.error}
-                </Text>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="Retry connecting to Director"
-                  disabled={isBusy}
-                  onPress={() => void call.retryCall()}
-                  className={cn(
-                    "shrink-0 rounded-xl border border-danger-border bg-card px-3 py-1.5 active:opacity-75",
-                    isBusy && "opacity-60",
-                  )}
-                >
-                  <Text className="font-t3-bold text-xs text-danger-foreground">Retry</Text>
-                </Pressable>
-              </View>
-            ) : null}
-
-            {call.pending ? (
-              <View className="gap-2.5 rounded-2xl border border-primary/30 bg-card p-3.5">
-                <Text className="font-t3-bold text-sm text-foreground">
-                  Waiting for your confirmation
-                </Text>
-                <Text className="text-xs text-foreground-muted">
-                  Say &ldquo;yes&rdquo; to run it, &ldquo;no&rdquo; to cancel, or tap below.
-                </Text>
-                <View className="flex-row gap-2">
-                  <Pressable
-                    accessibilityRole="button"
-                    onPress={() => void call.confirmPending()}
-                    className="min-w-0 flex-1 flex-row items-center justify-center gap-1.5 rounded-xl bg-primary px-3 py-2.5 active:opacity-80"
-                  >
-                    <SymbolView
-                      name="checkmark"
-                      size={15}
-                      tintColorClassName="accent-primary-foreground"
-                      type="monochrome"
-                      weight="semibold"
-                    />
-                    <Text
-                      className="font-t3-bold text-sm text-primary-foreground"
-                      numberOfLines={1}
-                    >
-                      Yes, confirm
-                    </Text>
-                  </Pressable>
-                  <Pressable
-                    accessibilityRole="button"
-                    onPress={() => void call.cancelPending()}
-                    className="min-w-0 flex-1 items-center justify-center rounded-xl border border-border bg-grouped-card px-3 py-2.5 active:opacity-70"
-                  >
-                    <Text className="font-t3-medium text-sm text-foreground" numberOfLines={1}>
-                      Cancel
-                    </Text>
-                  </Pressable>
-                </View>
-              </View>
-            ) : null}
-
-            {/* Direct Screen-Driving Actions from Latest Turn */}
-            {call.actions.length > 0 ? (
-              <View className="gap-2">
-                <Text className="font-t3-bold text-xs uppercase tracking-wider text-foreground-muted">
-                  Open on Screen (Call Stays Live)
-                </Text>
-                <View className="gap-2">
-                  {call.actions.map((action) => (
-                    <Pressable
-                      key={`${action.kind}:${action.label}:${action.itemId ?? action.threadId ?? action.url ?? ""}`}
-                      accessibilityRole="button"
-                      onPress={() => void call.executeScreenAction(action, { minimize: true })}
-                      className="flex-row items-center gap-3 rounded-2xl border border-border bg-card px-3.5 py-3 active:opacity-75"
-                    >
-                      <View className="h-9 w-9 shrink-0 items-center justify-center rounded-full bg-primary/15">
-                        <SymbolView
-                          name={actionIcon(action.kind)}
-                          size={18}
-                          tintColorClassName="accent-primary-text"
-                          type="monochrome"
-                          weight="medium"
-                        />
-                      </View>
-                      <View className="min-w-0 flex-1 gap-0.5">
-                        <Text className="font-t3-bold text-sm text-foreground" numberOfLines={1}>
-                          {action.label}
-                        </Text>
-                        {action.detail ? (
-                          <Text className="text-xs text-foreground-muted" numberOfLines={2}>
-                            {action.detail}
-                          </Text>
-                        ) : null}
-                      </View>
-                      <View className="shrink-0">
-                        <SymbolView
-                          name="arrow.up.right"
-                          size={15}
-                          tintColorClassName="accent-chevron"
-                          type="monochrome"
-                          weight="semibold"
-                        />
-                      </View>
-                    </Pressable>
-                  ))}
-                </View>
-              </View>
-            ) : null}
-
-            {/* Screen-Only Fallback Detail Card */}
-            {call.screen ? (
-              <View className="gap-1.5 rounded-2xl border border-warning-border bg-warning p-3.5">
-                <Text className="font-t3-bold text-sm text-warning-foreground">
-                  {call.screen.title}
-                </Text>
-                <Text className="text-xs text-warning-foreground">{call.screen.detail}</Text>
-              </View>
-            ) : null}
-
-            {/* Live Agenda of Open Items Needing Owner */}
-            {call.agenda.length > 0 ? (
-              <View className="gap-2">
-                <Text className="font-t3-bold text-xs uppercase tracking-wider text-foreground-muted">
-                  Open Agenda ({call.agenda.length})
-                </Text>
-                <View className="gap-2">
-                  {call.agenda.slice(0, 6).map((item) => {
-                    const badge = agendaBadge(item.kind);
-                    return (
-                      <View
-                        key={item.id}
-                        className="flex-row items-center gap-3 rounded-2xl border border-border bg-card px-3.5 py-2.5"
-                      >
-                        <View className="min-w-0 flex-1 gap-1">
-                          <View className="min-w-0 flex-row items-center gap-2">
-                            <View
-                              className={cn("shrink-0 rounded-full px-2 py-0.5", badge.bgClassName)}
-                            >
-                              <Text
-                                className={cn("font-t3-bold text-3xs", badge.textClassName)}
-                                numberOfLines={1}
-                              >
-                                {badge.label}
-                              </Text>
-                            </View>
-                            <Text
-                              className="min-w-0 flex-1 font-t3-medium text-sm text-foreground"
-                              numberOfLines={1}
-                            >
-                              {item.title}
-                            </Text>
-                          </View>
-                          {item.detail ? (
-                            <Text className="text-xs text-foreground-muted" numberOfLines={2}>
-                              {item.detail}
-                            </Text>
-                          ) : null}
-                        </View>
-                        <Pressable
-                          accessibilityRole="button"
-                          onPress={() =>
-                            void call.executeScreenAction(item.action, { minimize: true })
-                          }
-                          className="shrink-0 rounded-xl border border-border bg-grouped-card px-3 py-2 active:opacity-70"
-                        >
-                          <Text className="font-t3-bold text-xs text-foreground">Open</Text>
-                        </Pressable>
-                      </View>
-                    );
-                  })}
-                </View>
-              </View>
-            ) : null}
-
-            {/* Live Conversational Transcript */}
-            <View className="gap-2">
-              <Text className="font-t3-bold text-xs uppercase tracking-wider text-foreground-muted">
-                Live Conversation
-              </Text>
-              {call.lines.length === 0 ? (
-                <Text className="text-sm text-foreground-muted">{emptyConversationCopy}</Text>
-              ) : (
-                call.lines.map((line) => (
-                  <View
-                    key={line.id}
-                    className={cn(
-                      "max-w-[88%] rounded-2xl px-3.5 py-2.5",
-                      line.who === "You"
-                        ? "self-end bg-primary"
-                        : "self-start border border-border bg-grouped-card",
-                    )}
-                  >
-                    <Text
-                      className={cn(
-                        "text-sm leading-5",
-                        line.who === "You" ? "text-primary-foreground" : "text-foreground",
-                      )}
-                    >
-                      {line.text}
-                    </Text>
-                  </View>
-                ))
-              )}
-            </View>
-          </ScrollView>
-
-          {/* Bottom Interactive Controls: Quick Prompts, Big Tactile Mic & Text Input */}
-          <View
-            className="gap-3 border-t border-border bg-screen px-4 pt-3"
-            style={{ paddingBottom: Math.max(insets.bottom, 12) }}
-          >
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              className="grow-0 shrink-0"
-              contentContainerClassName="gap-2 py-0.5"
-            >
-              {QUICK_PROMPTS.map((prompt) => (
-                <Pressable
-                  key={prompt}
-                  accessibilityRole="button"
-                  disabled={isBusy}
-                  onPress={() => void call.sendText(prompt)}
-                  className={cn(
-                    "shrink-0 rounded-full border border-border bg-card px-3 py-1.5 active:opacity-70",
-                    isBusy && "opacity-50",
-                  )}
-                >
-                  <Text className="font-t3-medium text-xs text-foreground" numberOfLines={1}>
-                    {prompt}
-                  </Text>
-                </Pressable>
-              ))}
-            </ScrollView>
-
-            <View className="flex-row items-center gap-3">
-              <View className="min-w-0 flex-1 items-start">
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={
-                    call.handsFree ? "Hands-Free mode enabled" : "Tap to Talk mode enabled"
-                  }
-                  onPress={() => call.setHandsFree(!call.handsFree)}
-                  className={cn(
-                    "max-w-full rounded-full border px-3 py-2",
-                    call.handsFree
-                      ? "border-primary/40 bg-primary/15"
-                      : "border-border bg-grouped-card",
-                  )}
-                >
-                  <Text
-                    numberOfLines={1}
-                    className={cn(
-                      "font-t3-bold text-xs",
-                      call.handsFree ? "text-primary-text" : "text-foreground-muted",
-                    )}
-                  >
-                    {call.handsFree ? "Hands-Free" : "Tap to Talk"}
-                  </Text>
-                </Pressable>
-              </View>
-
-              <View className="relative h-16 w-16 shrink-0 items-center justify-center">
-                <View
-                  pointerEvents="none"
-                  style={{
-                    transform: [{ scale: pulseScale }],
-                  }}
-                  className={cn(
-                    "absolute h-14 w-14 rounded-full",
-                    isListening ? "bg-emerald-500/25" : "bg-transparent",
-                  )}
-                />
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={
-                    isListening
-                      ? "Stop listening and send"
-                      : isSpeaking
-                        ? "Interrupt Director and talk"
-                        : "Tap to talk to Director"
-                  }
-                  disabled={isBusy}
-                  onPress={handlePrimaryMicPress}
-                  className={cn(
-                    "h-14 w-14 items-center justify-center rounded-full shadow-md active:opacity-85",
-                    isListening ? "bg-emerald-600" : "bg-primary",
-                    isBusy && "opacity-60",
-                  )}
-                >
-                  <SymbolView
-                    name={isListening ? "stop.fill" : "mic"}
-                    size={24}
-                    tintColor={isListening ? "#ffffff" : undefined}
-                    tintColorClassName={isListening ? undefined : "accent-primary-foreground"}
-                    type="monochrome"
-                    weight="semibold"
-                  />
-                </Pressable>
-              </View>
-
-              <View className="min-w-0 flex-1 items-end">
-                <Text className="text-right text-xs text-foreground-muted" numberOfLines={2}>
-                  {isListening ? "Tap to send" : isSpeaking ? "Tap to interrupt" : "Tap mic"}
-                </Text>
-              </View>
-            </View>
-
-            <View className="flex-row items-center gap-2">
-              <TextInput
-                accessibilityLabel="Type or dictate to the Director"
-                className="min-h-10 min-w-0 flex-1 rounded-xl border border-input-border bg-input px-3 py-2 text-sm text-foreground"
-                placeholder="Or type / ask anything…"
-                placeholderTextColor="#71717b"
-                value={draft}
-                editable={!isBusy}
-                returnKeyType="send"
-                onChangeText={setDraft}
-                onSubmitEditing={handleSendDraft}
+        {panel === "voice" || (panel === "agenda" && !call.workStatus) ? (
+          <CallPanel top={insets.top + 60} onClose={() => setPanel(null)}>
+            {panel === "voice" ? (
+              <DirectorVoiceSettings onClose={() => setPanel(null)} />
+            ) : (
+              <CallAgenda
+                openCount={openAgendaItems.length}
+                busy={isBusy}
+                onClose={() => setPanel(null)}
               />
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Send message to Director"
-                disabled={isBusy || !draft.trim()}
-                onPress={handleSendDraft}
-                className={cn(
-                  "h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-primary",
-                  (isBusy || !draft.trim()) && "opacity-40",
-                )}
-              >
-                <SymbolView
-                  name="arrow.up"
-                  size={18}
-                  tintColorClassName="accent-primary-foreground"
-                  type="monochrome"
-                  weight="semibold"
-                />
-              </Pressable>
-            </View>
-          </View>
-        </KeyboardAvoidingView>
+            )}
+          </CallPanel>
+        ) : null}
       </View>
     </Modal>
+  );
+}
+
+function CallStatus({
+  text,
+  phase,
+  meter,
+  quiet,
+  large,
+}: {
+  readonly text: string;
+  readonly phase: MobileDirectorCallPhase;
+  readonly meter: VoiceMeter;
+  readonly quiet: boolean;
+  readonly large: boolean;
+}) {
+  const colors = useDirectorCallColors();
+  const live = !quiet && phase !== "idle";
+  const [state, hint] = text.split(" · ");
+  return (
+    <View
+      accessibilityLiveRegion="polite"
+      className={cn(
+        "min-h-[40px] flex-row flex-wrap items-center justify-center px-6",
+        large ? "gap-x-3" : "gap-x-2",
+      )}
+    >
+      {live ? (
+        <DirectorMiniEqualizer
+          phase={phase}
+          meter={meter}
+          height={large ? 22 : 14}
+          color={colors.tint}
+        />
+      ) : null}
+      <Text
+        className={cn(
+          "font-t3-bold",
+          large ? "text-2xl" : "text-base",
+          !live && "text-foreground-muted",
+        )}
+        style={live ? { color: colors.tint } : undefined}
+      >
+        {state}
+      </Text>
+      {hint ? (
+        <Text
+          className={cn(
+            // The light behind it is at its brightest while the Director talks.
+            phase === "speaking" ? "text-foreground" : "text-foreground-muted",
+            large ? "text-xl" : "text-base",
+          )}
+        >
+          {hint}
+        </Text>
+      ) : null}
+    </View>
   );
 }

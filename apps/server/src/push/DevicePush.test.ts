@@ -12,6 +12,7 @@ import {
   notificationAllowed,
   shouldNotifyPhaseChange,
   summaryAllowed,
+  summaryTargets,
 } from "./DevicePush.ts";
 
 const allOn = {
@@ -22,6 +23,50 @@ const allOn = {
   notifyOnCompletion: true,
   notifyOnFailure: true,
 };
+
+describe("summaryTargets", () => {
+  const environmentId = EnvironmentId.make("environment");
+  const threadId = ThreadId.make("thread");
+  const phone = (preferences: Partial<DevicePushRegistration["preferences"]> = {}) => ({
+    deviceId: "phone",
+    label: "Phone",
+    platform: "ios" as const,
+    bundleId: "app",
+    apsEnvironment: "production" as const,
+    pushToken: "token",
+    preferences: {
+      ...allOn,
+      quietHours: { start: "22:00", end: "07:00", timeZone: "America/New_York" },
+      ...preferences,
+    },
+  });
+  const night = Date.parse("2027-03-09T08:00:00Z");
+  const day = Date.parse("2027-03-09T15:00:00Z");
+  const delivery = (
+    phones: ReadonlyArray<DevicePushRegistration>,
+    phase: "completed" | "failed" | "waiting_for_approval",
+    nowMs: number,
+  ) => summaryTargets(phones, { phase, threadId }, environmentId, nowMs).delivery;
+
+  it("holds finished work for quiet hours only", () => {
+    expect(delivery([phone()], "completed", night)).toBe("held");
+    expect(delivery([phone()], "completed", day)).toBe("sent");
+    // Failures and questions come through, as the switch says.
+    expect(delivery([phone()], "failed", night)).toBe("sent");
+    expect(delivery([phone()], "waiting_for_approval", night)).toBe("sent");
+    // One phone that is awake is the one alert.
+    const awake = phone({ quietHours: undefined });
+    expect(delivery([phone(), awake], "completed", night)).toBe("sent");
+  });
+
+  it("does not wait for a phone that has turned this alert off", () => {
+    expect(delivery([], "completed", night)).toBe("unwanted");
+    expect(delivery([phone({ notifyOnCompletion: false })], "completed", night)).toBe("unwanted");
+    expect(delivery([phone({ notifyOnFailure: false })], "failed", day)).toBe("unwanted");
+    const muted = phone({ mutedThreads: [{ environmentId, threadId }] });
+    expect(delivery([muted], "completed", night)).toBe("unwanted");
+  });
+});
 
 describe("shouldNotifyPhaseChange", () => {
   it("stays quiet for a thread seen for the first time", () => {

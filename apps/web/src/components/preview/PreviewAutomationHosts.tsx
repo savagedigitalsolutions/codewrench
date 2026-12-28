@@ -94,6 +94,7 @@ import {
 import { resolveHostWaitBudgetMs, waitForHostReadiness } from "./previewAutomationHostBudget";
 import { isPreviewViewportReady } from "./previewViewportReadiness";
 import { shouldRollbackPreviewViewport } from "./previewViewportRollback";
+import { useOfferComputerTrust } from "./useOfferComputerTrust";
 
 const PREVIEW_PRESENTATION_SETTLE_TIMEOUT_MS = 500;
 
@@ -339,6 +340,7 @@ function PreviewAutomationHost(props: { readonly environmentId: EnvironmentId })
       cancelled = true;
     };
   }, [hostControl]);
+  useOfferComputerTrust(environmentId, hostComputer?.os ?? null);
   const initialAutomationHost = useMemo<PreviewAutomationHostState>(
     () => ({
       clientId: automationClientId,

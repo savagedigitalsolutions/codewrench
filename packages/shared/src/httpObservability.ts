@@ -12,6 +12,8 @@ export const httpHeaderRedactionLayer = Layer.effect(
   Effect.map(Headers.CurrentRedactedNames, (names) => [
     ...names,
     "dpop",
+    // Identifies a person by their voice.
+    "x-voiceprint",
     ...ACCESS_SERVICE_TOKEN_REDACTED_HEADER_NAMES,
   ]),
 );

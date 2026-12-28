@@ -1,5 +1,10 @@
 /* oxlint-disable shadcn/no-unknown-classes -- The Calm Inbox classes are defined in workbench.css and calm-decision.css. */
-import { ThreadId, type AgentTaskItem, type EnvironmentId } from "@t3tools/contracts";
+import {
+  ThreadId,
+  type AgentTaskItem,
+  type DirectorBoard,
+  type EnvironmentId,
+} from "@t3tools/contracts";
 import { decisionAge } from "@t3tools/shared/calmInbox";
 import {
   firstLine,
@@ -9,8 +14,10 @@ import {
   type WorkingEntry,
 } from "@t3tools/shared/directorStatus";
 import { Bot } from "lucide-react";
-import { useId, useMemo, useState, type ReactNode } from "react";
+import { useId, useMemo, useRef, useState, type ReactNode } from "react";
 
+import { Sheet, SheetPopup } from "../../ui/sheet";
+import { JobDetails } from "./JobDetails";
 import { Badge } from "../../ui/badge";
 import { Button } from "../../ui/button";
 import { AgentAvatar } from "../AgentAvatar";
@@ -40,6 +47,16 @@ interface StatusRow {
     | { readonly kind: "task-limit"; readonly value: AgentTaskItem };
 }
 
+const stuckRow = (value: StuckEntry): StatusRow => ({
+  key: value.item.id,
+  agentId: value.agentId,
+  groupAgentId: value.agentId ?? value.requestedBy,
+  title: value.item.title,
+  threadId: value.item.threadId,
+  at: value.since,
+  entry: { kind: "stuck", value },
+});
+
 const FINISHED_SHOWN = 5;
 
 /**
@@ -47,6 +64,9 @@ const FINISHED_SHOWN = 5;
  * long, what is stuck and why, and what finished today with its proof and pull request.
  */
 export function StatusSections({
+  selectedId,
+  setSelectedId,
+  board,
   environmentId,
   status,
   nowMs,
@@ -56,12 +76,19 @@ export function StatusSections({
   onShowSessions,
   onShowWork,
 }: {
+  selectedId: string | null;
+  setSelectedId: (itemId: string | null) => void;
+  board: DirectorBoard | null;
   environmentId: EnvironmentId | null;
   /**
    * Null while the board loads or when it failed; Today shows that state above, and Working On
    * still lists the agents' own tasks.
    */
-  status: DirectorStatus | null;
+  status:
+    | (DirectorStatus & {
+        pausedOutcomes: ReadonlyMap<string, { title: string; jobs: readonly StuckEntry[] }>;
+      })
+    | null;
   nowMs: number;
   profiles: ReadonlyMap<string, AgentProfile>;
   /** The agents' own running tasks that no board item owns. */
@@ -98,15 +125,7 @@ export function StatusSections({
         })),
     ];
     const stuck: StatusRow[] = [
-      ...(status?.stuck ?? []).map((value): StatusRow => ({
-        key: value.item.id,
-        agentId: value.agentId,
-        groupAgentId: value.agentId ?? value.requestedBy,
-        title: value.item.title,
-        threadId: value.item.threadId,
-        at: value.since,
-        entry: { kind: "stuck", value },
-      })),
+      ...(status?.stuck ?? []).map(stuckRow),
       ...tasks
         .filter((task) => task.pausedForLimit)
         .map((value): StatusRow => ({
@@ -136,9 +155,50 @@ export function StatusSections({
     showAllFinished || rows.finished.length <= FINISHED_SHOWN
       ? rows.finished
       : rows.finished.slice(0, FINISHED_SHOWN);
-  const rowProps = { environmentId, profiles, nowMs, onOpenThread, onShowWork };
+  const trigger = useRef<HTMLButtonElement | null>(null);
+  const viewItem = (itemId: string, button: HTMLButtonElement) => {
+    trigger.current = button;
+    setSelectedId(itemId);
+  };
+  const close = () => setSelectedId(null);
+  const rowProps = { environmentId, profiles, nowMs, onOpenThread, onShowWork, viewItem };
   return (
     <>
+      <Sheet
+        open={selectedId !== null}
+        onOpenChange={(open) => {
+          if (!open) close();
+        }}
+      >
+        <SheetPopup
+          data-wb-calm-overlay="sheet"
+          data-job-details=""
+          finalFocus={() =>
+            trigger.current?.isConnected
+              ? trigger.current
+              : document.getElementById(`${id}-working`)
+          }
+        >
+          {selectedId !== null && (
+            <JobDetails
+              environmentId={environmentId}
+              nowMs={nowMs}
+              board={board}
+              itemId={selectedId}
+              profiles={profiles}
+              onBack={close}
+              onShowWork={(agentId) => {
+                close();
+                onShowWork(agentId);
+              }}
+              onOpenThread={(threadId, agentId) => {
+                close();
+                onOpenThread(threadId, agentId);
+              }}
+            />
+          )}
+        </SheetPopup>
+      </Sheet>
       <StatusSection
         id={`${id}-working`}
         title="Working On"
@@ -156,9 +216,33 @@ export function StatusSections({
       {(loaded || rows.stuck.length > 0) && (
         <StatusSection
           id={`${id}-stuck`}
-          title="Stuck and Why"
-          count={rows.stuck.length}
-          empty="Nothing is stuck."
+          title="System Issues"
+          count={rows.stuck.length + (status?.pausedOutcomes.size ?? 0)}
+          empty={status?.pausedOutcomes.size ? null : "No system issues."}
+          extra={
+            status &&
+            Array.from(status.pausedOutcomes).map(([key, { title, jobs }]) => (
+              <details key={key} className="calm-paused-outcome">
+                <summary>
+                  <strong>{titleCaseLabel(calmText(title, "Paused Outcome"))}</strong>
+                  <span>
+                    {" "}
+                    · {jobs.length} {jobs.length === 1 ? "Job" : "Jobs"} Paused
+                  </span>
+                </summary>
+                <ul className="calm-list">
+                  {jobs.map((job) => (
+                    <StatusRowView
+                      key={job.item.id}
+                      pausedOutcome
+                      row={stuckRow(job)}
+                      {...rowProps}
+                    />
+                  ))}
+                </ul>
+              </details>
+            ))
+          }
           rows={rows.stuck}
           profiles={profiles}
           render={(row) => <StatusRowView key={row.key} row={row} {...rowProps} />}
@@ -196,6 +280,7 @@ function StatusSection({
   title,
   count,
   action,
+  extra,
   empty,
   rows,
   profiles,
@@ -205,6 +290,7 @@ function StatusSection({
   title: string;
   count: number;
   action?: ReactNode;
+  extra?: ReactNode;
   /** Null shows nothing when there are no rows, for a list that has not loaded. */
   empty: string | null;
   rows: ReadonlyArray<StatusRow>;
@@ -217,7 +303,9 @@ function StatusSection({
   return (
     <section className="calm-section" aria-labelledby={id}>
       <div className="calm-section-head">
-        <h2 id={id}>{title}</h2>
+        <h2 id={id} tabIndex={-1}>
+          {title}
+        </h2>
         <span className="calm-count">{count}</span>
         {action}
       </div>
@@ -253,6 +341,7 @@ function StatusSection({
             })}
           </div>
         )}
+        {extra}
       </SectionBoundary>
     </section>
   );
@@ -272,6 +361,8 @@ function departmentGroups(
 }
 
 function StatusRowView({
+  viewItem,
+  pausedOutcome,
   row,
   environmentId,
   profiles,
@@ -279,6 +370,8 @@ function StatusRowView({
   onOpenThread,
   onShowWork,
 }: {
+  viewItem: (itemId: string, button: HTMLButtonElement) => void;
+  pausedOutcome?: boolean;
   row: StatusRow;
   environmentId: EnvironmentId | null;
   profiles: ReadonlyMap<string, AgentProfile>;
@@ -302,10 +395,10 @@ function StatusRowView({
       : null;
   const fallback = row.entry.kind === "finished" ? "Finished Work" : "Work in Progress";
   const title = titleCaseLabel(calmText(row.title, fallback));
+  const job = "item" in row.entry.value ? row.entry.value.item : null;
   const working = row.entry.kind === "working" || row.entry.kind === "task";
   const age = row.at ? decisionAge(row.at, nowMs) : null;
-  const ageLabel =
-    row.entry.kind === "finished" ? "Finished" : working ? "Working for" : "Stuck for";
+  const ageLabel = row.entry.kind === "finished" ? "Finished" : working ? "Working for" : "Updated";
   return (
     <li className="calm-row calm-status-row" data-status={row.entry.kind}>
       {agent ? (
@@ -327,13 +420,13 @@ function StatusRowView({
             title
           )}
         </strong>
-        <StatusDetail row={row} who={who} model={model} />
+        {pausedOutcome ? <small>{who}</small> : <StatusDetail row={row} who={who} model={model} />}
       </span>
       <span className="calm-status-end">
         {age !== null && row.at && (
           <span className="calm-decision-age">
             <span className="sr-only">{`${ageLabel} `}</span>
-            <time dateTime={row.at}>{row.entry.kind === "finished" ? `${age} Ago` : age}</time>
+            <time dateTime={row.at}>{working ? age : `${age} Ago`}</time>
           </span>
         )}
         {row.entry.kind === "working" && row.entry.value.overdue && (
@@ -343,8 +436,17 @@ function StatusRowView({
         )}
         {working && environmentId && row.threadId ? (
           <ItemWatchButton environmentId={environmentId} threadId={ThreadId.make(row.threadId)} />
-        ) : row.entry.kind === "task" ||
-          ((row.entry.kind === "stuck" || row.entry.kind === "task-limit") && !row.threadId) ? (
+        ) : null}
+        {job ? (
+          <Button
+            size="sm"
+            variant="outline"
+            aria-label={`View Work for ${title}`}
+            onClick={(event) => viewItem(job.id, event.currentTarget)}
+          >
+            View Work
+          </Button>
+        ) : row.entry.kind === "task" || (row.entry.kind === "task-limit" && !row.threadId) ? (
           <Button
             size="sm"
             variant="outline"

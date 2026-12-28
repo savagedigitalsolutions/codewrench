@@ -2,11 +2,6 @@
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { ThreadId, type EnvironmentId } from "@t3tools/contracts";
 import { otherDecisionNotNowKey, type DecisionUrgencyReason } from "@t3tools/shared/calmInbox";
-import {
-  formatExternalChannel,
-  formatExternalQuestionPrompt,
-  formatExternalWaitAge,
-} from "@t3tools/shared/externalInboxFormat";
 import { Ellipsis } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
@@ -21,11 +16,11 @@ import { AgentApprovalCards } from "../AgentApprovalCards";
 import { ThreadContextSnippet } from "../ThreadContextSnippet";
 import { AgentAvatar } from "../AgentAvatar";
 import { AgentTaskCard, type OpenTarget } from "../AgentTaskCard";
-import { formatSpendAmount } from "../agentAccounts.logic";
 import { useAgentTaskActions } from "../agentTaskActions";
 import { notNowKey } from "../agentTasks.logic";
 import type { AgentProfile } from "../workbenchPreferences";
 import { calmText, titleCaseLabel, type OtherDecisionSource } from "./calmInbox.logic";
+import { decisionCopy } from "./decisionCopy";
 import { WaitingPullRequestCard } from "./WaitingPullRequestCard";
 import { WaitingExternalQuestionCard } from "./WaitingExternalQuestionCard";
 import { DecisionAge } from "./DecisionAge";
@@ -35,6 +30,7 @@ export type { OtherDecisionSource } from "./calmInbox.logic";
 
 export interface OtherDecisionProps {
   readonly source: OtherDecisionSource;
+  readonly onSheetClose?: () => void;
   readonly environmentId: EnvironmentId;
   readonly profiles: ReadonlyMap<string, AgentProfile>;
   readonly onOpen: (target: OpenTarget, agentId: string | null) => void;
@@ -55,7 +51,7 @@ export interface OtherDecisionProps {
   readonly onActionComplete?: () => void;
   readonly keyboardAction?: {
     readonly nonce: number;
-    readonly kind: "open" | "snooze" | "choice";
+    readonly kind: "open" | "preview" | "snooze" | "choice";
     readonly choiceIndex?: number;
   } | null;
 }
@@ -83,6 +79,7 @@ function Decision({
   profiles,
   onOpen,
   onVoiceAskDone,
+  onSheetClose,
   waiting,
   focusNonce,
   onFocusConsumed,
@@ -93,8 +90,12 @@ function Decision({
   keyboardAction,
 }: OtherDecisionProps) {
   const minute = useNowMinute();
-  const [open, setOpen] = useState(false);
-  const [visited, setVisited] = useState(false);
+  const [open, setVisible] = useState(!!onSheetClose);
+  const [visited, setVisited] = useState(!!onSheetClose);
+  const setOpen = (value: boolean) => {
+    setVisible(value);
+    if (!value) onSheetClose?.();
+  };
   const [voiceDone, setVoiceDone] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const handled = useAgentTaskActions((state) =>
@@ -162,6 +163,8 @@ function Decision({
         : source.task.detail
       : null;
   const result = handled?.result ?? (voiceDone ? "Done" : null);
+  const sheetTitle = useRef<HTMLHeadingElement>(null);
+  const returnFocus = useRef<HTMLElement | null>(null);
   const lastKeyboardNonce = useRef<number>(0);
   const showDetails = () => {
     onSelect?.();
@@ -207,6 +210,13 @@ function Decision({
   useEffect(() => {
     if (!keyboardAction || keyboardAction.nonce === lastKeyboardNonce.current) return;
     lastKeyboardNonce.current = keyboardAction.nonce;
+    if (keyboardAction.kind === "preview") {
+      returnFocus.current =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      setVisited(true);
+      setOpen(true);
+      return;
+    }
     if (keyboardAction.kind === "open") {
       showDetails();
       return;
@@ -224,8 +234,8 @@ function Decision({
     setOpen(false);
     onOpen(target, id);
   };
-  return (
-    <li className="calm-row" data-selected={selected ? "true" : undefined} onMouseEnter={onSelect}>
+  const row = (
+    <>
       <button
         type="button"
         ref={trigger}
@@ -287,171 +297,120 @@ function Decision({
           <MenuItem onClick={showDetails}>See the Details</MenuItem>
         </MenuPopup>
       </Menu>
-      <Sheet open={open} onOpenChange={setOpen}>
-        <SheetPopup data-wb-calm-overlay="sheet" finalFocus={trigger} keepMounted={visited}>
-          <div className="calm-decision-sheet">
-            <SheetHeader>
-              <SheetTitle>{title}</SheetTitle>
-              <SheetDescription>{copy.sheetSubtitle ?? copy.ask}</SheetDescription>
-            </SheetHeader>
-            <div className="calm-decision-body">
-              {visited && source.kind === "approval" && (
-                <AgentApprovalCards
-                  environmentId={environmentId}
-                  approvals={[source.approval]}
-                  calm
-                />
-              )}
-              {visited && source.kind === "task" && (
-                <AgentTaskCard
-                  environmentId={environmentId}
-                  item={source.task}
-                  agent={owner}
-                  nowMs={Date.parse(`${minute}:00Z`)}
-                  result={handled?.result ?? null}
-                  onOpen={openThread}
-                  calm
-                />
-              )}
-              {visited && source.kind === "pr" && (
-                <WaitingPullRequestCard
-                  environmentId={environmentId}
-                  pr={{ ...source.pr, title, repo: calmText(source.pr.repo, "Repository") }}
-                  calm
-                />
-              )}
-              {visited && source.kind === "externalInbox" && (
-                <WaitingExternalQuestionCard
-                  environmentId={environmentId}
-                  question={source.question}
-                  onAnswered={() => {
-                    setOpen(false);
-                    onActionComplete?.();
-                  }}
-                  calm
-                />
-              )}
-              {source.kind === "voice" && (
-                <>
-                  <p>
-                    {calmText(source.ask.why, "Finish this request on screen, then mark it done.")}
-                  </p>
-                  <div className="calm-decision-tools">
-                    <Button size="sm" disabled={voiceDone} onClick={finishVoice}>
-                      Done
-                    </Button>
-                  </div>
-                </>
-              )}
-              {(source.kind === "approval" || source.kind === "task") && (
+    </>
+  );
+  const sheet = (
+    <Sheet open={open} onOpenChange={setOpen}>
+      <SheetPopup
+        data-wb-calm-overlay="sheet"
+        initialFocus={sheetTitle}
+        finalFocus={() => {
+          const target = returnFocus.current;
+          returnFocus.current = null;
+          return target?.isConnected && target !== document.body
+            ? target
+            : onSheetClose
+              ? true
+              : trigger.current;
+        }}
+        keepMounted={visited}
+      >
+        <div className="calm-decision-sheet">
+          <SheetHeader>
+            <SheetTitle ref={sheetTitle} tabIndex={-1}>
+              {title}
+            </SheetTitle>
+            <SheetDescription>{copy.sheetSubtitle ?? copy.ask}</SheetDescription>
+          </SheetHeader>
+          <div className="calm-decision-body">
+            {visited && source.kind === "approval" && (
+              <AgentApprovalCards
+                environmentId={environmentId}
+                approvals={[source.approval]}
+                calm
+              />
+            )}
+            {visited && source.kind === "task" && (
+              <AgentTaskCard
+                environmentId={environmentId}
+                item={source.task}
+                agent={owner}
+                nowMs={Date.parse(`${minute}:00Z`)}
+                result={handled?.result ?? null}
+                onOpen={openThread}
+                calm
+              />
+            )}
+            {visited && source.kind === "pr" && (
+              <WaitingPullRequestCard
+                environmentId={environmentId}
+                pr={{ ...source.pr, title, repo: calmText(source.pr.repo, "Repository") }}
+                calm
+              />
+            )}
+            {visited && source.kind === "externalInbox" && (
+              <WaitingExternalQuestionCard
+                environmentId={environmentId}
+                question={source.question}
+                onAnswered={() => {
+                  setOpen(false);
+                  onActionComplete?.();
+                }}
+                calm
+              />
+            )}
+            {source.kind === "voice" && (
+              <>
+                <p>
+                  {calmText(source.ask.why, "Finish this request on screen, then mark it done.")}
+                </p>
                 <div className="calm-decision-tools">
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    disabled={
-                      !(source.kind === "approval"
-                        ? source.approval.threadId
-                        : source.task.threadId)
-                    }
-                    onClick={() => {
-                      const threadId =
-                        source.kind === "approval"
-                          ? source.approval.threadId
-                          : source.task.threadId;
-                      if (threadId) openThread({ environmentId, threadId }, agentId);
-                    }}
-                  >
-                    Open Thread
+                  <Button size="sm" disabled={voiceDone} onClick={finishVoice}>
+                    Done
                   </Button>
                 </div>
-              )}
+              </>
+            )}
+            {(source.kind === "approval" || source.kind === "task") && (
               <div className="calm-decision-tools">
-                <Button size="sm" variant="outline" onClick={snooze}>
-                  Not Now (3 Days)
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={
+                    !(source.kind === "approval" ? source.approval.threadId : source.task.threadId)
+                  }
+                  onClick={() => {
+                    const threadId =
+                      source.kind === "approval" ? source.approval.threadId : source.task.threadId;
+                    if (threadId) openThread({ environmentId, threadId }, agentId);
+                  }}
+                >
+                  Open Thread
                 </Button>
               </div>
-              {visited && (
-                <details className="calm-decision-evidence">
-                  <summary>Technical Details</summary>
-                  <pre>{JSON.stringify(source, null, 2)}</pre>
-                </details>
-              )}
+            )}
+            <div className="calm-decision-tools">
+              <Button size="sm" variant="outline" onClick={snooze}>
+                Not Now (3 Days)
+              </Button>
             </div>
+            {visited && (
+              <details className="calm-decision-evidence">
+                <summary>Technical Details</summary>
+                <pre>{JSON.stringify(source, null, 2)}</pre>
+              </details>
+            )}
           </div>
-        </SheetPopup>
-      </Sheet>
+        </div>
+      </SheetPopup>
+    </Sheet>
+  );
+  return onSheetClose ? (
+    sheet
+  ) : (
+    <li className="calm-row" data-selected={selected ? "true" : undefined} onMouseEnter={onSelect}>
+      {row}
+      {sheet}
     </li>
   );
-}
-
-function decisionCopy(source: OtherDecisionSource) {
-  switch (source.kind) {
-    case "approval": {
-      const approval = source.approval;
-      switch (approval._tag) {
-        case "secret_use":
-          return {
-            title: "Permission to use a key",
-            ask: calmText(approval.purpose, "The agent needs your permission to use a saved key."),
-            action: "Review",
-          };
-        case "spend":
-          return {
-            title: `Approve ${calmText(formatSpendAmount(approval.amount, approval.currency), "the requested amount")}`,
-            ask: calmText(approval.purpose, "The agent is waiting for your spending approval."),
-            action: "Review",
-          };
-        case "sign_in":
-          return {
-            title: `Sign in at ${calmText(approval.host, "the requested site")}`,
-            ask: "Sign in yourself, then tell the agent when you are done.",
-            action: "Sign In",
-          };
-      }
-    }
-    case "task":
-      return {
-        title: calmText(source.task.title, "Agent request"),
-        ask: calmText(
-          source.task.request?.questions?.[0]?.question ?? source.task.detail,
-          source.task.need === "check-in"
-            ? "The agent is waiting for your review."
-            : "The agent is waiting for your decision.",
-        ),
-        action: source.task.need === "input" ? "Answer" : "Review",
-      };
-    case "voice":
-      return {
-        title: "Finish this on screen",
-        ask: calmText(source.ask.text, "A request made by voice needs your attention."),
-        action: "Done",
-      };
-    case "pr":
-      return {
-        title: calmText(source.pr.title, `Pull request #${source.pr.number}`),
-        ask: "Review this pull request and merge it when it is ready.",
-        action: "Review PR",
-      };
-    case "externalInbox": {
-      const waitAge = formatExternalWaitAge(source.question.ageMinutes);
-      const sheetSubtitle = [
-        formatExternalChannel(source.question.channel),
-        source.question.subject ? calmText(source.question.subject, "") : "",
-        waitAge ? `Waiting ${waitAge}` : "",
-      ]
-        .filter(Boolean)
-        .join(" · ");
-      return {
-        title: source.question.clientName
-          ? `Team Inbox asks about ${calmText(source.question.clientName, "a client")}`
-          : "Team Inbox has a question",
-        ask: calmText(
-          formatExternalQuestionPrompt(source.question.question, source.question.clientName),
-          "Team Inbox is waiting for your guidance.",
-        ),
-        sheetSubtitle: sheetSubtitle || "Team Inbox Client Question",
-        action: "Answer",
-      };
-    }
-  }
 }

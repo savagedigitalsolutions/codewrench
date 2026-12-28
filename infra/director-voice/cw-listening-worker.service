@@ -1,0 +1,52 @@
+[Unit]
+Description=Offline Director Listening Worker (Parakeet, Processor Only)
+StartLimitIntervalSec=300
+StartLimitBurst=20
+
+[Service]
+DynamicUser=yes
+User=cw-voice
+RuntimeDirectory=cw-listening
+RuntimeDirectoryMode=0700
+Environment=HOME=/tmp OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 MALLOC_ARENA_MAX=4
+ExecStart=/opt/cw-voice/listening/venv/bin/python /opt/cw-voice/listening/listening_worker.py
+Restart=always
+RestartSec=0.5
+TimeoutStopSec=5
+# A call is waiting on this, in short bursts: let it go ahead of batch work, but after Phonon (1000), because a gap in
+# speech is worse than a later answer. Three callers at once use 12 processors.
+CPUWeight=500
+CPUQuota=1200%
+Nice=-5
+# Under load the server moved half of this to disk, and the first words of a call then took ten seconds to
+# hear. It may use more memory instead: 3.3 GB at most so far, counting what was on disk.
+MemorySwapMax=0
+MemoryMax=4G
+TasksMax=64
+LimitCORE=0
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

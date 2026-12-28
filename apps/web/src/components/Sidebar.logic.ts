@@ -1,7 +1,8 @@
 import { threadIsUnread } from "@t3tools/client-runtime/state/thread-read";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import {
-  isThreadShelvedAsSettled,
+  isThreadActivelyShelvedAsSettled,
+  isThreadMarkedSettled,
   type AttentionThread,
 } from "@t3tools/client-runtime/state/thread-attention";
 import { resolveThreadWorkingStartedAt } from "@t3tools/client-runtime/state/models";
@@ -51,7 +52,7 @@ export function shouldNavigateAfterThreadPark(input: {
   readonly thread:
     | (ThreadSnoozeShell &
         Pick<SidebarThreadSummary, "settledOverride"> &
-        Partial<Pick<SidebarThreadSummary, "pinnedAt">>)
+        Partial<Pick<SidebarThreadSummary, "pinnedAt" | "settledAt">>)
     | null;
 }): boolean {
   return (
@@ -59,7 +60,7 @@ export function shouldNavigateAfterThreadPark(input: {
     input.thread !== null &&
     input.thread.pinnedAt == null &&
     (input.action === "settle"
-      ? input.thread.settledOverride === "settled"
+      ? isThreadMarkedSettled(input.thread)
       : effectiveSnoozed(input.thread, { now: input.now }))
   );
 }
@@ -563,7 +564,7 @@ export function applySidebarThreadDrop<
       pinOrderKey: orderKey ?? thread.pinOrderKey,
     };
   }
-  const wasSettled = thread.settledOverride === "settled";
+  const wasSettled = isThreadMarkedSettled(thread);
   const awake = { ...thread, snoozedAt: null, snoozedUntil: null };
   if (section === "settled") {
     return {
@@ -1147,7 +1148,7 @@ function isSidebarThreadRunning(thread: SidebarThreadStatusInput): boolean {
 export function isSidebarThreadShelvedAsSettled(
   thread: AttentionThread & SidebarThreadStatusInput,
 ): boolean {
-  return isThreadShelvedAsSettled(thread) && !isSidebarThreadRunning(thread);
+  return isThreadActivelyShelvedAsSettled(thread) && !isSidebarThreadRunning(thread);
 }
 
 export function isSidebarThreadWorking(thread: ThreadStatusInput): boolean {
@@ -1661,4 +1662,69 @@ export function formatSidebarThreadModelSummary(input: {
   ]
     .filter((part): part is string => part !== null)
     .join(" · ");
+}
+
+export interface SidebarProjectThreadFolder<TThread, TProject> {
+  readonly projectKey: string;
+  readonly label: string;
+  readonly isNoProject: boolean;
+  readonly project: TProject | null;
+  readonly threads: readonly TThread[];
+}
+
+/**
+ * Group unpinned threads into project folders while preserving each folder's
+ * internal thread order. Named project folders are ordered by their highest-
+ * ranked (first-appearing) thread; the scratch "No project" folder always
+ * settles at the bottom.
+ */
+export function groupActiveThreadsByProject<
+  TThread extends { readonly environmentId: string; readonly projectId: string },
+  TProject,
+>(input: {
+  readonly threads: readonly TThread[];
+  readonly resolveProject: (thread: TThread) => {
+    readonly projectKey: string;
+    readonly label: string;
+    readonly isNoProject: boolean;
+    readonly project: TProject | null;
+  };
+}): readonly SidebarProjectThreadFolder<TThread, TProject>[] {
+  const buckets = new Map<
+    string,
+    {
+      projectKey: string;
+      label: string;
+      isNoProject: boolean;
+      project: TProject | null;
+      threads: TThread[];
+    }
+  >();
+
+  for (const thread of input.threads) {
+    const resolved = input.resolveProject(thread);
+    const existing = buckets.get(resolved.projectKey);
+    if (existing) {
+      existing.threads.push(thread);
+    } else {
+      buckets.set(resolved.projectKey, {
+        projectKey: resolved.projectKey,
+        label: resolved.label,
+        isNoProject: resolved.isNoProject,
+        project: resolved.project,
+        threads: [thread],
+      });
+    }
+  }
+
+  const named: SidebarProjectThreadFolder<TThread, TProject>[] = [];
+  const noProject: SidebarProjectThreadFolder<TThread, TProject>[] = [];
+  for (const folder of buckets.values()) {
+    if (folder.isNoProject) {
+      noProject.push(folder);
+    } else {
+      named.push(folder);
+    }
+  }
+  return [...named, ...noProject];
 }

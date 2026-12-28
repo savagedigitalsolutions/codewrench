@@ -69,7 +69,12 @@ import * as JevAdvisor from "./JevAdvisor.ts";
 import { candidateRank, dropDuplicateCandidates } from "./candidateDuplicates.ts";
 import { JEV_MAX_SKILLS } from "./jevProtocol.ts";
 import * as Qualification from "./RouteQualificationService.ts";
-import { MAX_QUOTA_AGE_MS, RESERVE_PERCENT, previewRouting } from "./routingPolicy.ts";
+import {
+  MAX_QUOTA_AGE_MS,
+  RESERVE_PERCENT,
+  identityKeys,
+  previewRouting,
+} from "./routingPolicy.ts";
 import * as AutoPilotEndpoints from "./AutoPilotEndpoints.ts";
 import {
   accountSettings,
@@ -162,6 +167,13 @@ export class RoutingService extends Context.Service<
        * model"; the fallback is the one the item or the approved model guide names).
        */
       readonly onlyWhenHeld?: boolean;
+      /**
+       * Load-balances across healthy subscription accounts of the same driver offering the exact
+       * same model even when interactive `routingMode` is `manual`. Never switches to another
+       * model while `current` is healthy; still falls back to `fallback` when all same-driver
+       * accounts are held.
+       */
+      readonly balanceSameDriver?: boolean;
     }) => Effect.Effect<{ readonly selection: ModelSelection; readonly reason: string } | null>;
     readonly admitTurn: (input: {
       readonly threadId?: string;
@@ -495,6 +507,9 @@ const make = Effect.gen(function* () {
   const checking = yield* Ref.make(new Set<string>());
   const staleQuotaRefreshedAt = yield* Ref.make(new Map<string, number>());
   const STALE_QUOTA_REFRESH_COOLDOWN_MS = 2 * 60_000;
+  // Bounded wait for on-demand quota refreshes of stale same-driver candidates before
+  // falling back or giving up during held-account dispatch or usage-limit failover.
+  const ON_DEMAND_STALE_QUOTA_REFRESH_WAIT = "4 seconds";
   // Proactively refresh active subscription quotas before they cross MAX_QUOTA_AGE_MS so
   // providers polled on the 5-minute health interval do not flicker into quota_stale.
   const PROACTIVE_QUOTA_REFRESH_AGE_MS = MAX_QUOTA_AGE_MS - STALE_QUOTA_REFRESH_COOLDOWN_MS;
@@ -536,6 +551,69 @@ const make = Effect.gen(function* () {
       if (!shouldRefresh) return;
       yield* Effect.forkDetach(registry.refreshInstance(instanceId).pipe(Effect.ignore));
     });
+  const refreshStaleCandidatesOnDemand = (
+    instanceIds: ReadonlyArray<ServerProvider["instanceId"]>,
+    now: number,
+  ) =>
+    Effect.gen(function* () {
+      if (instanceIds.length === 0) return;
+      yield* Ref.update(staleQuotaRefreshedAt, (map) => {
+        const next = new Map(map);
+        for (const id of instanceIds) next.set(id, now);
+        return next;
+      });
+      yield* Effect.forEach(
+        instanceIds,
+        (instanceId) =>
+          registry.refreshInstance(instanceId).pipe(Effect.catchCause(() => Effect.void)),
+        { concurrency: "unbounded" },
+      ).pipe(Effect.timeoutOption(ON_DEMAND_STALE_QUOTA_REFRESH_WAIT), Effect.asVoid);
+    });
+  type AutoPilotPoolAccount = PoolAccount & {
+    readonly quotaBlocked: (model: string) => boolean;
+    readonly record: (model: string) => { picks: number; problems: number } | undefined;
+    readonly published: ReadonlyMap<string, Rate>;
+  };
+  const staleSameDriverCandidates = (
+    pool: ReadonlyArray<AutoPilotPoolAccount>,
+    allPool: ReadonlyArray<AutoPilotPoolAccount>,
+    selection: ModelSelection,
+    endpointOrder?: ReadonlyArray<string>,
+  ): ReadonlyArray<AutoPilotPoolAccount> => {
+    const currentAccount = allPool.find(
+      (account) => account.provider.instanceId === selection.instanceId,
+    );
+    if (!currentAccount || currentAccount.settings.billing !== "subscription") return [];
+    const currentDriver = currentAccount.provider.driver;
+    const currentIdentities = new Set(identityKeys(currentAccount.provider));
+    const order = (instanceId: string) => {
+      if (!endpointOrder || endpointOrder.length === 0) return Number.MAX_SAFE_INTEGER;
+      const index = endpointOrder.indexOf(instanceId);
+      return index === -1 ? Number.MAX_SAFE_INTEGER : index;
+    };
+    return pool
+      .filter((account) => {
+        if (account.provider.instanceId === selection.instanceId) return false;
+        if (account.provider.driver !== currentDriver) return false;
+        if (account.settings.billing !== "subscription" || !account.settings.use) return false;
+        if (account.reason !== "quota_stale") return false;
+        if (!account.provider.models.some((model) => model.slug === selection.model)) return false;
+        if (account.quotaBlocked(selection.model)) return false;
+        if (
+          currentIdentities.size > 0 &&
+          identityKeys(account.provider).some((key) => currentIdentities.has(key))
+        ) {
+          return false;
+        }
+        return true;
+      })
+      .sort(
+        (a, b) =>
+          (b.remainingPercent ?? -1) - (a.remainingPercent ?? -1) ||
+          order(a.provider.instanceId) - order(b.provider.instanceId) ||
+          a.provider.instanceId.localeCompare(b.provider.instanceId),
+      );
+  };
   const autoPilotPool = Effect.fn("RoutingService.autoPilotPool")(function* (
     current: ServerSettingsType,
     providers: ReadonlyArray<ServerProvider>,
@@ -543,6 +621,7 @@ const make = Effect.gen(function* () {
     readOnly = false,
     priceInstanceId?: string,
     refreshStaleQuotas = false,
+    skipStaleBackgroundRefreshFor?: (provider: ServerProvider) => boolean,
   ) {
     const priceOf: PriceOf = readOnly ? () => null : yield* modelPrices;
     const listed: (model: string) => Rate | null = readOnly ? () => null : yield* listedRate;
@@ -633,7 +712,8 @@ const make = Effect.gen(function* () {
             settings.use &&
             settings.billing === "subscription" &&
             provider.enabled &&
-            (account?.reason === "quota_stale" || quotaApproachingStale)
+            ((account?.reason === "quota_stale" && !skipStaleBackgroundRefreshFor?.(provider)) ||
+              quotaApproachingStale)
           ) {
             yield* refreshStaleQuotaInBackground(provider.instanceId, now);
           }
@@ -664,6 +744,7 @@ const make = Effect.gen(function* () {
               : (account?.reason ?? "unavailable"),
             limited: (model: string) =>
               ProviderQuotaStore.blocksModel(eligibility, model) || nearModelLimit(model),
+            quotaBlocked: (model: string) => ProviderQuotaStore.blocksModel(eligibility, model),
             remainingPercent: account?.remainingPercent ?? null,
             // Pacing off (Settings, routingPacing): no account counts as ahead of pace, so Auto never
             // moves a thread off a plan that still has room (2026-10-27: 11 of 11 pace moves failed on Grok).
@@ -678,10 +759,7 @@ const make = Effect.gen(function* () {
             },
             record: (model: string) => recordOf(id, model),
             published,
-          } satisfies PoolAccount & {
-            record: (model: string) => { picks: number; problems: number } | undefined;
-            published: ReadonlyMap<string, Rate>;
-          };
+          } satisfies AutoPilotPoolAccount;
         }),
       { concurrency: 4 },
     );
@@ -1925,13 +2003,27 @@ const make = Effect.gen(function* () {
       }
       const current = yield* settings.getSettings;
       if (!current.autoPilotFailover) return null;
-      const providers = yield* registry.getProviders;
-      const now = yield* Clock.currentTimeMillis;
-      const pool = (yield* autoPilotPool(current, providers, now, false, undefined, true)).filter(
-        (account) => allowed(account.provider.instanceId),
+      let providers = yield* registry.getProviders;
+      let now = yield* Clock.currentTimeMillis;
+      const currentProvider = providers.find((p) => p.instanceId === input.current.instanceId);
+      const currentDriver = currentProvider?.driver;
+      const skipStaleSameDriverBg = (provider: ServerProvider) =>
+        currentDriver !== undefined &&
+        provider.driver === currentDriver &&
+        provider.instanceId !== input.current.instanceId &&
+        allowed(provider.instanceId);
+      let allPool = yield* autoPilotPool(
+        current,
+        providers,
+        now,
+        false,
+        undefined,
+        true,
+        skipStaleSameDriverBg,
       );
+      let pool = allPool.filter((account) => allowed(account.provider.instanceId));
       const previous = threadDecisions[0] ?? null;
-      const currentAccount = pool.find(
+      const currentAccount = allPool.find(
         (account) => account.provider.instanceId === input.current.instanceId,
       );
       const inferredTier = currentAccount
@@ -1952,12 +2044,18 @@ const make = Effect.gen(function* () {
       const mayChangeModel =
         current.routingMode === "automatic" &&
         (current.autoPilotChangeModelChoice || threadWasAutoRouted);
-      const paid = mayChangeModel
-        ? pool.filter((account) => account.settings.billing === "paid")
-        : [];
-      const pick = mayChangeModel
-        ? pickAccount({
-            accounts: pool,
+      const selectFailover = (accounts: ReadonlyArray<AutoPilotPoolAccount>) =>
+        Effect.gen(function* () {
+          if (!mayChangeModel) {
+            return sameModelAccount({
+              accounts,
+              current: input.current,
+              endpointOrder: current.autoPilotEndpointOrder,
+            });
+          }
+          const paid = accounts.filter((account) => account.settings.billing === "paid");
+          return pickAccount({
+            accounts,
             current: input.current,
             capability,
             currentFailed: true,
@@ -1975,12 +2073,71 @@ const make = Effect.gen(function* () {
                       })),
                     ),
                   ),
-          })
-        : sameModelAccount({
-            accounts: pool,
-            current: input.current,
-            endpointOrder: current.autoPilotEndpointOrder,
           });
+        });
+      let pick = yield* selectFailover(pool);
+      const pickedInstanceId = pick?.selection.instanceId ?? null;
+      const pickedSameDriver =
+        pickedInstanceId !== null &&
+        pickedInstanceId !== input.current.instanceId &&
+        currentDriver !== undefined &&
+        providers.find((provider) => provider.instanceId === pickedInstanceId)?.driver ===
+          currentDriver;
+      const staleCandidates = staleSameDriverCandidates(
+        pool,
+        allPool,
+        input.current,
+        current.autoPilotEndpointOrder,
+      );
+      if (pickedSameDriver) {
+        for (const candidate of staleCandidates) {
+          yield* refreshStaleQuotaInBackground(candidate.provider.instanceId, now);
+        }
+      } else if (staleCandidates.length > 0) {
+        yield* refreshStaleCandidatesOnDemand(
+          staleCandidates.map((candidate) => candidate.provider.instanceId),
+          now,
+        );
+        providers = yield* registry.getProviders;
+        now = yield* Clock.currentTimeMillis;
+        allPool = yield* autoPilotPool(current, providers, now, false, undefined, false);
+        pool = allPool.filter((account) => allowed(account.provider.instanceId));
+        pick = yield* selectFailover(pool);
+        if (!pick) {
+          const staleFallback = staleSameDriverCandidates(
+            pool,
+            allPool,
+            input.current,
+            current.autoPilotEndpointOrder,
+          )[0];
+          if (staleFallback) {
+            const fromName = currentProvider?.displayName ?? input.current.instanceId;
+            const toName = staleFallback.provider.displayName ?? staleFallback.provider.instanceId;
+            const why = `${input.current.model} on ${fromName} hit its usage limit`;
+            pick = {
+              selection: {
+                ...input.current,
+                instanceId: staleFallback.provider.instanceId,
+              },
+              billing: "subscription",
+              why,
+              reason: `${why}, so this continued on ${toName} with the same model while its quota snapshot refreshes.`,
+            };
+          }
+        }
+      } else {
+        for (const account of pool) {
+          if (
+            skipStaleSameDriverBg(account.provider) &&
+            account.settings.use &&
+            account.settings.billing === "subscription" &&
+            account.provider.enabled &&
+            account.reason === "quota_stale"
+          ) {
+            yield* refreshStaleQuotaInBackground(account.provider.instanceId, now);
+          }
+        }
+      }
       if (!pick) {
         // Why each account was passed over, so a thread left waiting can be explained.
         // Deduplicate unchanged retry polls so waiting threads do not flood INFO logs.
@@ -2079,36 +2236,114 @@ const make = Effect.gen(function* () {
     Effect.gen(function* () {
       const current = yield* settings.getSettings;
       const heldOnly = input.onlyWhenHeld === true;
-      if (current.routingMode !== "automatic" && !heldOnly) return null;
-      const providers = yield* registry.getProviders;
-      if (heldOnly) {
-        // An account that is gone, does not offer the requested model, or whose quota cannot be
-        // read, counts as held so the run can move to another account or the configured fallback.
-        const own = providers.find((provider) => provider.instanceId === input.current.instanceId);
-        const held =
-          own === undefined ||
-          (own.models.length > 0 &&
-            !own.models.some((model) => model.slug === input.current.model)) ||
-          (yield* quotaEligibility(own).pipe(
-            Effect.map((eligibility) =>
-              ProviderQuotaStore.blocksModel(eligibility, input.current.model),
-            ),
-            Effect.orElseSucceed(() => true),
-          ));
-        if (!held) return null;
-      }
-      const now = yield* Clock.currentTimeMillis;
+      const balanceSameDriver = input.balanceSameDriver === true;
+      if (current.routingMode !== "automatic" && !heldOnly && !balanceSameDriver) return null;
+      let providers = yield* registry.getProviders;
+      const own = providers.find((provider) => provider.instanceId === input.current.instanceId);
+      // An account that is gone, does not offer the requested model, or whose quota cannot
+      // be read, counts as held so the run can move to another account or the fallback.
+      const ownHeld =
+        own === undefined ||
+        (own.models.length > 0 &&
+          !own.models.some((model) => model.slug === input.current.model)) ||
+        (yield* quotaEligibility(own).pipe(
+          Effect.map((eligibility) =>
+            ProviderQuotaStore.blocksModel(eligibility, input.current.model),
+          ),
+          Effect.orElseSucceed(() => true),
+        ));
+      if (heldOnly && !ownHeld) return null;
+      let now = yield* Clock.currentTimeMillis;
+      const ownDriver = own?.driver;
+      const skipStaleSameDriverBg = ownHeld
+        ? (provider: ServerProvider) =>
+            ownDriver !== undefined &&
+            provider.driver === ownDriver &&
+            provider.instanceId !== input.current.instanceId
+        : undefined;
       // Read only for pricing: subscriptions are compared on room, so no prices are fetched,
       // while stale subscription quotas still trigger a throttled background refresh.
-      const pool = yield* autoPilotPool(current, providers, now, true, undefined, true);
-      const pick = roomierAccount({
-        accounts: pool,
-        current: input.current,
-        fallback: input.fallback ?? null,
-        ...(input.what === undefined ? {} : { what: input.what }),
-        held: heldOnly,
-        endpointOrder: current.autoPilotEndpointOrder,
-      });
+      let pool = yield* autoPilotPool(
+        current,
+        providers,
+        now,
+        true,
+        undefined,
+        true,
+        skipStaleSameDriverBg,
+      );
+      const runRoomier = (accounts: ReadonlyArray<AutoPilotPoolAccount>) =>
+        roomierAccount({
+          accounts,
+          current: input.current,
+          fallback: input.fallback ?? null,
+          ...(input.what === undefined ? {} : { what: input.what }),
+          held: heldOnly || ownHeld,
+          endpointOrder: current.autoPilotEndpointOrder,
+        });
+      let pick = runRoomier(pool);
+      if (ownHeld) {
+        const pickedInstanceId = pick?.selection.instanceId ?? null;
+        const pickedSameDriver =
+          pickedInstanceId !== null &&
+          pickedInstanceId !== input.current.instanceId &&
+          ownDriver !== undefined &&
+          providers.find((provider) => provider.instanceId === pickedInstanceId)?.driver ===
+            ownDriver;
+        const staleCandidates = staleSameDriverCandidates(
+          pool,
+          pool,
+          input.current,
+          current.autoPilotEndpointOrder,
+        );
+        if (pickedSameDriver) {
+          for (const candidate of staleCandidates) {
+            yield* refreshStaleQuotaInBackground(candidate.provider.instanceId, now);
+          }
+        } else if (staleCandidates.length > 0) {
+          yield* refreshStaleCandidatesOnDemand(
+            staleCandidates.map((candidate) => candidate.provider.instanceId),
+            now,
+          );
+          providers = yield* registry.getProviders;
+          now = yield* Clock.currentTimeMillis;
+          pool = yield* autoPilotPool(current, providers, now, true, undefined, false);
+          pick = runRoomier(pool);
+          if (pick === null) {
+            const staleFallback = staleSameDriverCandidates(
+              pool,
+              pool,
+              input.current,
+              current.autoPilotEndpointOrder,
+            )[0];
+            if (staleFallback) {
+              const what = input.what ?? "this scheduled run";
+              const fromName = own?.displayName ?? input.current.instanceId;
+              const toName =
+                staleFallback.provider.displayName ?? staleFallback.provider.instanceId;
+              return {
+                selection: {
+                  ...input.current,
+                  instanceId: staleFallback.provider.instanceId,
+                },
+                reason: `${fromName} is held for ${input.current.model}; running ${what} on ${toName} with the same model while its quota snapshot refreshes.`,
+              };
+            }
+          }
+        } else {
+          for (const account of pool) {
+            if (
+              skipStaleSameDriverBg?.(account.provider) &&
+              account.settings.use &&
+              account.settings.billing === "subscription" &&
+              account.provider.enabled &&
+              account.reason === "quota_stale"
+            ) {
+              yield* refreshStaleQuotaInBackground(account.provider.instanceId, now);
+            }
+          }
+        }
+      }
       return pick === null ? null : { selection: pick.selection, reason: pick.reason };
     }).pipe(
       Effect.catchCause((cause) =>

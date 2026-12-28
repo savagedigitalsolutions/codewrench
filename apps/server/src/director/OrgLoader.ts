@@ -2,9 +2,11 @@ import * as NodeCrypto from "node:crypto";
 
 import {
   AgentGoalAutonomy,
+  AgentGoalJobKind,
   AgentGoalOutcome,
   AgentGoalTitle,
   CommandId,
+  DIRECTOR_LANE_CONCURRENCY_MAX,
   ModelSelection,
   OrgModelGuide,
   ProjectId,
@@ -12,7 +14,7 @@ import {
   ThreadId,
   type WorkspaceAgent,
 } from "@t3tools/contracts";
-import { accountMeter, hasRoom, isMeteredAccount } from "@t3tools/shared/accountMeters";
+import { hasRoom } from "@t3tools/shared/accountMeters";
 import { modelSelectionCommandType, modelSelectionsEqual } from "@t3tools/shared/model";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -33,10 +35,18 @@ import { ServerConfig } from "../config.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
+import * as Quota from "../provider/ProviderQuotaStore.ts";
 import * as ProviderRegistry from "../provider/Services/ProviderRegistry.ts";
 import { forkParked } from "../serverActivation.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
-import { isRebalanced, placeFromOrg, readLastMoves } from "./AccountPlacement.ts";
+import { agentFloor, floorState } from "./AccountPacing.ts";
+import {
+  isRebalanced,
+  placeFromOrg,
+  readLastMoves,
+  placementCapacity,
+} from "./AccountPlacement.ts";
+import { claudeOnlyRule, isClaudeAccount, isClaudeOnlyLane } from "./ClaudeOnlyLanes.ts";
 import * as DirectorStore from "./DirectorStore.ts";
 import * as ModelGuide from "./ModelGuide.ts";
 
@@ -60,6 +70,12 @@ const OrgEntry = Schema.Struct({
   charter: Schema.optional(Schema.NullOr(name(500))),
   model: Schema.optional(Schema.NullOr(ModelSelection)),
   helperModel: Schema.optional(Schema.NullOr(ModelSelection)),
+  laneMaxConcurrent: Schema.optional(
+    Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: DIRECTOR_LANE_CONCURRENCY_MAX })),
+  ),
+  laneDailyCapUsd: Schema.optional(
+    Schema.NullOr(Schema.Number.check(Schema.isGreaterThanOrEqualTo(0))),
+  ),
   goal: Schema.optional(
     Schema.NullOr(
       Schema.Struct({
@@ -68,13 +84,15 @@ const OrgEntry = Schema.Struct({
         outcome: AgentGoalOutcome,
         schedule: ScheduledTaskUpsertSchedule,
         autonomy: AgentGoalAutonomy,
+        /** The Model Guide job the goal's wakes run as, which opts them into `wakeFallbacks`. */
+        jobKind: Schema.optional(AgentGoalJobKind),
       }),
     ),
   ),
 });
 type OrgEntry = typeof OrgEntry.Type;
 
-/** `<userdata>/org/org.json`. Fields the loader does not use (`retire`, `wave`, caps) are ignored. */
+/** `<userdata>/org/org.json`. Fields the loader does not use (`retire`, `wave`) are ignored; lane limits sync when specified. */
 export const OrgFile = Schema.Struct({
   version: Schema.Literal(1),
   companies: Schema.Array(Schema.Struct({ id: name(80), name: name(80) })),
@@ -151,6 +169,7 @@ const make = Effect.gen(function* () {
   const settings = yield* ServerSettingsService;
   const config = yield* Effect.serviceOption(ServerConfig);
   const guide = yield* ModelGuide.ModelGuide;
+  const quota = yield* Effect.serviceOption(Quota.ProviderQuotaStore);
   const registry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
   const sql = yield* SqlClient.SqlClient;
   let lastHash: string | null = null;
@@ -178,6 +197,9 @@ const make = Effect.gen(function* () {
       if (keys.has(entry.key)) problems.push(`The key ${entry.key} is listed twice.`);
       keys.add(entry.key);
       const id = entry.agentId ?? orgAgentId(entry.key);
+      const canonical = orgAgentId(entry.key);
+      if (id !== canonical && (isClaudeOnlyLane(id) || isClaudeOnlyLane(canonical)))
+        problems.push("A private lane must keep its canonical agent ID.");
       if (ids.has(id)) problems.push(`The agent ${id} is listed twice.`);
       ids.add(id);
       if (!companies.has(entry.company))
@@ -284,33 +306,34 @@ const make = Effect.gen(function* () {
     }
   }).pipe(Effect.ignoreCause);
 
-  /**
-   * Whether an account is known to have room for more work: pay-per-use, or a subscription with
-   * a usage reading under the rebalance line. Unknown (no reading yet, not listed) is not room.
-   */
-  const roomCheck = Effect.gen(function* () {
-    const providers = Option.isSome(registry)
-      ? yield* registry.value.getProviders.pipe(Effect.orElseSucceed(() => []))
-      : [];
-    const now = DateTime.toEpochMillis(yield* DateTime.now);
-    return (instanceId: string, model?: string) => {
-      const provider = providers.find((candidate) => candidate.instanceId === instanceId);
-      if (provider === undefined) return false;
-      if (!isMeteredAccount(provider)) return true;
-      const meter = accountMeter(provider, now, model);
-      return meter !== null && hasRoom(meter);
-    };
-  });
-
   const apply = (root: string, file: typeof OrgFile.Type) =>
     Effect.gen(function* () {
       const board = yield* store.board;
       // Owners the account rebalance moved keep that account until it is safe to go back.
-      const rebalancing = (yield* settings.getSettings).director2.accountRebalance;
+      const currentSettings = yield* settings.getSettings;
+      const rebalancing = currentSettings.director2.accountRebalance;
       const lastMoves = rebalancing
         ? yield* readLastMoves.pipe(Effect.provideService(SqlClient.SqlClient, sql))
         : new Map<string, ModelSelection>();
-      const hasRoomOn = lastMoves.size > 0 ? yield* roomCheck : () => true;
+      const currentGuide = yield* guide.current;
+      const capacity =
+        lastMoves.size > 0 && Option.isSome(registry)
+          ? yield* placementCapacity(
+              yield* registry.value.getProviders.pipe(Effect.orElseSucceed(() => [])),
+              currentSettings,
+              DateTime.toEpochMillis(yield* DateTime.now),
+              quota,
+            )
+          : null;
+      const hasRoomOn = (instanceId: string, model: string) => {
+        const meter = capacity?.meterFor(instanceId, model);
+        return (
+          meter !== undefined &&
+          hasRoom(meter) &&
+          floorState(meter, agentFloor(currentGuide, instanceId)) === "clear" &&
+          capacity?.offers(instanceId, model) === true
+        );
+      };
       const all = yield* agents.list;
       const byId = new Map(all.map((agent) => [agent.profile.id, agent]));
       const idOf = new Map(file.agents.map((e) => [e.key, e.agentId ?? orgAgentId(e.key)]));
@@ -364,6 +387,7 @@ const make = Effect.gen(function* () {
               : placeFromOrg({
                   current: existing.profile[field] ?? null,
                   org: wanted,
+                  fallbacks: ModelGuide.fallbacksForSelection(currentGuide, wanted, id),
                   lastMove: lastMoves.get(`${id}:${field}`) ?? null,
                   orgHasRoom: hasRoomOn(wanted.instanceId, wanted.model),
                 });
@@ -408,6 +432,19 @@ const make = Effect.gen(function* () {
                 org,
               }
             : { ...base.profile, org };
+          const laneId = isClaudeOnlyLane(id) ? id : orgAgentId(entry.key);
+          if (
+            managed &&
+            isClaudeOnlyLane(laneId) &&
+            (!profile.modelSelection ||
+              [profile.modelSelection, profile.helperModelSelection].some(
+                (model) =>
+                  model &&
+                  (!isClaudeAccount(model.instanceId) || ModelGuide.retiredModel(model.model)),
+              ))
+          ) {
+            return yield* Effect.fail(claudeOnlyRule(laneId));
+          }
           const fields = (
             [
               "name",
@@ -471,15 +508,30 @@ const make = Effect.gen(function* () {
               schedule: entry.goal.schedule,
               autonomy: entry.goal.autonomy,
             };
+            // The auditor keeps its required model and a Claude-only lane its own accounts, so
+            // neither takes a job kind (which would route its wakes through the guide).
+            const jobKind =
+              id === orgAgentId("system-auditor") || isClaudeOnlyLane(id)
+                ? undefined
+                : entry.goal.jobKind;
+            const kindChanged = goal?.jobKind !== jobKind;
             const differs =
               goal === undefined ||
+              kindChanged ||
               goal.title !== wanted.title ||
               goal.outcome !== wanted.outcome ||
               goal.autonomy !== wanted.autonomy ||
               !sameJson(goal.schedule, wanted.schedule);
             if (differs) {
               yield* goals
-                .upsertGoal({ agentId: id, goalId, ...wanted }, { createWithId: true })
+                .upsertGoal(
+                  { agentId: id, goalId, ...wanted },
+                  {
+                    createWithId: true,
+                    // Only a change is written, so a task tagged by hand keeps its kind.
+                    ...(kindChanged ? { jobKind: jobKind ?? null } : {}),
+                  },
+                )
                 .pipe(Effect.mapError((error) => `its goal could not be saved (${error.reason})`));
               (goal === undefined ? goalsCreated : goalsUpdated).push(goalId);
             }
@@ -494,6 +546,34 @@ const make = Effect.gen(function* () {
                   ),
                 );
               if (!goalsUpdated.includes(goalId)) goalsUpdated.push(goalId);
+            }
+          }
+          if (entry.laneMaxConcurrent !== undefined || entry.laneDailyCapUsd !== undefined) {
+            const existingLane = board.lanes.find((lane) => lane.agentId === id);
+            const currentMax = existingLane?.maxConcurrent ?? 1;
+            const currentCap = existingLane?.dailyCapUsd ?? null;
+            const maxChanged =
+              entry.laneMaxConcurrent !== undefined && currentMax !== entry.laneMaxConcurrent;
+            const capChanged =
+              entry.laneDailyCapUsd !== undefined && currentCap !== entry.laneDailyCapUsd;
+            if (maxChanged || capChanged) {
+              yield* store
+                .command(
+                  {
+                    _tag: "lane.update",
+                    agentId: id,
+                    ...(entry.laneMaxConcurrent !== undefined
+                      ? { maxConcurrent: entry.laneMaxConcurrent }
+                      : {}),
+                    ...(entry.laneDailyCapUsd !== undefined
+                      ? { dailyCapUsd: entry.laneDailyCapUsd }
+                      : {}),
+                  },
+                  "system",
+                )
+                .pipe(
+                  Effect.mapError((error) => `its lane could not be updated (${error.message})`),
+                );
             }
           }
           const others = (agent.goals ?? [])
@@ -618,10 +698,17 @@ const make = Effect.gen(function* () {
       const warnings =
         providers.length === 0 ? [] : ModelGuide.guideProblems(decoded.success, providers);
       if (warnings.length > 0)
-        yield* Effect.logWarning("model guide names models the server does not have", {
+        yield* Effect.logWarning("model guide does not match the server", {
           warnings,
         });
       yield* guide.set(decoded.success);
+      // Kernel startup can precede the first guide load. Recheck waiting reviewer
+      // assignments once the actual routing policy is available.
+      yield* store.clearStaleStops.pipe(
+        Effect.catch((error) =>
+          Effect.logWarning("Director question reconciliation failed", error),
+        ),
+      );
       yield* record(
         "org.models",
         `Model guide loaded.${warnings.length > 0 ? ` ${warnings.join(" ")}` : ""}`.slice(0, 2_000),

@@ -215,6 +215,30 @@ it.effect("keeps a credential alive across turns that never touch an MCP tool", 
   }),
 );
 
+it.effect("keeps one issue time however long a session is used, and gives the next its own", () =>
+  Effect.gen(function* () {
+    let timestamp = 1_000;
+    const registry = yield* makeRegistry(() => timestamp);
+    const request = {
+      threadId: ThreadId.make("thread-5"),
+      providerInstanceId: ProviderInstanceId.make("claude"),
+      capabilities: new Set(["preview"] as const),
+    };
+    const bearer = (issued: { readonly config: { readonly authorizationHeader: string } }) =>
+      issued.config.authorizationHeader.replace(/^Bearer\s+/, "");
+    const first = bearer(yield* registry.issue(request));
+    timestamp += 60;
+    yield* registry.touch(request.threadId);
+    // Host control compares this with when automation's runs ended, so a turn must not move it.
+    expect((yield* registry.resolve(first))?.issuedAt).toBe(1_000);
+
+    yield* registry.revokeThread(request.threadId);
+    const second = bearer(yield* registry.issue(request));
+    expect(yield* registry.resolve(first)).toBeUndefined();
+    expect((yield* registry.resolve(second))?.issuedAt).toBe(1_060);
+  }),
+);
+
 it.effect("does not keep credentials of other threads alive", () =>
   Effect.gen(function* () {
     let timestamp = 1_000;

@@ -100,6 +100,10 @@ export function resolveRenameCommit(input: {
 // events (the second click dismisses it and dblclick still fires), so it
 // opens immediately.
 const TITLE_MENU_OPEN_DELAY_MS = 500;
+/** The timeline shows how long a quiet run has been quiet, so the header never repeats the number. */
+export function headerStatusLabel(status: SessionStatus): string {
+  return status.quietMinutes !== undefined ? "No recent activity" : describeSessionStatus(status);
+}
 export const ChatHeader = memo(function ChatHeader({
   activeThreadEnvironmentId,
   activeThreadId,
@@ -188,9 +192,9 @@ export const ChatHeader = memo(function ChatHeader({
     onClosePane: pane?.close ?? undefined,
   });
   const openBeside = useOpenBeside();
-  // A narrow split pane keeps its row for the session title. The project name and the status
-  // text give way first, then the Agents and close buttons, which are also in the menus.
-  const narrowPaneHidden = pane ? "@max-[560px]/chat-header:hidden" : undefined;
+  // A narrow split pane or phone keeps its row for the session title. The project name and the
+  // status text give way, and so do the Agents and close buttons, which are also in the menus.
+  const narrowHidden = pane ? "@max-[560px]/chat-header:hidden" : "@max-[720px]/chat-header:hidden";
   const titleButtonRef = useRef<HTMLButtonElement | null>(null);
   const titleMenuTimerRef = useRef<number | null>(null);
   const cancelPendingTitleMenu = useCallback(() => {
@@ -285,8 +289,8 @@ export const ChatHeader = memo(function ChatHeader({
     <div
       className={cn(
         // The container name lets the session chips drop to icons when this row is narrow.
-        "@container/chat-header flex min-w-0 flex-1 items-center gap-2",
-        !pane && "sm:gap-3",
+        "@container/chat-header flex min-w-0 flex-1 items-center",
+        pane ? "gap-2" : "gap-1.5 sm:gap-3",
         rightPanelOpen ? "pr-10" : "pr-24",
         pane && "cursor-grab",
       )}
@@ -298,7 +302,7 @@ export const ChatHeader = memo(function ChatHeader({
     >
       <WorkspaceBreadcrumb
         ariaLabel="Thread breadcrumb"
-        className="min-w-24 shrink overflow-clip [overflow-clip-margin:2px]"
+        className="min-w-24 shrink overflow-clip @max-[240px]/chat-header:min-w-16 [overflow-clip-margin:2px]"
       >
         {/* The project always leads the header: knowing which project a
             thread lives in is priority zero, and the thread title alone
@@ -318,16 +322,14 @@ export const ChatHeader = memo(function ChatHeader({
                   }
                 >
                   <ProjectFavicon project={activeProject} className="size-3.5" />
-                  <WorkspaceBreadcrumbText className={cn("max-w-40", narrowPaneHidden)}>
+                  <WorkspaceBreadcrumbText className={cn("max-w-40", narrowHidden)}>
                     {activeProjectName}
                   </WorkspaceBreadcrumbText>
                 </TooltipTrigger>
                 <TooltipPopup side="top">New thread in {activeProjectName}</TooltipPopup>
               </Tooltip>
             </WorkspaceBreadcrumbItem>
-            <WorkspaceBreadcrumbSeparator
-              {...(narrowPaneHidden ? { className: narrowPaneHidden } : {})}
-            >
+            <WorkspaceBreadcrumbSeparator className={narrowHidden}>
               <WorkspaceBreadcrumbText>/</WorkspaceBreadcrumbText>
             </WorkspaceBreadcrumbSeparator>
           </>
@@ -396,19 +398,29 @@ export const ChatHeader = memo(function ChatHeader({
       </WorkspaceBreadcrumb>
       {/* Left to right: breadcrumb, machine and model chips, then the context button and Show
           Browser against the panel buttons. The title keeps its room as the chips go icon-only. */}
-      <WorkbenchSessionIdentity
-        environmentId={activeThreadEnvironmentId}
-        threadId={activeThreadId}
-      />
+      {/* On a phone these would be bare icons whose tooltips need a mouse, so only the text stays,
+          for screen readers. */}
+      {/* The chips take only the room the title leaves: the composer repeats the model, nothing
+          repeats the title. The basis keeps one icon per chip, so they can't slide under the
+          status. */}
+      <span className="flex min-w-12 max-w-max shrink-0 grow-[999] basis-12 items-center has-[[data-wb-session-identity]>:nth-child(3)]:basis-20 has-[[data-wb-session-bar]>button]:basis-20 @max-[320px]/chat-header:sr-only">
+        <WorkbenchSessionIdentity
+          environmentId={activeThreadEnvironmentId}
+          threadId={activeThreadId}
+        />
+      </span>
       <div aria-hidden className="min-w-0 flex-1" />
       {sessionStatus?.needsInput ? (
         <HelperQuestionLink
           environmentId={activeThreadEnvironmentId}
           threadId={activeThreadId}
           label="Needs your input"
-          className="min-w-12 max-w-64 text-xs text-muted-foreground"
+          className="min-w-12 max-w-64 text-xs text-muted-foreground @max-[320px]/chat-header:min-w-0"
         >
-          <span role="status" className="min-w-12 max-w-64 truncate text-xs text-muted-foreground">
+          <span
+            role="status"
+            className="min-w-12 max-w-64 truncate text-xs text-muted-foreground @max-[320px]/chat-header:min-w-0"
+          >
             {describeSessionStatus(sessionStatus)}
           </span>
         </HelperQuestionLink>
@@ -418,26 +430,28 @@ export const ChatHeader = memo(function ChatHeader({
             render={
               <span
                 role="status"
-                aria-label={describeSessionStatus(sessionStatus)}
+                aria-label={headerStatusLabel(sessionStatus)}
                 tabIndex={0}
                 className={cn(
                   "min-w-12 max-w-64 truncate text-xs text-muted-foreground",
-                  narrowPaneHidden,
+                  narrowHidden,
                 )}
               />
             }
           >
-            {describeSessionStatus(sessionStatus)}
+            {headerStatusLabel(sessionStatus)}
           </TooltipTrigger>
           <TooltipPopup side="bottom">
             {sessionStatus.kind === "idle"
               ? "No work is currently running"
-              : describeSessionStatus(sessionStatus)}
+              : sessionStatus.quietMinutes !== undefined
+                ? "The agent has not reported anything for at least 5 minutes"
+                : describeSessionStatus(sessionStatus)}
           </TooltipPopup>
         </Tooltip>
       ) : null}
       {onOpenAgents ? (
-        <span className={cn("flex shrink-0", narrowPaneHidden)}>
+        <span className={cn("flex shrink-0", narrowHidden)}>
           <Button
             variant="ghost"
             size="xs"
@@ -462,7 +476,7 @@ export const ChatHeader = memo(function ChatHeader({
             }
           >
             <GlobeIcon />
-            Show Browser
+            <span className={narrowHidden}>Show Browser</span>
           </TooltipTrigger>
           <TooltipPopup side="bottom">Show the floating browser preview again</TooltipPopup>
         </Tooltip>
@@ -504,7 +518,7 @@ export const ChatHeader = memo(function ChatHeader({
                 ))}
               </MenuSubPopup>
             </MenuSub>
-            {pane && onOpenAgents ? (
+            {onOpenAgents ? (
               <MenuItem onClick={onOpenAgents}>{agentsOpen ? "Hide agents" : "Agents"}</MenuItem>
             ) : null}
             <ThreadPaneMenuItems />
@@ -512,7 +526,7 @@ export const ChatHeader = memo(function ChatHeader({
         </Menu>
       ) : null}
       {/* Close stays in the menu above when the pane is too narrow for its own button. */}
-      <span className={cn("flex shrink-0", narrowPaneHidden)}>
+      <span className={cn("flex shrink-0", narrowHidden)}>
         <ThreadPaneCloseButton />
       </span>
       <Popover open={summaryOpen} onOpenChange={(open) => setSummaryFor(open ? threadKey : null)}>

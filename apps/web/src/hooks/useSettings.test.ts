@@ -1,5 +1,6 @@
 import {
   DEFAULT_SERVER_SETTINGS,
+  EnvironmentId,
   ProviderDriverKind,
   ProviderInstanceId,
 } from "@t3tools/contracts";
@@ -25,10 +26,19 @@ import {
   persistClientSettingsUpdate,
   resolveEnvironmentIdentificationMode,
   resolveAgentBrief,
+  resolveSidebarGroupByProject,
   resolveSidebarHideAutomation,
+  resolveSidebarProjectGroupingMode,
   resolveSidebarProjectSortOrder,
   resolveSidebarTextSize,
+  pickSharedPreferenceSource,
   resolveSidebarThreadOrder,
+  shouldAttemptSharedPreferenceSeed,
+  sidebarGroupByProjectSeedPatch,
+  sidebarHideAutomationSeedPatch,
+  sidebarProjectGroupingModeSeedPatch,
+  sidebarProjectSortOrderSeedPatch,
+  sidebarThreadOrderSeedPatch,
 } from "./useSettings";
 
 beforeEach(() => {
@@ -531,6 +541,15 @@ describe("resolveSidebarThreadOrder", () => {
   });
 });
 
+describe("resolveSidebarGroupByProject", () => {
+  it("uses the server preference when supported and set, otherwise falls back to the local toggle", () => {
+    expect(resolveSidebarGroupByProject({ sidebarGroupByProject: true }, false, true)).toBe(true);
+    expect(resolveSidebarGroupByProject({ sidebarGroupByProject: false }, true, true)).toBe(false);
+    expect(resolveSidebarGroupByProject({}, true, true)).toBe(true);
+    expect(resolveSidebarGroupByProject({ sidebarGroupByProject: true }, false, false)).toBe(false);
+  });
+});
+
 describe("resolveSidebarHideAutomation", () => {
   it("uses the server preference when supported and set, otherwise falls back to the local toggle", () => {
     expect(resolveSidebarHideAutomation({ sidebarHideAutomation: false }, true, true)).toBe(false);
@@ -568,5 +587,168 @@ describe("resolveSidebarProjectSortOrder", () => {
         false,
       ),
     ).toBe("updated_at");
+  });
+});
+
+describe("resolveSidebarProjectGroupingMode", () => {
+  it("uses the shared server grouping mode when supported and set, otherwise falls back to client settings", () => {
+    expect(
+      resolveSidebarProjectGroupingMode(
+        {
+          sharedSidebarProjectGroupingMode: "separate",
+          sidebarProjectGroupingMode: "repository",
+        },
+        true,
+      ),
+    ).toBe("separate");
+    expect(
+      resolveSidebarProjectGroupingMode(
+        {
+          sidebarProjectGroupingMode: "repository_path",
+        },
+        true,
+      ),
+    ).toBe("repository_path");
+    expect(
+      resolveSidebarProjectGroupingMode(
+        {
+          sharedSidebarProjectGroupingMode: "separate",
+          sidebarProjectGroupingMode: "repository",
+        },
+        false,
+      ),
+    ).toBe("repository");
+  });
+});
+
+describe("shared sidebar preference seeding", () => {
+  it("seeds a non-default local thread order onto an untouched server only", () => {
+    expect(sidebarThreadOrderSeedPatch(DEFAULT_SERVER_SETTINGS, "recent")).toEqual({
+      sidebarThreadOrder: "attention",
+      sidebarThreadSortRecent: true,
+    });
+    expect(sidebarThreadOrderSeedPatch(DEFAULT_SERVER_SETTINGS, "manual")).toEqual({
+      sidebarThreadOrder: "manual",
+      sidebarThreadSortRecent: false,
+    });
+    expect(sidebarThreadOrderSeedPatch(DEFAULT_SERVER_SETTINGS, "attention")).toBeNull();
+    expect(
+      sidebarThreadOrderSeedPatch(
+        { ...DEFAULT_SERVER_SETTINGS, sidebarThreadSortRecent: false },
+        "recent",
+      ),
+    ).toBeNull();
+    expect(
+      sidebarThreadOrderSeedPatch(
+        { ...DEFAULT_SERVER_SETTINGS, sidebarThreadOrder: "manual" },
+        "recent",
+      ),
+    ).toBeNull();
+  });
+
+  it("seeds Group by project only when the server never stored it and the local toggle is on", () => {
+    expect(sidebarGroupByProjectSeedPatch({}, true)).toEqual({ sidebarGroupByProject: true });
+    expect(sidebarGroupByProjectSeedPatch({}, false)).toBeNull();
+    expect(sidebarGroupByProjectSeedPatch({ sidebarGroupByProject: true }, true)).toBeNull();
+    expect(sidebarGroupByProjectSeedPatch({ sidebarGroupByProject: false }, true)).toBeNull();
+  });
+
+  it("seeds Hide automation only when the server never stored it and the local toggle is off", () => {
+    expect(sidebarHideAutomationSeedPatch({}, false)).toEqual({ sidebarHideAutomation: false });
+    expect(sidebarHideAutomationSeedPatch({}, true)).toBeNull();
+    expect(sidebarHideAutomationSeedPatch({ sidebarHideAutomation: true }, false)).toBeNull();
+    expect(sidebarHideAutomationSeedPatch({ sidebarHideAutomation: false }, false)).toBeNull();
+  });
+
+  it("seeds a non-default project sort order without overwriting an explicit server choice", () => {
+    expect(sidebarProjectSortOrderSeedPatch({}, "created_at")).toEqual({
+      sharedSidebarProjectSortOrder: "created_at",
+    });
+    expect(sidebarProjectSortOrderSeedPatch({}, "manual")).toEqual({
+      sharedSidebarProjectSortOrder: "manual",
+    });
+    expect(
+      sidebarProjectSortOrderSeedPatch({}, DEFAULT_CLIENT_SETTINGS.sidebarProjectSortOrder),
+    ).toBeNull();
+    expect(
+      sidebarProjectSortOrderSeedPatch(
+        { sharedSidebarProjectSortOrder: "updated_at" },
+        "created_at",
+      ),
+    ).toBeNull();
+  });
+
+  it("seeds a non-default project grouping mode without overwriting an explicit server choice", () => {
+    expect(sidebarProjectGroupingModeSeedPatch({}, "separate")).toEqual({
+      sharedSidebarProjectGroupingMode: "separate",
+    });
+    expect(sidebarProjectGroupingModeSeedPatch({}, "repository_path")).toEqual({
+      sharedSidebarProjectGroupingMode: "repository_path",
+    });
+    expect(
+      sidebarProjectGroupingModeSeedPatch({}, DEFAULT_CLIENT_SETTINGS.sidebarProjectGroupingMode),
+    ).toBeNull();
+    expect(
+      sidebarProjectGroupingModeSeedPatch(
+        { sharedSidebarProjectGroupingMode: "repository" },
+        "separate",
+      ),
+    ).toBeNull();
+  });
+
+  it("deduplicates seed attempts across consumers and allows retrying after a failed seed", () => {
+    const envId = EnvironmentId.make("env-1");
+    const seededKeys = new Set<string>();
+    const input = {
+      preferenceKey: "projectGroupingMode",
+      environmentId: envId,
+      settingsHydrated: true,
+      serverReady: true,
+      patch: { sharedSidebarProjectGroupingMode: "separate" as const },
+      seededKeys,
+    };
+
+    const seedKey = shouldAttemptSharedPreferenceSeed(input);
+    expect(seedKey).toBe(`projectGroupingMode:${envId}`);
+    seededKeys.add(seedKey!);
+
+    // Second mounted row / hook consumer sees the same key and skips firing a duplicate RPC.
+    expect(shouldAttemptSharedPreferenceSeed(input)).toBeNull();
+
+    // If the RPC fails, deleting the key permits a retry on the next effect pass.
+    seededKeys.delete(seedKey!);
+    expect(shouldAttemptSharedPreferenceSeed(input)).toBe(seedKey);
+  });
+
+  it("prefers connected capable servers with explicit values over untouched or disconnected primaries", () => {
+    const primaryUntouched = {
+      environmentId: EnvironmentId.make("env-primary"),
+      connection: { phase: "connected" },
+      serverConfig: {
+        settings: DEFAULT_SERVER_SETTINGS,
+        environment: { capabilities: { sidebarProjectGroupingMode: true } },
+      } as never,
+    };
+    const secondaryExplicit = {
+      environmentId: EnvironmentId.make("env-secondary"),
+      connection: { phase: "connected" },
+      serverConfig: {
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          sharedSidebarProjectGroupingMode: "separate" as const,
+        },
+        environment: { capabilities: { sidebarProjectGroupingMode: true } },
+      } as never,
+    };
+
+    expect(
+      pickSharedPreferenceSource({
+        environments: [primaryUntouched, secondaryExplicit],
+        primaryEnvironmentId: primaryUntouched.environmentId,
+        fallbackEnvironmentId: primaryUntouched.environmentId,
+        capability: "sidebarProjectGroupingMode",
+        hasExplicitValue: (settings) => settings.sharedSidebarProjectGroupingMode !== undefined,
+      }),
+    ).toBe(secondaryExplicit);
   });
 });

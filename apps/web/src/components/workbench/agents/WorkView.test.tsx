@@ -130,7 +130,7 @@ it("adds an outcome and clears the box once it is saved", async () => {
   renderWork({ command });
   const input = container.querySelector<HTMLInputElement>("[data-wb-d2-new-outcome] input")!;
   typeInto(input, "  Launch the new gallery  ");
-  await act(async () => buttonNamed(container, "Add outcome")!.click());
+  await act(async () => buttonNamed(container, "Add Outcome")!.click());
   expect(command.run).toHaveBeenCalledWith(
     { _tag: "initiative.create", title: "Launch the new gallery" },
     expect.objectContaining({ success: "Outcome added" }),

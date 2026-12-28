@@ -212,7 +212,7 @@ export function getConnectionAwareBrandHeaderOptions(opts: {
     ...getCompactBrandHeaderOptions(opts.fallbackTitleStyle),
     headerTitle: () => (
       <WorkspaceConnectionTitle
-        brand={<CompactBrandTitle />}
+        brand={<CompactBrandTitle maxWidth={maxWidth} />}
         maxWidth={maxWidth}
         compact={maxWidth < COMPACT_STATUS_MAX_WIDTH}
         onPress={opts.onOpenEnvironments}

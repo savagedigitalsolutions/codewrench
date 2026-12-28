@@ -33,11 +33,17 @@ describe("ComputerAction", () => {
       message: "Owner has control of this computer.",
     });
     expect(refused._tag).toBe("refused");
+    const untouched = { ...refused, nothingDone: true };
+    expect(decodeResult(untouched)).toEqual(untouched);
+    expect(() => decodeResult({ ...refused, nothingDone: false })).toThrow();
+    const maybe = { ...refused, uncertain: true };
+    expect(decodeResult(maybe)).toEqual(maybe);
+    expect(() => decodeResult({ ...refused, uncertain: false })).toThrow();
   });
 });
 
 describe("director2 settings", () => {
-  it("ship off", () => {
+  it("ship off, except calls with the Director, which need no setting up", () => {
     expect(decodeServerSettings({}).director2).toEqual({
       enabled: false,
       shadow: false,
@@ -45,7 +51,15 @@ describe("director2 settings", () => {
       sharedBrowser: false,
       hostControlMac: false,
       hostControlWindows: false,
-      voiceDirectorCall: false,
+      voiceComputer: false,
+      voiceDirectorCall: true,
+      voiceDirectorConversation: true,
+      voiceDirectorNaturalVoice: true,
+      voiceDirectorHandsFree: true,
+      voiceDirectorRing: true,
+      voiceDirectorMemory: true,
+      voiceDirectorBusinessFacts: true,
+      voiceDirectorReportsBack: true,
       scoutThreads: false,
       scoutLeads: false,
       scoutHealth: false,
@@ -55,5 +69,11 @@ describe("director2 settings", () => {
       accountRebalance: true,
       stopSecondRead: true,
     });
+  });
+
+  it("leave planning with Claude off until somebody turns it on", () => {
+    expect(decodeServerSettings({}).director2.voiceComputerPlanner).toBeUndefined();
+    const on = decodeServerSettings({ director2: { voiceComputerPlanner: true } }).director2;
+    expect(on).toMatchObject({ voiceComputerPlanner: true, voiceComputer: false });
   });
 });

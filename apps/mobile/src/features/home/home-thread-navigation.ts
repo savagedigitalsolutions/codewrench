@@ -8,6 +8,8 @@ import {
 import type { NativeStackNavigationProp } from "@react-navigation/native-stack";
 import { useCallback, useEffect, useRef } from "react";
 
+import { startSessionOpen } from "../diagnostics/session-open";
+
 type ThreadSelection = Pick<EnvironmentThreadShell, "environmentId" | "id">;
 
 export function createHomeThreadNavigationAction(input: {
@@ -58,6 +60,7 @@ export function useHomeThreadSelection() {
 
   return useCallback(
     (thread: ThreadSelection) => {
+      startSessionOpen(thread.environmentId, thread.id);
       navigation.dispatch((state) =>
         createHomeThreadNavigationAction({
           state,

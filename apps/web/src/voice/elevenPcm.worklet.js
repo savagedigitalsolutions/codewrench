@@ -1,9 +1,10 @@
 /* global AudioWorkletProcessor, registerProcessor, sampleRate */
 // Average down to 16 kHz, keeping fractional sample weights across render blocks.
 class ElevenPcmCapture extends AudioWorkletProcessor {
-  constructor() {
+  constructor(options) {
     super();
-    this.samples = new Int16Array(2048);
+    this.frameSamples = options?.processorOptions?.frameSamples ?? 2048;
+    this.samples = new Int16Array(this.frameSamples);
     this.index = 0;
     this.sum = 0;
     this.weight = 0;
@@ -25,7 +26,7 @@ class ElevenPcmCapture extends AudioWorkletProcessor {
           this.sum = this.weight = 0;
           if (this.index === this.samples.length) {
             this.port.postMessage(this.samples.buffer, [this.samples.buffer]);
-            this.samples = new Int16Array(2048);
+            this.samples = new Int16Array(this.frameSamples);
             this.index = 0;
           }
         }

@@ -157,3 +157,33 @@ it("treats a saved tool_search call as rejected history, so one fresh session ca
   assert.equal(failure?.code, "codex_unsupported_history");
   assert.include(failure!.message, "same model");
 });
+
+it("recognizes unsupported inline content (e.g. input_audio) as rejected history in JSON and prose forms", () => {
+  const contentMessage =
+    "User subscription sharing supports text, image, and file input. Remove unsupported content or use an API key instead.";
+  for (const message of [
+    contentMessage,
+    `unexpected status 400 Bad Request: ${contentMessage}`,
+    `unexpected status 400 Bad Request: ${contentMessage}, url: https://api.openai.com/v1/responses, cf-ray: example`,
+  ]) {
+    assert.isTrue(isCodexSubscriptionInputError({ message }));
+    const proseFailure = classifyCodexManagedError({ message });
+    assert.equal(proseFailure?.code, "codex_unsupported_history");
+    assert.include(proseFailure!.message, "same model");
+    assert.isFalse(proseFailure!.revoke);
+  }
+  assert.isFalse(isCodexSubscriptionInputError({ message: `${contentMessage} Unrelated error` }));
+
+  const jsonFailure = classifyCodexManagedError({
+    error: {
+      code: "subscription_sharing_unsupported_capability",
+      param: "input",
+      message: `${contentMessage} dummy-sensitive`,
+      type: "invalid_request_error",
+    },
+  });
+  assert.equal(jsonFailure?.code, "codex_unsupported_history");
+  assert.include(jsonFailure!.message, "same model");
+  assert.notInclude(jsonFailure!.message, "dummy-sensitive");
+  assert.isFalse(jsonFailure!.revoke);
+});

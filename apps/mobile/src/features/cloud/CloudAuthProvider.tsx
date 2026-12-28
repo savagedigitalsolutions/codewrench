@@ -20,6 +20,8 @@ import {
   setAgentAwarenessRelayTokenProvider,
   unregisterAgentAwarenessDeviceForCurrentUser,
 } from "../agent-awareness/remoteRegistration";
+import { AccountCloudEnvironmentSync } from "./AccountCloudEnvironmentSyncHost";
+import { AccountConnectionRenewal } from "./AccountConnectionRenewalHost";
 import { clearConnectOnboardingRequest, requestConnectOnboarding } from "./connectOnboarding";
 import { AccountSessionProvider, useAccountSession } from "./AccountSessionProvider";
 import { resolveCloudPublicConfig } from "./publicConfig";
@@ -31,6 +33,17 @@ function resetManagedRelayTokenCache() {
       ManagedRelay.ManagedRelayClient.pipe(Effect.flatMap((client) => client.resetTokenCache)),
     ),
   );
+}
+
+/**
+ * Only clean up local relay environments when transitioning away from an
+ * observed signed-in account (`accountId -> null`). Cold-starting while
+ * signed out (`undefined -> null`) must NEVER wipe saved environments.
+ */
+export function shouldCleanUpAccountOnSignedOut(
+  previousObservedAccount: string | null | undefined,
+): boolean {
+  return previousObservedAccount !== undefined && previousObservedAccount !== null;
 }
 
 export function deactivateCloudRelayAccount(): void {
@@ -124,7 +137,7 @@ function CloudAuthBridge(props: { readonly children: ReactNode }) {
       const previous = previousTokenProviderRef.current;
       previousTokenProviderRef.current = null;
       deactivateCloudRelayAccount();
-      if (previousObservedAccount !== null) {
+      if (shouldCleanUpAccountOnSignedOut(previousObservedAccount)) {
         void settlePromise(() => queueAccountCleanup(previous)).then((result) => {
           reportAtomCommandResult(result, { label: "cloud account cleanup" });
         });
@@ -192,7 +205,13 @@ function CloudAuthBridge(props: { readonly children: ReactNode }) {
     [],
   );
 
-  return props.children;
+  return (
+    <>
+      <AccountCloudEnvironmentSync />
+      <AccountConnectionRenewal />
+      {props.children}
+    </>
+  );
 }
 
 export function CloudAuthProvider(props: { readonly children: ReactNode }) {

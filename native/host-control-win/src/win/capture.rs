@@ -1,7 +1,7 @@
 //! Screenshots of only the allowed apps' windows: each window is captured on its own with
-//! Windows.Graphics.Capture and drawn where it sits on a black canvas the size of the primary
-//! monitor. Nothing else on screen is read, so blocked apps and CodeWrench's own banner never
-//! reach an image.
+//! Windows.Graphics.Capture and drawn where it sits on a black canvas the size of the main
+//! display, or of the one that was asked for. Nothing else on screen is read, so blocked apps and
+//! CodeWrench's own banner never reach an image.
 
 use std::sync::mpsc;
 use std::time::Duration;
@@ -27,6 +27,7 @@ use ::windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInte
 use ::windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
 use ::windows::core::{IInspectable, Interface};
 
+use super::displays;
 use super::windows::{app_id_of, app_windows, frame_of, pid_of};
 use crate::protocol::{self, CaptureResult, ErrorCode, HelperError, Layer, Rect, Region};
 
@@ -150,24 +151,34 @@ fn capture_window(device: &Device, window: HWND) -> ::windows::core::Result<Capt
     result
 }
 
-pub fn primary_size() -> (u32, u32) {
+fn primary() -> Rect {
     unsafe {
-        (
-            GetSystemMetrics(SM_CXSCREEN).max(1) as u32,
-            GetSystemMetrics(SM_CYSCREEN).max(1) as u32,
-        )
+        Rect {
+            x: 0,
+            y: 0,
+            width: GetSystemMetrics(SM_CXSCREEN).max(1),
+            height: GetSystemMetrics(SM_CYSCREEN).max(1),
+        }
     }
 }
 
+/// `display_id` picks another display than the main one. `region` stays in input coordinates.
 pub fn capture(
     app_ids: &[String],
     max_width: u32,
     max_height: u32,
     region: Option<Region>,
+    display_id: Option<&str>,
 ) -> Result<CaptureResult, HelperError> {
     let failed = |message: String| HelperError::new(ErrorCode::CaptureFailed, message);
-    let screen = primary_size();
-    let area = protocol::capture_area(screen.0, screen.1, region);
+    let (screen, main) = match display_id {
+        Some(id) => {
+            let display = displays::find(id)?;
+            (display.frame, display.main)
+        }
+        None => (primary(), true),
+    };
+    let area = protocol::capture_area(screen, region);
     let wanted: Vec<String> = app_ids.iter().map(|id| id.to_lowercase()).collect();
     // Front to back from EnumWindows; drawn back to front.
     let windows: Vec<(HWND, Rect)> = app_windows()
@@ -205,5 +216,5 @@ pub fn capture(
             opaque: false,
         })
         .collect();
-    protocol::capture_result(area, &layers, max_width, max_height, screen).map_err(failed)
+    protocol::capture_result(area, &layers, max_width, max_height, screen, main).map_err(failed)
 }

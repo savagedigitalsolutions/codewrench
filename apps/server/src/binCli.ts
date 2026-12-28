@@ -11,6 +11,14 @@ import { acpMcpBridgeCommand, acpMcpCallCommand } from "./cli/acpMcpBridge.ts";
 import { authCommand } from "./cli/auth.ts";
 import { appCommand } from "./cli/app.ts";
 import { connectCommand } from "./cli/connect.ts";
+import {
+  agentsCommand,
+  evidenceCommand,
+  fileCommand,
+  sessionCommand,
+  statusCommand,
+  worktreeCommand,
+} from "./cli/inspect.ts";
 import { pairCommand } from "./cli/pair.ts";
 import { shareModelCommand } from "./cli/shareModel.ts";
 import { hasCloudPublicConfig } from "./cloud/publicConfig.ts";
@@ -67,6 +75,12 @@ export const makeCli = ({ cloudEnabled = hasCloudPublicConfig } = {}) =>
       serveCommand,
       appCommand,
       pairCommand,
+      statusCommand,
+      agentsCommand,
+      worktreeCommand,
+      sessionCommand,
+      fileCommand,
+      evidenceCommand,
       shareModelCommand,
       authCommand,
       projectCommand,

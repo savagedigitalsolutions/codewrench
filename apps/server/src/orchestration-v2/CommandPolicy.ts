@@ -189,6 +189,7 @@ export interface CommandPolicyV2Shape {
   readonly decideSteeringExecution: (
     input: CapabilityCheckInput & {
       readonly forceRestart?: boolean;
+      readonly providerSwitch?: boolean;
     },
   ) => Effect.Effect<SteeringExecutionPolicyV2, CommandPolicyV2Error>;
   readonly ensureInterrupt: (
@@ -252,7 +253,7 @@ const decideSteeringExecution: CommandPolicyV2Shape["decideSteeringExecution"] =
   }
   if (
     input.capabilities.turns.supportsInterrupt &&
-    input.capabilities.turns.supportsSteeringByInterruptRestart
+    (input.capabilities.turns.supportsSteeringByInterruptRestart || input.providerSwitch === true)
   ) {
     return Effect.succeed("interrupt_restart");
   }

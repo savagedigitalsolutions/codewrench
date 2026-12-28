@@ -1,3 +1,4 @@
+import { isThreadMarkedSettled } from "@t3tools/client-runtime/state/thread-attention";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { requestCustomSnooze } from "../components/CustomSnoozeDialog";
 import { requestContinueOn } from "../components/chat/ContinueOnEnvironmentDialog";
@@ -8,7 +9,7 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import { canSnooze, effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
-import type { ScopedThreadRef, ThreadId } from "@t3tools/contracts";
+import type { ProjectId, ScopedThreadRef, ThreadId } from "@t3tools/contracts";
 import { useRouter } from "@tanstack/react-router";
 import { useCallback, useMemo } from "react";
 
@@ -32,17 +33,14 @@ import {
 } from "../state/entities";
 import { usePrimaryEnvironmentId } from "../state/environments";
 import { readLocalApi } from "../localApi";
-import {
-  deriveLogicalProjectKeyFromSettings,
-  derivePhysicalProjectKey,
-  selectProjectGroupingSettings,
-} from "../logicalProject";
+import { deriveLogicalProjectKeyFromSettings, derivePhysicalProjectKey } from "../logicalProject";
 import { buildPhysicalToLogicalProjectKeyMap } from "../sidebarProjectGrouping";
 import { threadRuntimeCanArchive } from "@t3tools/client-runtime/state/models";
 import { useCopyConversation } from "./useCopyConversation";
 import { useCopyToClipboard } from "./useCopyToClipboard";
+import { useMoveThreadToProject } from "./useMoveThreadToProject";
 import { useNewThreadHandler } from "./useHandleNewThread";
-import { useClientSettings } from "./useSettings";
+import { useClientSettings, useProjectGroupingSettings } from "./useSettings";
 import { useThreadActions } from "./useThreadActions";
 
 function failureToast(title: string, error: unknown) {
@@ -79,7 +77,7 @@ export function useThreadActionMenu(input: {
   const router = useRouter();
   const projects = useProjects();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
-  const projectGroupingSettings = useClientSettings(selectProjectGroupingSettings);
+  const projectGroupingSettings = useProjectGroupingSettings();
   const logicalProjectKeyByPhysicalKey = useMemo(
     () =>
       buildPhysicalToLogicalProjectKeyMap({
@@ -104,6 +102,7 @@ export function useThreadActionMenu(input: {
   const updateThreadMetadata = useAtomCommand(threadEnvironment.updateMetadata, {
     reportFailure: false,
   });
+  const moveThreadToProject = useMoveThreadToProject();
   const copyConversation = useCopyConversation();
   const handleNewThread = useNewThreadHandler();
   const confirmThreadDelete = useClientSettings((s) => s.confirmThreadDelete);
@@ -149,11 +148,25 @@ export function useThreadActionMenu(input: {
         };
         const isRegeneratingTitle = thread.titleRegeneration != null;
         const snoozePresets = resolveSnoozePresets(now, timestampFormat);
+        const moveToProjectTargets = projects
+          .filter((project) => project.environmentId === thread.environmentId)
+          .map((project) => ({
+            projectId: project.id,
+            label: project.title,
+            isCurrent: project.id === thread.projectId,
+          }))
+          .toSorted((left, right) => {
+            const leftNoProject = left.label === "No project";
+            const rightNoProject = right.label === "No project";
+            if (leftNoProject !== rightNoProject) return leftNoProject ? 1 : -1;
+            return left.label.localeCompare(right.label, undefined, { sensitivity: "base" });
+          });
         const items = buildThreadActionMenuItems({
           branch: thread.branch ?? null,
           projectFilter: null,
+          moveToProject: moveToProjectTargets,
           isPinned: thread.pinnedAt != null,
-          isSettled: supports.settlement && thread.settledOverride === "settled",
+          isSettled: supports.settlement && isThreadMarkedSettled(thread),
           autoSettleEnabled: thread.autoSettleDisabledAt == null,
           isSnoozed: supports.snooze && effectiveSnoozed(thread, { now: now.toISOString() }),
           canSnoozeNow: canSnooze(thread, { now: now.toISOString() }),
@@ -184,6 +197,17 @@ export function useThreadActionMenu(input: {
           return;
         }
         const action: ThreadActionMenuId = clicked.value;
+        if (action.startsWith("move-to-project:")) {
+          const targetProjectId = action.slice("move-to-project:".length) as ProjectId;
+          const target = moveToProjectTargets.find(
+            (candidate) => candidate.projectId === targetProjectId,
+          );
+          void moveThreadToProject(threadRef, targetProjectId, {
+            currentProjectId: thread.projectId,
+            ...(target ? { targetLabel: target.label } : {}),
+          });
+          return;
+        }
         if (action.startsWith("snooze:")) {
           const preset =
             action === "snooze:custom"
@@ -372,6 +396,7 @@ export function useThreadActionMenu(input: {
       handleNewThread,
       logicalProjectKeyByPhysicalKey,
       markThreadUnread,
+      moveThreadToProject,
       onShowSummary,
       onStartRename,
       pinThread,

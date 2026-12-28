@@ -8,6 +8,7 @@ import {
   ProviderInstanceId,
   ProviderSessionId,
   type ProviderThreadId,
+  type RunId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -28,11 +29,15 @@ import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import * as ModelGuide from "../director/ModelGuide.ts";
+import * as WakeGuard from "../scheduledTasks/WakeAttemptGuard.ts";
 import { ProviderWorkspaceMissingError } from "../provider/Errors.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as McpProviderSession from "../mcp/McpProviderSession.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
+import { ORIGIN_RECORDS, wantsFreshToken } from "../mcp/hostComputerRuns.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "./IdAllocator.ts";
 import { makeKeyedSerialExecutor } from "./KeyedSerialExecutor.ts";
@@ -153,6 +158,21 @@ export interface ProviderSessionManagerV2Shape {
     readonly initialNativeThreadId?: string;
     readonly initialProviderItemIdentityVersion?: 2;
   }) => Effect.Effect<ProviderAdapterV2SessionRuntime, ProviderSessionManagerV2Error>;
+  /**
+   * Call before `open` for a run about to start. When only an earlier run automation started
+   * keeps the owner's run from counting as theirs on this computer, ends the idle session and
+   * revokes its MCP token, so `open` resumes the conversation with a new one. Leaves the session
+   * alone when anything is at work in it, when it serves other threads, when the provider cannot
+   * resume it, and in threads that never used `host_computer`. It never fails the run: the worst
+   * outcome is that the owner is asked again.
+   */
+  readonly renewTokenForOwner: (input: {
+    readonly threadId: ThreadId;
+    readonly providerSessionId: ProviderSessionId;
+    readonly runId: RunId;
+    readonly nativeThreadId: string;
+    readonly cwd: string | null;
+  }) => Effect.Effect<void>;
   readonly get: (
     providerSessionId: ProviderSessionId,
   ) => Effect.Effect<Option.Option<ProviderAdapterV2SessionRuntime>, ProviderSessionManagerV2Error>;
@@ -317,7 +337,21 @@ export const layerWithOptions = (
   Layer.effect(
     ProviderSessionManagerV2,
     Effect.gen(function* () {
+      const wakeSql = Option.getOrUndefined(yield* Effect.serviceOption(SqlClient.SqlClient));
+      const modelGuide = yield* Effect.serviceOption(ModelGuide.ModelGuide);
       const registry = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
+      const auditorStandIn = Effect.gen(function* () {
+        if (Option.isNone(modelGuide)) return null;
+        const standIn = ModelGuide.auditorStandIn(yield* modelGuide.value.current);
+        if (standIn === null) return null;
+        const adapter = yield* registry.get(standIn.instanceId).pipe(Effect.option);
+        if (Option.isNone(adapter)) return null;
+        return {
+          instanceId: standIn.instanceId,
+          model: standIn.model,
+          driver: adapter.value.driver,
+        } satisfies WakeGuard.AuditorStandInTarget;
+      });
       const fileSystem = yield* FileSystem.FileSystem;
       const mcpSessionRegistry = yield* McpSessionRegistry.McpSessionRegistry;
       /**
@@ -1596,7 +1630,28 @@ export const layerWithOptions = (
               }),
             ).pipe(
               Effect.andThen(observeActivity(providerSessionId, markBusy(providerSessionId))),
-              Effect.andThen(runtime.startTurn(input)),
+              Effect.andThen(() =>
+                auditorStandIn.pipe(
+                  Effect.flatMap((standIn) =>
+                    WakeGuard.startTurn(
+                      wakeSql,
+                      projectionStore,
+                      runtime,
+                      input,
+                      Effect.gen(function* () {
+                        const entry = (yield* Ref.get(sessions)).get(sessionKey(providerSessionId));
+                        return (
+                          entry?.runtime === runtime &&
+                          entry.attachedThreadIds.has(input.threadId) &&
+                          entry.loadedProviderThreadByThread.get(input.threadId)?.key ===
+                            providerThreadLoadKey(input)
+                        );
+                      }),
+                      standIn,
+                    ),
+                  ),
+                ),
+              ),
               Effect.catch((error) =>
                 clearLoadedIfRuntimeReportsLoad(runtime, {
                   providerSessionId,
@@ -1672,8 +1727,10 @@ export const layerWithOptions = (
             ).pipe(
               Effect.andThen(
                 event.type === "turn.terminal" &&
-                  entry.runtime.isThreadLoaded !== undefined &&
-                  (event.status !== "completed" || event.threadDisposition === "broken")
+                  (event.threadDisposition === "broken" ||
+                    (event.status === "failed" &&
+                      event.failure.code === "codex_unsupported_history") ||
+                    (entry.runtime.isThreadLoaded !== undefined && event.status !== "completed"))
                   ? clearProviderThreadLoadedByProviderThreadId({
                       providerSessionId: entry.runtime.providerSessionId,
                       providerThreadId: event.providerThreadId,
@@ -1814,8 +1871,99 @@ export const layerWithOptions = (
       });
       yield* Effect.addFinalizer(() => shutdown);
 
+      /**
+       * The live session, when ending it now loses no work and gives the owner's run a new token.
+       * Timers an agent set inside a Claude session (ScheduleWakeup, CronCreate) are not seen here and
+       * end with it, as they do after the idle timeout.
+       */
+      const sessionToRenew = Effect.fn("ProviderSessionManagerV2.sessionToRenew")(function* (
+        input: Parameters<ProviderSessionManagerV2Shape["renewTokenForOwner"]>[0],
+      ) {
+        const live = yield* Ref.get(sessions);
+        const entry = live.get(sessionKey(input.providerSessionId));
+        if (entry === undefined || entry.busyCount > 0) return undefined;
+        // A shared process keeps its other threads, and a token another session holds stays valid.
+        const serving = [...live.values()].filter((one) =>
+          one.attachedThreadIds.has(input.threadId),
+        );
+        if (entry.attachedThreadIds.size !== 1 || serving.length !== 1 || serving[0] !== entry) {
+          return undefined;
+        }
+        const config = McpProviderSession.readMcpProviderSession(input.threadId);
+        const credentialId = entry.mcpCredentialIdByThread.get(input.threadId);
+        if (
+          config === undefined ||
+          credentialId === undefined ||
+          config.providerSessionId !== credentialId
+        ) {
+          return undefined;
+        }
+        // Released with another holder left, the token stays valid and the new session would reuse it.
+        if (
+          isMcpCredentialReserved(input.threadId, credentialId) ||
+          [...live.values()].some(
+            (other) =>
+              other !== entry && other.mcpCredentialIdByThread.get(input.threadId) === credentialId,
+          )
+        ) {
+          return undefined;
+        }
+        const token = yield* mcpSessionRegistry.resolve(
+          config.authorizationHeader.replace(/^Bearer\s+/, ""),
+        );
+        if (token === undefined || !token.capabilities.has("host-computer")) return undefined;
+        if (wakeSql === undefined) return undefined;
+        const used = yield* wakeSql`
+          SELECT 1 FROM host_control_events WHERE thread_id = ${input.threadId} LIMIT 1`;
+        if (used.length === 0) return undefined;
+        const records = yield* projectionStore.getThreadRecords(input.threadId, ORIGIN_RECORDS, {
+          messageRoles: ["user"],
+        });
+        if (!wantsFreshToken(records, input.runId, token.issuedAt)) return undefined;
+        const { runtime } = entry;
+        if (yield* runtime.hasPendingBackgroundWork ?? Effect.succeed(false)) return undefined;
+        const resumable =
+          runtime.nativeSessionExists === undefined
+            ? runtime.providerSession.capabilities.threads.canReadThreadSnapshot
+            : yield* runtime.nativeSessionExists(input);
+        return resumable ? entry : undefined;
+      });
+
+      const renewTokenForOwner: ProviderSessionManagerV2Shape["renewTokenForOwner"] = (input) =>
+        sessionOpen
+          .withLock(
+            input.providerSessionId,
+            Effect.gen(function* () {
+              const entry = yield* sessionToRenew(input);
+              if (entry === undefined) return;
+              yield* Effect.logInfo("orchestration-v2.driver-session.renewed-for-owner", {
+                providerSessionId: input.providerSessionId,
+                threadId: input.threadId,
+              });
+              // The checks above yield, so the generation guard drops this if a turn began since.
+              yield* releaseEntry({
+                providerSessionId: input.providerSessionId,
+                reason: "idle_timeout",
+                onlyIfIdleGeneration: entry.idleGeneration,
+                gracefulSubscribers: true,
+              });
+            }),
+          )
+          .pipe(
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.failCause(cause as Cause.Cause<never>)
+                : Effect.logWarning("orchestration-v2.driver-session.renew-for-owner-failed", {
+                    providerSessionId: input.providerSessionId,
+                    threadId: input.threadId,
+                    cause,
+                  }),
+            ),
+          );
+
       return ProviderSessionManagerV2.of({
         shutdown,
+        renewTokenForOwner,
         open: (input) =>
           sessionOpen.withLock(
             input.providerSessionId,

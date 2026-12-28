@@ -212,7 +212,9 @@ const testLayer = (
     Layer.provide(
       Layer.mock(ComputerService)({
         hasControl: () => false,
+        resumeControl: () => false,
         humanInControl: () => options.controlled?.value ?? options.humanInControl ?? false,
+        agentMayAct: () => !(options.controlled?.value ?? options.humanInControl ?? false),
         socketFor: () =>
           options.running === false
             ? Effect.fail(

@@ -42,7 +42,7 @@ function makeAcpRegistryProviderAdapterRegistryReplayLayer(
     makeReplayServerConfig(`acp-registry-${transcript.scenario}`).pipe(Effect.orDie),
   ).pipe(Layer.provide(NodeServices.layer));
 
-  return ProviderAdapterRegistry.makeLayerEffect(
+  return Layer.unwrap(
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -52,7 +52,7 @@ function makeAcpRegistryProviderAdapterRegistryReplayLayer(
       const serverConfig = yield* ServerConfig.ServerConfig;
       const replayGate = options.replayGate;
       const replayDir = yield* fileSystem
-        .makeTempDirectory({
+        .makeTempDirectoryScoped({
           prefix: `t3-orchestration-v2-acp-registry-replay-${transcript.scenario}-`,
         })
         .pipe(Effect.orDie);
@@ -83,7 +83,7 @@ function makeAcpRegistryProviderAdapterRegistryReplayLayer(
         }),
         assertComplete: makeAcpReplayCompletenessAssertion(fileSystem, statusPath, transcript),
       });
-      return [adapter];
+      return ProviderAdapterRegistry.makeLayer([adapter]);
     }),
   ).pipe(
     Layer.provide(Layer.mergeAll(serverConfigLayer, NodeServices.layer, IdAllocator.layer)),

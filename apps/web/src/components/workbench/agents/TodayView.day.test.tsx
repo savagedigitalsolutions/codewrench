@@ -1,11 +1,11 @@
 // @vitest-environment jsdom
 import { DirectorItemId, ThreadId, type AgentTaskItem } from "@t3tools/contracts";
-import { makeBoard, makeItem } from "@t3tools/shared/director2Fixtures";
+import { makeBoard, makeItem, makeInitiative } from "@t3tools/shared/director2Fixtures";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { TodayView } from "./TodayView";
-import { buttonNamed, todayProps } from "./director2.testUtils";
+import { buttonNamed, todayProps, typeInto } from "./director2.testUtils";
 import { useWorkbenchStore } from "../workbenchStore";
 
 let root: Root;
@@ -139,7 +139,7 @@ it("still lists the agents' own work while the board loads or fails", () => {
     act(() => root.render(<TodayView {...props} {...state} />));
     const headings = [...container.querySelectorAll("h2")].map((h) => h.textContent);
     expect(headings).toContain("Working On");
-    expect(headings).toContain("Stuck and Why");
+    expect(headings).toContain("System Issues");
     expect(headings).not.toContain("Finished Today");
     expect(container.querySelector('[data-status="task"]')?.textContent).toContain(
       "Update the Gallery",
@@ -153,7 +153,7 @@ it("still lists the agents' own work while the board loads or fails", () => {
   expect(props.onShowSessions).toHaveBeenCalledOnce();
 });
 
-it("names the model a job runs on and who asked for work no agent owns", () => {
+it("names the model a job runs on and who asked for work no agent owns", async () => {
   const props = todayProps(
     makeBoard({
       items: [
@@ -184,6 +184,161 @@ it("names the model a job runs on and who asked for work no agent owns", () => {
   );
   const stuck = container.querySelector('[data-status="stuck"]')!;
   expect(stuck.textContent).toMatch(/Requested by \w/);
-  act(() => buttonNamed(stuck as HTMLElement, "View Work")!.click());
+  await act(async () => buttonNamed(stuck as HTMLElement, "View Work")!.click());
+  const panel = document.querySelector<HTMLElement>('[role="dialog"]')!;
+  expect(panel.textContent).toContain("Fix the Footer");
+  expect(panel.textContent).toContain("Unassigned");
+  expect(props.onShowWork).not.toHaveBeenCalled();
+  act(() => buttonNamed(panel, "Browse Work")!.click());
   expect(props.onShowWork).toHaveBeenCalledWith("agent-desk");
+});
+
+it("keeps decisions out of system issues and groups paused jobs by outcome", () => {
+  const initiatives = Array.from({ length: 3 }, (_, i) =>
+    makeInitiative({
+      id: ("outcome-" + i) as ReturnType<typeof makeInitiative>["id"],
+      title: "Outcome " + i,
+      status: "paused",
+    }),
+  );
+  const jobs = Array.from({ length: 10 }, (_, i) =>
+    makeItem({
+      id: DirectorItemId.make("job-" + i),
+      initiativeId: initiatives[i % 3]!.id,
+      holdReason: "initiative_paused",
+      title: "Job " + i,
+      threadId: ThreadId.make("work-" + i),
+      nextAttemptAt: "2026-10-29T09:00:00Z",
+    }),
+  );
+  const questions = Array.from({ length: 9 }, (_, i) =>
+    makeItem({
+      id: DirectorItemId.make("ask-" + i),
+      state: "needs_owner",
+      title: "Decision " + i,
+      questionKind: i < 6 ? "allow" : "run_again",
+    }),
+  );
+  const props = todayProps(
+    makeBoard({
+      mode: "live",
+      initiatives,
+      items: [
+        ...jobs,
+        ...questions,
+        makeItem({
+          id: DirectorItemId.make("later"),
+          state: "needs_owner",
+          title: "Deferred Review",
+        }),
+        makeItem({
+          id: DirectorItemId.make("stop"),
+          holdReason: "hard_stop",
+          title: "Review Required",
+        }),
+        makeItem({
+          id: DirectorItemId.make("limit"),
+          holdReason: "provider_limit",
+          title: "Account Limit",
+        }),
+        ...Array.from({ length: 3 }, (_, i) =>
+          makeItem({
+            id: DirectorItemId.make("wait-" + i),
+            holdReason: "waiting_for_lane",
+            title: "Ordinary Wait",
+          }),
+        ),
+      ],
+    }),
+    { notNow: [{ key: "director:later", at: "2026-10-30T09:00:00Z" }] },
+  );
+  act(() => root.render(<TodayView {...props} />));
+  const issues = container.querySelector<HTMLElement>('section[aria-labelledby$="-stuck"]')!;
+  expect(issues.textContent).not.toMatch(/Decision|Deferred Review|Ordinary Wait|try again/i);
+  expect(issues.textContent).toContain("Review Required");
+  expect(issues.textContent).toContain("Account Limit");
+  expect(issues.querySelectorAll("details")).toHaveLength(3);
+  expect(issues.querySelectorAll("details li")).toHaveLength(10);
+  expect(container.querySelector(".calm-summary")?.textContent).toContain("5 system issues");
+  const first = issues.querySelector("details")!;
+  act(() => first.querySelector("summary")!.click());
+  expect(first.open).toBe(true);
+  expect(first.querySelectorAll("li")).toHaveLength(4);
+  act(() => buttonNamed(issues, "Job 0")!.click());
+  expect(props.onOpen).toHaveBeenCalledWith(
+    { environmentId: props.environmentId, threadId: "work-0" },
+    "agent-desk",
+  );
+});
+
+it("keeps the selected job live across status changes without switching to another job", async () => {
+  const chosen = makeItem({
+    id: DirectorItemId.make("chosen"),
+    title: "Review the Home Page",
+    holdReason: "initiative_paused",
+    attempts: 1,
+    acceptance: [
+      { kind: "command", target: "internal-review-command" },
+      { kind: "pr_merged", target: "https://github.com/example/site/pull/17" },
+      { kind: "pr_merged", target: "https://github.com/example/site/pull/18?private=1" },
+    ],
+  });
+  const sibling = makeItem({ title: "Another Job", holdReason: "initiative_paused" });
+  const render = (items: ReturnType<typeof makeItem>[]) => {
+    const props = todayProps(
+      makeBoard({
+        mode: "live",
+        items,
+        initiatives: [makeInitiative({ title: "Website Review" })],
+      }),
+    );
+    act(() => root.render(<TodayView {...props} />));
+    return props;
+  };
+  render([sibling, chosen]);
+  const group = container.querySelector<HTMLDetailsElement>("details.calm-paused-outcome")!;
+  act(() => group.querySelector("summary")!.click());
+  await act(async () => buttonNamed(group, "View Work for Review the Home Page")!.click());
+  const panel = document.querySelector<HTMLElement>('[role="dialog"]')!;
+  expect(panel.textContent).toContain("Review the Home Page");
+  expect(panel.textContent).toContain("Website Review");
+  expect(panel.textContent).toContain("1 of 3");
+  expect(panel.textContent).toContain("Command Check");
+  expect(panel.textContent).not.toContain("internal-review-command");
+  expect(panel.querySelectorAll("a")).toHaveLength(1);
+  expect(panel.querySelector("a")?.href).toBe("https://github.com/example/site/pull/17");
+  expect(buttonNamed(panel, "Open Thread")).toBeUndefined();
+  render([
+    { ...chosen, state: "verifying", holdReason: null, threadId: ThreadId.make("new-thread") },
+    sibling,
+  ]);
+  expect(panel.textContent).toContain("Checking the Result");
+  expect(buttonNamed(panel, "Open Thread")).toBeDefined();
+  render([sibling]);
+  expect(panel.textContent).toContain("Work Unavailable");
+  expect(panel.textContent).not.toMatch(/Review the Home Page|Another Job/);
+  expect(buttonNamed(panel, "Open Thread")).toBeUndefined();
+  await act(async () => buttonNamed(panel, "Back to Inbox")!.click());
+  expect(group.open).toBe(true);
+});
+
+it("opens the selected job session and leaves the Today draft intact", async () => {
+  const props = todayProps(
+    makeBoard({
+      mode: "live",
+      items: [makeItem({ state: "running", threadId: ThreadId.make("selected-session") })],
+    }),
+  );
+  act(() => root.render(<TodayView {...props} />));
+  const input = container.querySelector("textarea")!;
+  typeInto(input, "Unsent note");
+  await act(async () => buttonNamed(container, "View Work")!.click());
+  const panel = document.querySelector<HTMLElement>('[role="dialog"]')!;
+  await act(async () => buttonNamed(panel, "Open Thread")!.click());
+  expect(props.onOpen).toHaveBeenCalledWith(
+    { environmentId: props.environmentId, threadId: "selected-session" },
+    "agent-desk",
+  );
+  expect(container.querySelector("textarea")?.value).toBe("Unsent note");
+  expect(props.onAddOutcome).not.toHaveBeenCalled();
 });

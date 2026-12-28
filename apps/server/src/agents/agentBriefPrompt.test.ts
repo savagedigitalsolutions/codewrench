@@ -43,7 +43,14 @@ const shellFixture = (
 const facts = (
   shells: ReadonlyArray<OrchestrationV2ThreadShell>,
   extra: Partial<BriefFacts> = {},
-): BriefFacts => ({ shells, agentThreadIds: new Set(), checkIns: [], uncertainRuns: [], ...extra });
+): BriefFacts => ({
+  shells,
+  includeSchedule: () => true,
+  agentThreadIds: new Set(),
+  checkIns: [],
+  uncertainRuns: [],
+  ...extra,
+});
 
 describe("briefSchedule", () => {
   it("runs at the chosen time on the chosen days, every day for none or all seven", () => {

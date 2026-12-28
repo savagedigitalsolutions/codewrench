@@ -142,6 +142,6 @@ export function resolveQuietMinutes(input: {
 
 export function formatQuietLabel(quietMinutes: number): string {
   return quietMinutes >= 60
-    ? `Quiet for ${Math.floor(quietMinutes / 60)}h ${quietMinutes % 60}m`
-    : `Quiet for ${quietMinutes}m`;
+    ? `No activity for ${Math.floor(quietMinutes / 60)}h ${quietMinutes % 60}m`
+    : `No activity for ${quietMinutes}m`;
 }

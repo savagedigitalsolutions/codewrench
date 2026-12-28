@@ -241,6 +241,32 @@ it("keeps spend notes and uses a fixed message when the server fails", async () 
   expect(mocks.toast).not.toHaveBeenCalled();
 });
 
+it("tells Decline, which answers the agent, from Not Now, which puts the spend aside", async () => {
+  render({
+    kind: "approval",
+    approval: {
+      _tag: "spend",
+      id: "spend-2",
+      agentId: agent.id,
+      agentLabel: agent.name,
+      threadId,
+      amount: "24.00",
+      currency: "USD",
+      payee: "Type Foundry",
+      purpose: "A font licence",
+      link: null,
+      createdAt: "2026-11-22T09:50:00Z",
+      expiresAt: "2026-11-22T10:50:00Z",
+    },
+  });
+  await press("Review");
+  await press("Decline");
+  expect(mocks.command).toHaveBeenCalledWith("approval", {
+    environmentId,
+    input: { _tag: "spend", id: "spend-2", decision: "deny" },
+  });
+});
+
 it("keeps browser sign-in refresh and Done", async () => {
   render({
     kind: "approval",

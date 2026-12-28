@@ -14,10 +14,7 @@ import {
   directorNotNowKey,
   evidenceChips,
   formatUsd,
-  handlingLine,
-  holdLabel,
   nameAgents,
-  plainAsk,
   technicalDetail,
   type AnswerChoice,
 } from "@t3tools/shared/director2Board";
@@ -39,6 +36,8 @@ import { AgentAvatar } from "../AgentAvatar";
 import { inboxPut, inboxRemove } from "../inboxStateStore";
 import type { AgentProfile } from "../workbenchPreferences";
 import { answerCommand } from "./director2.logic";
+import { itemDecisionCopy } from "./decisionCopy";
+import { JobContext } from "./JobContext";
 import { DecisionAge } from "./DecisionAge";
 import type { DecisionUrgencyReason } from "@t3tools/shared/calmInbox";
 import { calmText, titleCaseLabel } from "./calmInbox.logic";
@@ -75,17 +74,10 @@ export interface CalmDecisionProps {
   readonly onActionComplete?: () => void;
   readonly keyboardAction?: {
     readonly nonce: number;
-    readonly kind: "open" | "snooze" | "choice";
+    readonly kind: "open" | "preview" | "snooze" | "choice";
     readonly choiceIndex?: number;
   } | null;
 }
-
-const waitingReason = {
-  question: "The agent is waiting for your answer before it continues.",
-  suggestion: "The Director needs your go-ahead to start this work.",
-  stopped: "The work stopped before it finished. You can try it again.",
-  handling: "The Director is taking care of this work.",
-};
 
 const HOST_ROOT_RE =
   /^(?:Users|home|var|tmp|etc|opt|private|proc|sys|dev|usr|root|srv|mnt|http:|https:|file:)\b/i;
@@ -194,6 +186,8 @@ function DecisionRow({
   const [replying, setReplying] = useState(false);
   const [reply, setReply] = useState("");
   const rowTrigger = useRef<HTMLButtonElement>(null);
+  const sheetTitle = useRef<HTMLHeadingElement>(null);
+  const returnFocus = useRef<HTMLElement | null>(null);
   const lastKeyboardNonce = useRef<number>(0);
   useEffect(() => {
     if (!focusNonce) return;
@@ -217,17 +211,7 @@ function DecisionRow({
     ) : (
       <UserRound size={size} aria-hidden />
     );
-  const title = titleCaseLabel(calmText(item.title, "Director Item"));
-  const reason = holdLabel(item.holdReason) ?? waitingReason[kind];
-  let ask = reason;
-  if (kind === "handling")
-    ask =
-      item.handlingReason === "final_failure"
-        ? "The run stopped. The Director is working out another way."
-        : handlingLine(item);
-  else if (kind === "question" && item.question) ask = plainAsk(item);
-  else if (kind === "suggestion") ask = item.spec;
-  ask = calmText(agentNames ? nameAgents(ask, agentNames) : ask, reason);
+  const { title, reason, ask } = itemDecisionCopy(item, kind, agentNames);
   const options = kind === "question" ? questionOptions(item) : [];
   // A question with no one-press answer: its button opens the answer box instead of sending.
   const answerInWords = options.some(({ choice }) => choice.needsNote);
@@ -242,11 +226,11 @@ function DecisionRow({
     onSheetClose?.();
     setPanel(null);
     setReplying(false);
-    setReply("");
   }
 
   async function run(input: DirectorCommand, key: string, success: string, failure: string) {
     if (!(await command.run(input, { key: `${key}:${item.id}`, success, failure }))) return;
+    setReply("");
     dismiss();
     onActionComplete?.();
     // A check-in folded into this item was answered with it; settle it so it does not come back
@@ -315,7 +299,7 @@ function DecisionRow({
   }
 
   function closeItem() {
-    if (kind === "stopped") putAway(directorClosedKey(item), "Removed from Today");
+    if (kind === "stopped") putAway(directorClosedKey(item), "Removed from Inbox");
     else if (kind === "question") void answer({ key: "close", decision: "cancel" });
     else if (kind === "suggestion")
       void run(
@@ -338,6 +322,12 @@ function DecisionRow({
   useEffect(() => {
     if (!keyboardAction || keyboardAction.nonce === lastKeyboardNonce.current) return;
     lastKeyboardNonce.current = keyboardAction.nonce;
+    if (keyboardAction.kind === "preview") {
+      returnFocus.current =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      setPanel("details");
+      return;
+    }
     if (keyboardAction.kind === "open") {
       setPanel("details");
       return;
@@ -514,12 +504,23 @@ function DecisionRow({
       >
         <SheetPopup
           data-wb-calm-overlay="sheet"
-          {...(onSheetClose ? {} : { finalFocus: rowTrigger })}
+          initialFocus={sheetTitle}
+          finalFocus={() => {
+            const target = returnFocus.current;
+            returnFocus.current = null;
+            return target?.isConnected && target !== document.body
+              ? target
+              : onSheetClose
+                ? true
+                : rowTrigger.current;
+          }}
         >
           <div className="calm-decision-sheet">
             <SheetHeader>
               {avatar(56)}
-              <SheetTitle>{panel === "reassign" ? "Give to Another Agent" : title}</SheetTitle>
+              <SheetTitle ref={sheetTitle} tabIndex={-1}>
+                {panel === "reassign" ? "Give to Another Agent" : title}
+              </SheetTitle>
               <SheetDescription>{panel === "reassign" ? title : ask}</SheetDescription>
             </SheetHeader>
             <div className="calm-decision-body">
@@ -548,6 +549,12 @@ function DecisionRow({
               ) : (
                 panel === "details" && (
                   <>
+                    <JobContext
+                      item={item}
+                      profiles={profiles}
+                      environmentId={environmentId}
+                      nowMs={waiting?.nowMs}
+                    />
                     <ThreadContextSnippet
                       threadTitle={item.threadTitle}
                       latestAssistantPreview={item.latestAssistantPreview}

@@ -25,6 +25,7 @@ import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { ChildProcessSpawner } from "effect/unstable/process";
+import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
 import * as ServerConfig from "../../config.ts";
@@ -79,8 +80,8 @@ describe("AntigravityAdapterV2 flavor", () => {
       antigravitySessionFailureFromAgentText,
     );
     assert.isTrue(
-      "Agent execution error: could not find doneCh for checkpoint".startsWith(
-        flavor.sessionFailureReply?.prefix ?? "-",
+      (flavor.sessionFailureReply?.prefixes ?? []).some((prefix) =>
+        "Agent execution error: could not find doneCh for checkpoint".startsWith(prefix),
       ),
     );
     // Other execution errors and ordinary replies that mention the error stay replies.
@@ -101,6 +102,69 @@ describe("AntigravityAdapterV2 flavor", () => {
         "Agent execution error: could not find doneCh for checkpoint is what Antigravity emits when a session corrupts.",
       ),
     );
+  });
+
+  it("treats standalone lost-connection replies as a lost native session without misclassifying prose", () => {
+    const keepaliveFailure = antigravitySessionFailureFromAgentText(
+      "Agent connection was lost and could not be re-established: Failed to rebuild agent: sent 1011 (internal error) keepalive ping timeout; no close frame received",
+    );
+    assert.equal(keepaliveFailure?.class, "provider_error");
+    assert.equal(keepaliveFailure?.code, NATIVE_SESSION_MISSING_CODE);
+    assert.include(
+      keepaliveFailure?.message ?? "",
+      "Failed to rebuild agent: sent 1011 (internal error) keepalive ping timeout",
+    );
+
+    const closeFailure = antigravitySessionFailureFromAgentText(
+      "Agent connection was lost and could not be re-established: Failed to rebuild agent: received 1000 (OK); then sent 1000 (OK)\n",
+    );
+    assert.equal(closeFailure?.code, NATIVE_SESSION_MISSING_CODE);
+    assert.isTrue(
+      (flavor.sessionFailureReply?.prefixes ?? []).some((prefix) =>
+        "Agent connection was lost and could not be re-established: Failed to rebuild agent: received 1000 (OK); then sent 1000 (OK)".startsWith(
+          prefix,
+        ),
+      ),
+    );
+
+    // Ordinary prose quoting, discussing, or continuing past the phrase must stay a normal reply.
+    assert.isUndefined(
+      antigravitySessionFailureFromAgentText(
+        "The log said: Agent connection was lost and could not be re-established: Failed to rebuild agent: sent 1011",
+      ),
+    );
+    assert.isUndefined(
+      antigravitySessionFailureFromAgentText(
+        "Agent connection was lost and could not be re-established: Failed to rebuild agent: sent 1011\n\nHere is how to recover.",
+      ),
+    );
+    assert.isUndefined(
+      antigravitySessionFailureFromAgentText(
+        "Agent connection was lost and could not be re-established is emitted when agy_acp_server drops its websocket.",
+      ),
+    );
+    assert.isUndefined(
+      antigravitySessionFailureFromAgentText(
+        "Agent connection was lost and could not be re-established:   ",
+      ),
+    );
+  });
+
+  it("extracts AcpRequestError code and errorMessage on failed prompts", () => {
+    const rpcError = new EffectAcpErrors.AcpRequestError({
+      code: -32603,
+      errorMessage: "Session transport closed after keepalive timeout",
+      method: "session/prompt",
+    });
+    const failure = flavor.promptFailure?.(rpcError);
+    assert.equal(failure?.class, "provider_error");
+    assert.equal(failure?.code, "-32603");
+    assert.equal(failure?.message, "Session transport closed after keepalive timeout");
+
+    const fallback = flavor.promptFailure?.(new Error("internal defect"));
+    assert.equal(fallback?.class, "provider_error");
+    assert.isNull(fallback?.code);
+    assert.equal(fallback?.message, "Provider turn failed.");
   });
 
   it("treats a failed-tool doneCh executor termination as a lost native session", () => {

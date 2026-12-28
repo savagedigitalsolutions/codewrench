@@ -11,16 +11,19 @@ import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthSessionId,
+  COMPUTER_CONTROL_NOT_RETURNED_CLOSE_CODE,
   type AuthEnvironmentScope,
   ComputerError,
 } from "@t3tools/contracts";
 import { afterEach, beforeEach, describe, expect, it } from "@effect/vitest";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as TestClock from "effect/testing/TestClock";
 import { HttpRouter } from "effect/unstable/http";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
-import { computerLiveViewRouteLayer } from "./ComputerLiveViewRoute.ts";
+import { computerLiveViewRouteLayer, holdControl } from "./ComputerLiveViewRoute.ts";
 import { ComputerService } from "./ComputerService.ts";
 
 let dir = "";
@@ -34,6 +37,8 @@ beforeEach(async () => {
   desktopPath = NodePath.join(dir, "desktop.sock");
   received = [];
   desktop = NodeNet.createServer((socket) => {
+    // A refused viewer is gone before the desktop has greeted them.
+    socket.on("error", () => {});
     socket.write("RFB 003.008\n");
     socket.on("data", (chunk) => received.push(chunk));
   });
@@ -46,7 +51,7 @@ afterEach(async () => {
   NodeFS.rmSync(dir, { recursive: true, force: true });
 });
 
-const fakeComputers = (options: { running: boolean }) => {
+const fakeComputers = (options: { running: boolean; returns?: boolean }) => {
   let controller: string | null = null;
   const events: string[] = [];
   const service = {
@@ -62,12 +67,19 @@ const fakeComputers = (options: { running: boolean }) => {
         controller = viewerId;
         events.push("take");
       }),
+    returnControl: (_agentId: string, viewerId: string) =>
+      Effect.sync(() => {
+        events.push("return");
+        if (options.returns) controller = viewerId;
+        return options.returns === true;
+      }),
     releaseControl: (_agentId: string, viewerId: string) =>
       Effect.sync(() => {
         if (controller === viewerId) controller = null;
         events.push("release");
       }),
     hasControl: (_agentId: string, viewerId: string) => controller === viewerId,
+    resumeControl: (_agentId: string, viewerId: string) => (controller ??= viewerId) === viewerId,
   } as unknown as ComputerService["Service"];
   return { service, events, inControl: () => controller !== null };
 };
@@ -179,10 +191,9 @@ const sendFrame = (socket: NodeNet.Socket, payload: Buffer) => {
   socket.write(Buffer.concat([Buffer.from([0x82, 0x80 | payload.length]), mask, masked]));
 };
 
-/** Opens the live view over a real WebSocket and sends the handshake plus one pointer move. */
-const watchAndPoint = (control: boolean) =>
+/** Opens the live view over a real WebSocket. */
+const openLiveView = (fake: ReturnType<typeof fakeComputers>, query = "") =>
   Effect.gen(function* () {
-    const fake = fakeComputers({ running: true });
     const serverPath = NodePath.join(dir, "server.sock");
     yield* HttpRouter.serve(computerLiveViewRouteLayer, {
       disableListenLog: true,
@@ -192,12 +203,16 @@ const watchAndPoint = (control: boolean) =>
       Layer.provide(servicesLayer(OWNER, fake.service)),
       Layer.build,
     );
-    const { socket, first } = yield* Effect.promise(() =>
-      openWebSocket(
-        serverPath,
-        `/api/computers/agent-1/rfb?wsTicket=t${control ? "&control=1" : ""}`,
-      ),
+    return yield* Effect.promise(() =>
+      openWebSocket(serverPath, `/api/computers/agent-1/rfb?wsTicket=t${query}`),
     );
+  });
+
+/** Opens the live view and sends the handshake plus one pointer move. */
+const watchAndPoint = (control: boolean) =>
+  Effect.gen(function* () {
+    const fake = fakeComputers({ running: true });
+    const { socket, first } = yield* openLiveView(fake, control ? "&control=1" : "");
     sendFrame(socket, Buffer.concat([handshake, pointer]));
     const expected = handshake.length + (control ? pointer.length : 0);
     // A watcher's pointer is dropped, so after the handshake there is nothing more to wait for.
@@ -213,6 +228,52 @@ const watchAndPoint = (control: boolean) =>
     socket.destroy();
     return { greeting: first.toString("latin1"), fake, heldControl };
   }).pipe(Effect.scoped);
+
+describe("control nobody uses", () => {
+  const minutes = (count: number) => TestClock.adjust(Duration.minutes(count));
+
+  it.effect("goes back to the agents, and returns with the next click", () =>
+    Effect.gen(function* () {
+      const { service, inControl } = fakeComputers({ running: true });
+      const click = (yield* holdControl(service, "agent-1", "phone"))!;
+      yield* minutes(4);
+      expect(click()).toBe(true);
+      yield* minutes(5);
+      expect(inControl()).toBe(true);
+      yield* minutes(6);
+      expect(inControl()).toBe(false);
+      expect(click()).toBe(true);
+      expect(inControl()).toBe(true);
+      yield* minutes(11);
+      expect(inControl()).toBe(false);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("stays with another viewer who took it in the meantime", () =>
+    Effect.gen(function* () {
+      const { service } = fakeComputers({ running: true });
+      const click = (yield* holdControl(service, "agent-1", "phone"))!;
+      yield* minutes(6);
+      yield* service.takeControl("agent-1", "laptop");
+      expect(click()).toBe(false);
+      yield* minutes(6);
+      expect(service.hasControl("agent-1", "laptop")).toBe(true);
+      yield* service.releaseControl("agent-1", "laptop");
+      expect(click()).toBe(false);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("does not come back by itself after another viewer took it", () =>
+    Effect.gen(function* () {
+      const { service } = fakeComputers({ running: true });
+      const click = (yield* holdControl(service, "agent-1", "phone"))!;
+      yield* service.takeControl("agent-1", "laptop");
+      yield* minutes(11);
+      yield* service.releaseControl("agent-1", "laptop");
+      expect(click()).toBe(false);
+    }).pipe(Effect.scoped),
+  );
+});
 
 describe("computer live view stream", () => {
   it.live("shows the screen to a watcher but drops their mouse", () =>
@@ -230,5 +291,41 @@ describe("computer live view stream", () => {
       expect(heldControl).toBe(true);
       expect(fake.events[0]).toBe("take");
     }),
+  );
+
+  it.live("gives control back to a window that asks for what it had", () =>
+    Effect.gen(function* () {
+      const fake = fakeComputers({ running: true, returns: true });
+      const { socket, first } = yield* openLiveView(fake, "&control=1&view=window-0001&back=1");
+      expect(first.toString("latin1")).toBe("RFB 003.008\n");
+      expect(fake.inControl()).toBe(true);
+      expect(fake.events).toEqual(["return"]);
+      socket.destroy();
+    }).pipe(Effect.scoped),
+  );
+
+  it.live("closes with its own code when that control is no longer theirs", () =>
+    Effect.gen(function* () {
+      const fake = fakeComputers({ running: true });
+      const { socket, first } = yield* openLiveView(fake, "&control=1&view=window-0001&back=1");
+      expect(first.readUInt16BE(0)).toBe(COMPUTER_CONTROL_NOT_RETURNED_CLOSE_CODE);
+      expect(fake.inControl()).toBe(false);
+      expect(fake.events).not.toContain("take");
+      socket.destroy();
+    }).pipe(Effect.scoped),
+  );
+
+  it.live.each(["", "&view=", "&view=short", "&view=window%200001"])(
+    "refuses a window that comes back for control without saying which it is (%s)",
+    (view) =>
+      Effect.gen(function* () {
+        // Even control that would be handed back is not, as nobody can tell whose it was.
+        const fake = fakeComputers({ running: true, returns: true });
+        const { socket, first } = yield* openLiveView(fake, `&control=1&back=1${view}`);
+        socket.destroy();
+        expect(first.readUInt16BE(0)).toBe(COMPUTER_CONTROL_NOT_RETURNED_CLOSE_CODE);
+        expect(fake.inControl()).toBe(false);
+        expect(fake.events).not.toContain("take");
+      }).pipe(Effect.scoped),
   );
 });

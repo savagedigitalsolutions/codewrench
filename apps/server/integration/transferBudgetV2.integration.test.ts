@@ -38,6 +38,7 @@ import { Rpc, RpcGroup, RpcServer, RpcSerialization } from "effect/unstable/rpc"
 import { SqlitePersistenceMemory } from "../src/persistence/Layers/Sqlite.ts";
 import { OrchestrationEventStoreLive } from "../src/persistence/Layers/OrchestrationEventStore.ts";
 import * as EventStore from "../src/orchestration-v2/EventStore.ts";
+import { MAX_DYNAMIC_TOOL_OUTPUT_BYTES } from "../src/orchestration-v2/EventPayloadBounds.ts";
 import * as EventSink from "../src/orchestration-v2/EventSink.ts";
 import * as ProjectionStore from "../src/orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagementService from "../src/orchestration-v2/ThreadManagementService.ts";
@@ -303,13 +304,26 @@ it.live(
               secondBefore,
             );
             const measuredTurnSqlStatements = counter.count() - sqlBefore;
-            // Verify large output is retained durably even though the transport omits it.
+            // Verify oversized dynamic_tool output is bounded durably with truncation metadata.
             const durable = yield* projection.getThreadProjection(THREAD_ID);
             assert.isTrue(
-              durable.turnItems.some(
-                (item) =>
-                  item.type === "dynamic_tool" && JSON.stringify(item.output).length > 1_000_000,
-              ),
+              durable.turnItems.some((item) => {
+                if (
+                  item.type !== "dynamic_tool" ||
+                  typeof item.output !== "object" ||
+                  item.output === null
+                ) {
+                  return false;
+                }
+                const record = item.output as Record<string, unknown>;
+                return (
+                  record.truncated === true &&
+                  typeof record.originalBytes === "number" &&
+                  record.originalBytes > 1_000_000 &&
+                  Buffer.byteLength(JSON.stringify(item.output), "utf8") <=
+                    MAX_DYNAMIC_TOOL_OUTPUT_BYTES
+                );
+              }),
             );
             yield* second.close;
             const reconnectSqlStart = counter.count();
@@ -321,7 +335,7 @@ it.live(
             const shellMode = yield* synchronized(rsq);
             const reconnectThread = { ...resumedThread.recorder.totals(), mode: threadMode };
             const reconnectShell = { ...resumedShell.recorder.totals(), mode: shellMode };
-            assert.equal(threadMode, "snapshot"); // retained MCP payload exceeds raw replay budget
+            assert.equal(threadMode, "replay"); // bounded MCP payload stays within raw replay budget
             return {
               provider,
               threadSnapshot,

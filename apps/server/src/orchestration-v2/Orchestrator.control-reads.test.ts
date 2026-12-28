@@ -20,11 +20,13 @@ import {
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProjectStore from "./ProjectStore.ts";
 import type { ProviderAdapterV2Shape } from "./ProviderAdapter.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import { makeOrchestratorV2ReplayLayerWithRegistry } from "./testkit/ProviderReplayHarness.ts";
@@ -42,6 +44,7 @@ const database = SqlitePersistenceMemory;
 const testLayer = Layer.mergeAll(
   database,
   ProjectionStore.layer.pipe(Layer.provide(database)),
+  ProjectStore.layer.pipe(Layer.provide(database)),
   makeOrchestratorV2ReplayLayerWithRegistry(
     { name: "control-reads" },
     ProviderAdapterRegistry.makeLayer([adapter]),
@@ -559,4 +562,115 @@ it.effect("settles only the stopped run's background work, once", () =>
       `${commandItem(3)}:running`,
     ]);
   }).pipe(Effect.provide(testLayer)),
+);
+
+it.effect(
+  "moves a thread to another active project while preserving updatedAt and rejects missing or deleted projects",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const projects = yield* ProjectStore.ProjectStoreV2;
+      const sourceProjectId = ProjectId.make("project:move-source");
+      const targetProjectId = ProjectId.make("project:move-target");
+      const deletedProjectId = ProjectId.make("project:move-deleted");
+      const threadId = ThreadId.make("thread:move-project");
+      const createdAt = "2026-03-24T00:00:00.000Z";
+
+      let sequence = 1;
+      for (const projectId of [sourceProjectId, targetProjectId, deletedProjectId]) {
+        yield* projects.apply({
+          sequence: sequence++,
+          eventId: EventId.make(`event-create-${projectId}`),
+          aggregateKind: "project",
+          aggregateId: projectId,
+          occurredAt: createdAt,
+          commandId: null,
+          causationEventId: null,
+          correlationId: null,
+          metadata: {},
+          type: "project.created",
+          payload: {
+            projectId,
+            title: projectId,
+            workspaceRoot: `/tmp/${projectId}`,
+            defaultModelSelection: null,
+            scripts: [],
+            createdAt,
+            updatedAt: createdAt,
+          },
+        });
+      }
+      yield* projects.apply({
+        sequence: sequence++,
+        eventId: EventId.make("event-delete-move-deleted"),
+        aggregateKind: "project",
+        aggregateId: deletedProjectId,
+        occurredAt: "2026-03-24T00:01:00.000Z",
+        commandId: null,
+        causationEventId: null,
+        correlationId: null,
+        metadata: {},
+        type: "project.deleted",
+        payload: {
+          projectId: deletedProjectId,
+          deletedAt: "2026-03-24T00:01:00.000Z",
+        },
+      });
+
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-move-thread"),
+        threadId,
+        projectId: sourceProjectId,
+        title: "Movable thread",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+
+      const before = yield* projections.getThreadShell(threadId);
+      assert.isNotNull(before);
+
+      yield* TestClock.adjust("5 seconds");
+
+      yield* orchestrator.dispatch({
+        type: "thread.metadata.update",
+        commandId: CommandId.make("move-to-target"),
+        threadId,
+        projectId: targetProjectId,
+      });
+
+      const after = yield* projections.getThreadShell(threadId);
+      assert.isNotNull(after);
+      assert.equal(after.projectId, targetProjectId);
+      assert.equal(
+        DateTime.toEpochMillis(after.updatedAt),
+        DateTime.toEpochMillis(before.updatedAt),
+      );
+
+      const missingError = yield* Effect.flip(
+        orchestrator.dispatch({
+          type: "thread.metadata.update",
+          commandId: CommandId.make("move-to-missing"),
+          threadId,
+          projectId: ProjectId.make("project:does-not-exist"),
+        }),
+      );
+      assert.equal(missingError._tag, "OrchestratorDispatchError");
+
+      const deletedError = yield* Effect.flip(
+        orchestrator.dispatch({
+          type: "thread.metadata.update",
+          commandId: CommandId.make("move-to-deleted"),
+          threadId,
+          projectId: deletedProjectId,
+        }),
+      );
+      assert.equal(deletedError._tag, "OrchestratorDispatchError");
+    }).pipe(Effect.provide(testLayer)),
 );

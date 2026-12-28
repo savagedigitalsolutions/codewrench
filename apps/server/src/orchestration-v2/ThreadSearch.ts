@@ -528,12 +528,40 @@ export const make = Effect.gen(function* () {
                ) AS jt
           WHERE jt.type = 'text'
         ),
+        eligible_thread_candidates AS (
+          SELECT
+            threads.thread_id,
+            threads.project_id,
+            threads.title,
+            threads.payload_json,
+            threads.updated_at,
+            0 AS archived_rank
+          FROM orchestration_v2_projection_threads AS threads
+          WHERE threads.deleted_at IS NULL
+            AND threads.archived_at IS NULL
+          UNION ALL
+          SELECT
+            threads.thread_id,
+            threads.project_id,
+            threads.title,
+            threads.payload_json,
+            threads.updated_at,
+            1 AS archived_rank
+          FROM orchestration_v2_projection_threads AS threads
+          WHERE threads.deleted_at IS NULL
+            AND threads.archived_at IS NOT NULL
+            AND CASE WHEN json_valid(threads.payload_json)
+              THEN coalesce(json_extract(threads.payload_json, '$.createdBy'), 'user') = 'user'
+              ELSE 0 END
+        ),
         eligible_threads AS MATERIALIZED (
           SELECT
             threads.thread_id,
             threads.project_id,
             threads.title,
-            json_extract(threads.payload_json, '$.branch') AS branch,
+            CASE WHEN json_valid(threads.payload_json)
+              THEN json_extract(threads.payload_json, '$.branch')
+            END AS branch,
             CASE
               WHEN json_valid(threads.payload_json)
                 AND json_type(threads.payload_json, '$.pullRequests') = 'array'
@@ -557,22 +585,19 @@ export const make = Effect.gen(function* () {
               ELSE ''
             END AS pr_text,
             threads.updated_at AS thread_updated_at,
-            CASE WHEN threads.archived_at IS NULL THEN 0 ELSE 1 END AS archived_rank
-          FROM orchestration_v2_projection_threads AS threads
-          INNER JOIN projection_projects AS projects
+            threads.archived_rank
+          FROM eligible_thread_candidates AS threads
+          CROSS JOIN projection_projects AS projects
             ON projects.project_id = threads.project_id
-          WHERE threads.deleted_at IS NULL
-            AND projects.deleted_at IS NULL
-            AND (
-              threads.archived_at IS NULL
-              OR coalesce(json_extract(threads.payload_json, '$.createdBy'), 'user') = 'user'
-            )
-            AND coalesce(json_extract(threads.payload_json, '$.lineage.relationshipToParent'), '') <> 'subagent'
+          WHERE projects.deleted_at IS NULL
+            AND CASE WHEN json_valid(threads.payload_json)
+              THEN coalesce(json_extract(threads.payload_json, '$.lineage.relationshipToParent'), '')
+              ELSE '' END <> 'subagent'
             AND threads.thread_id NOT LIKE 'director-worker:%'
-            AND NOT EXISTS (
-              SELECT 1
-              FROM agent_owned_threads AS owned
-              WHERE owned.thread_id = threads.thread_id
+            AND threads.thread_id NOT IN (
+              SELECT thread_id
+              FROM agent_owned_threads
+              WHERE thread_id IS NOT NULL
             )
         ),
         metadata_candidates AS MATERIALIZED (

@@ -40,6 +40,7 @@ import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
@@ -14828,5 +14829,131 @@ describe("AcpAdapterV2 runtime recovery", () => {
       assert.deepInclude(requests, { method: "session/prompt", sessionId: "mock-session-2" });
       assert.notDeepInclude(requests, { method: "session/load", sessionId: "mock-session-1" });
     }).pipe(Effect.provide(testLayer), Effect.scoped),
+  );
+
+  it.live(
+    "fails lost-connection Antigravity replies, invalidates the dead runtime, and preserves ordinary prose",
+    () =>
+      Effect.gen(function* () {
+        const lostConnectionText =
+          "Agent connection was lost and could not be re-established: Failed to rebuild agent: sent 1011 (internal error) keepalive ping timeout; no close frame received";
+        const test = yield* recoveryAdapter({
+          key: "antigravity-lost-connection-reset",
+          sessionFailureReply: antigravitySessionFailureReply,
+          environment: (runtimeOrdinal) => ({
+            T3_ACP_SESSION_ID: `mock-session-${runtimeOrdinal}`,
+            T3_ACP_PROMPT_RESPONSE_CHUNKS: JSON.stringify(
+              runtimeOrdinal === 1
+                ? [
+                    "Agent connection was lost ",
+                    "and could not be re-established: Failed to rebuild agent: sent 1011 (internal error) keepalive ping timeout; no close frame received",
+                  ]
+                : ["Fresh runtime reply after reconnect."],
+            ),
+          }),
+        });
+        const providerThread = yield* test.runtime.ensureThread({
+          threadId: test.threadId,
+          modelSelection: test.modelSelection,
+          runtimePolicy: test.runtimePolicy,
+        });
+        assert.isDefined(test.runtime.isThreadLoaded);
+        assert.isTrue(yield* test.runtime.isThreadLoaded({ providerThread }));
+
+        const firstTurn = yield* test.runTurn(providerThread, 1);
+        assert.equal(firstTurn.status, "failed");
+        assert.equal(firstTurn.failure?.code, NATIVE_SESSION_MISSING_CODE);
+        assert.include(firstTurn.failure?.message ?? "", lostConnectionText);
+        assert.deepEqual(test.replies(), []);
+        // The dead runtime must be invalidated immediately so no follow-up turn reuses it.
+        assert.isFalse(yield* test.runtime.isThreadLoaded({ providerThread }));
+
+        // Even a direct subsequent turn tears down the dead runtime and spawns a clean one.
+        const secondTurn = yield* test.runTurn(providerThread, 2);
+        assert.equal(secondTurn.status, "completed");
+        assert.lengthOf(test.runtimeInputs, 2);
+        assert.deepEqual(test.replies(), ["Fresh runtime reply after reconnect."]);
+
+        // Ordinary prose mentioning or continuing past the phrase must still complete normally.
+        const proseTest = yield* recoveryAdapter({
+          key: "antigravity-lost-connection-prose",
+          sessionFailureReply: antigravitySessionFailureReply,
+          environment: () => ({
+            T3_ACP_PROMPT_RESPONSE_CHUNKS: JSON.stringify([
+              "Agent connection was lost and could not be re-established: Failed to rebuild agent: sent 1011",
+              "\n\nHere is what that log entry means.",
+            ]),
+          }),
+        });
+        const proseThread = yield* proseTest.runtime.ensureThread({
+          threadId: proseTest.threadId,
+          modelSelection: proseTest.modelSelection,
+          runtimePolicy: proseTest.runtimePolicy,
+        });
+        const proseTurn = yield* proseTest.runTurn(proseThread, 1);
+        assert.equal(proseTurn.status, "completed");
+        assert.deepEqual(proseTest.replies(), [
+          "Agent connection was lost and could not be re-established: Failed to rebuild agent: sent 1011\n\nHere is what that log entry means.",
+        ]);
+      }).pipe(Effect.provide(testLayer), Effect.scoped),
+  );
+
+  it.live(
+    "surfaces AcpRequestError code/message and logs readable structured fields on acp-prompt-failed",
+    () =>
+      Effect.gen(function* () {
+        const warningLogs: Array<unknown> = [];
+        const captureLogger = Logger.make(({ logLevel, message }) => {
+          if (logLevel === "Warn") {
+            warningLogs.push(message);
+          }
+        });
+        const test = yield* recoveryAdapter({
+          key: "acp-prompt-failed-request-error",
+          wrapRuntime: (runtime) => ({
+            ...runtime,
+            prompt: () =>
+              Effect.fail(
+                new EffectAcpErrors.AcpRequestError({
+                  code: -32603,
+                  errorMessage: "Session transport closed after keepalive timeout",
+                  method: "session/prompt",
+                }),
+              ),
+          }),
+        });
+        const providerThread = yield* test.runtime.ensureThread({
+          threadId: test.threadId,
+          modelSelection: test.modelSelection,
+          runtimePolicy: test.runtimePolicy,
+        });
+        const terminal = yield* test
+          .runTurn(providerThread, 1)
+          .pipe(Effect.provide(Logger.layer([captureLogger], { mergeWithExisting: false })));
+
+        assert.equal(terminal.status, "failed");
+        assert.equal(terminal.failure?.class, "provider_error");
+        assert.equal(terminal.failure?.code, "-32603");
+        assert.equal(terminal.failure?.message, "Session transport closed after keepalive timeout");
+
+        const promptFailedEntry = warningLogs.find(
+          (entry): entry is [string, Record<string, unknown>] =>
+            Array.isArray(entry) &&
+            entry[0] === "orchestration-v2.acp-prompt-failed" &&
+            typeof entry[1] === "object" &&
+            entry[1] !== null,
+        );
+        assert.isDefined(promptFailedEntry);
+        const payload = promptFailedEntry[1];
+        assert.equal(payload.errorTag, "AcpRequestError");
+        assert.equal(payload.errorCode, "-32603");
+        assert.equal(payload.errorMessage, "Session transport closed after keepalive timeout");
+        assert.equal(payload.method, "session/prompt");
+        assert.equal(payload.failureClass, "provider_error");
+        assert.isString(payload.cause);
+        assert.include(payload.cause as string, "AcpRequestError");
+        assert.include(payload.cause as string, "Session transport closed after keepalive timeout");
+        assert.notInclude(payload.cause as string, "[Object]");
+      }).pipe(Effect.provide(testLayer), Effect.scoped),
   );
 });

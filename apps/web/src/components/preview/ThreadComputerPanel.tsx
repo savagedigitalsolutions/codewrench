@@ -104,7 +104,7 @@ function SignInBar({
         </Button>
       </div>
       <p className="text-xs text-muted-foreground">
-        Press Take control, sign in on the screen below, then press Done. The agent then checks the
+        Press Take Control, sign in on the screen below, then press Done. The agent then checks the
         page.
       </p>
       {error !== null && (

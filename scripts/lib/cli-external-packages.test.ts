@@ -12,6 +12,7 @@ import serverPackageJson from "../../apps/server/package.json" with { type: "jso
 import { findEsmImportsOfExternalPackages } from "./cli-executable-imports.ts";
 
 import {
+  CLI_BUNDLED_AND_ON_DISK,
   isRuntimeExternalCliDependency,
   findInlinedExternalPackages,
   selectCliRuntimeExternalDependencies,
@@ -41,6 +42,12 @@ describe("shouldBundleCliDependency", () => {
 
   it("never bundles node: builtins", () => {
     assert.strictEqual(shouldBundleCliDependency("node:fs"), false);
+  });
+
+  // The MCP SDK is bundled and imports these. Left external they are not beside a built server.
+  it("bundles what the bundled MCP client imports", () => {
+    for (const id of ["@modelcontextprotocol/sdk/client/index.js", "zod", "zod/v4", "zod/v4-mini"])
+      assert.strictEqual(shouldBundleCliDependency(id), true, id);
   });
 
   it("leaves native addons and their dlopen wrappers external", () => {
@@ -195,7 +202,7 @@ it.layer(NodeServices.layer)("external package dependency closure", (it) => {
           ...(manifest.peerDependencies ?? {}),
         };
         for (const dependency of Object.keys(declared)) {
-          if (!isRuntimeExternal(dependency)) {
+          if (!isRuntimeExternal(dependency) && !CLI_BUNDLED_AND_ON_DISK.includes(dependency)) {
             violations.push(`${name} -> ${dependency}`);
           }
           if (!seen.has(dependency)) queue.push(dependency);

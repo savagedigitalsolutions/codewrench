@@ -14,6 +14,7 @@ import { VcsProcessExitError, VcsProcessSpawnError } from "@t3tools/contracts";
 
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as GitHubCli from "./GitHubCli.ts";
+import { GitHubAccountScopeConfig, type GitHubHostAccounts } from "./gitHubAccountScope.ts";
 import * as GitHubGraphQlBudget from "./githubGraphQlBudget.ts";
 import * as SourceControlRateLimit from "./SourceControlRateLimit.ts";
 
@@ -1021,3 +1022,259 @@ it.effect("accepts conditional 304 responses and preserves HTTP errors and retry
     });
   }).pipe(Effect.provide(layer)),
 );
+
+describe("GitHubCli per-owner account scoping", () => {
+  const multiAccountHosts = new Map<string, GitHubHostAccounts>([
+    [
+      "github.com",
+      {
+        activeUser: "savagedigitalsolutions",
+        users: ["example", "savagedigitalsolutions"],
+      },
+    ],
+  ]);
+
+  it.effect("injects owner-matched GH_TOKEN when active account differs", () =>
+    Effect.gen(function* () {
+      const calls: Array<{ args: ReadonlyArray<string>; env?: NodeJS.ProcessEnv }> = [];
+      mockRun.mockImplementation((input) => {
+        calls.push({ args: input.args, ...(input.env ? { env: input.env } : {}) });
+        if (input.args[0] === "auth" && input.args[1] === "token") {
+          const userIdx = input.args.indexOf("--user");
+          const user = userIdx >= 0 ? input.args[userIdx + 1] : "";
+          return Effect.succeed(processOutput(`tok_${user}\n`));
+        }
+        return Effect.succeed(
+          processOutput(
+            JSON.stringify({
+              number: 1702,
+              title: "Fix site",
+              url: "https://github.com/example/studio-website/pull/1702",
+              baseRefName: "main",
+              headRefName: "fix/site",
+              state: "MERGED",
+              mergedAt: "2026-12-09T06:29:20Z",
+            }),
+          ),
+        );
+      });
+
+      const gh = yield* GitHubCli.GitHubCli;
+      const result = yield* gh.execute({
+        cwd: "/repo",
+        args: ["pr", "view", "1702", "--repo", "example/studio-website"],
+      });
+
+      assert.include(result.stdout, "1702");
+      const tokenCalls = calls.filter((c) => c.args[0] === "auth" && c.args[1] === "token");
+      assert.strictEqual(tokenCalls.length, 1);
+      assert.deepStrictEqual(tokenCalls[0]?.args, [
+        "auth",
+        "token",
+        "--user",
+        "example",
+        "--hostname",
+        "github.com",
+      ]);
+      const prCall = calls.find((c) => c.args[0] === "pr");
+      assert.strictEqual(prCall?.env?.GH_TOKEN, "tok_example");
+    }).pipe(
+      Effect.provide(layer),
+      Effect.provideService(GitHubAccountScopeConfig, {
+        hosts: multiAccountHosts,
+        processEnv: {},
+      }),
+    ),
+  );
+
+  it.effect("falls back cleanly when gh auth token --user fails", () =>
+    Effect.gen(function* () {
+      const calls: Array<{ args: ReadonlyArray<string>; env?: NodeJS.ProcessEnv }> = [];
+      mockRun.mockImplementation((input) => {
+        calls.push({ args: input.args, ...(input.env ? { env: input.env } : {}) });
+        if (input.args[0] === "auth" && input.args[1] === "token") {
+          return Effect.fail(
+            new VcsProcessExitError({
+              operation: "GitHubCli.resolveAccountToken",
+              command: "gh",
+              cwd: "/repo",
+              exitCode: 1,
+              failureKind: "authentication",
+              detail: "Authentication failed.",
+              stderrExcerpt: "no token found for user example",
+            }),
+          );
+        }
+        return Effect.succeed(processOutput("[]"));
+      });
+
+      const gh = yield* GitHubCli.GitHubCli;
+      const result = yield* gh.execute({
+        cwd: "/repo",
+        args: ["pr", "list", "--repo", "example/codewrench"],
+      });
+
+      assert.strictEqual(result.stdout, "[]");
+      const prCall = calls.find((c) => c.args[0] === "pr");
+      assert.strictEqual(prCall?.env?.GH_TOKEN, undefined);
+    }).pipe(
+      Effect.provide(layer),
+      Effect.provideService(GitHubAccountScopeConfig, {
+        hosts: multiAccountHosts,
+        processEnv: {},
+      }),
+    ),
+  );
+
+  it.effect("preserves explicit GH_TOKEN precedence without looking up account tokens", () =>
+    Effect.gen(function* () {
+      const calls: Array<{ args: ReadonlyArray<string>; env?: NodeJS.ProcessEnv }> = [];
+      mockRun.mockImplementation((input) => {
+        calls.push({ args: input.args, ...(input.env ? { env: input.env } : {}) });
+        return Effect.succeed(processOutput("[]"));
+      });
+
+      const gh = yield* GitHubCli.GitHubCli;
+      yield* gh.execute({
+        cwd: "/repo",
+        args: ["pr", "list", "--repo", "example/codewrench"],
+        env: { GH_TOKEN: "caller-explicit-token" },
+      });
+
+      assert.strictEqual(
+        calls.some((c) => c.args[0] === "auth"),
+        false,
+      );
+      const prCall = calls.find((c) => c.args[0] === "pr");
+      assert.strictEqual(prCall?.env?.GH_TOKEN, "caller-explicit-token");
+    }).pipe(
+      Effect.provide(layer),
+      Effect.provideService(GitHubAccountScopeConfig, {
+        hosts: multiAccountHosts,
+        processEnv: {},
+      }),
+    ),
+  );
+
+  it.effect("preserves existing behavior when only one account exists", () =>
+    Effect.gen(function* () {
+      const calls: Array<{ args: ReadonlyArray<string>; env?: NodeJS.ProcessEnv }> = [];
+      mockRun.mockImplementation((input) => {
+        calls.push({ args: input.args, ...(input.env ? { env: input.env } : {}) });
+        return Effect.succeed(processOutput("[]"));
+      });
+
+      const gh = yield* GitHubCli.GitHubCli;
+      yield* gh.execute({
+        cwd: "/repo",
+        args: ["pr", "list", "--repo", "example/codewrench"],
+      });
+
+      assert.strictEqual(
+        calls.some((c) => c.args[0] === "auth"),
+        false,
+      );
+      const prCall = calls.find((c) => c.args[0] === "pr");
+      assert.strictEqual(prCall?.env, undefined);
+    }).pipe(
+      Effect.provide(layer),
+      Effect.provideService(GitHubAccountScopeConfig, {
+        hosts: new Map([["github.com", { activeUser: "example", users: ["example"] }]]),
+        processEnv: {},
+      }),
+    ),
+  );
+
+  it.effect(
+    "recovers on Could not resolve to a Repository across multiple configured accounts",
+    () =>
+      Effect.gen(function* () {
+        const calls: Array<{ args: ReadonlyArray<string>; env?: NodeJS.ProcessEnv }> = [];
+        mockRun.mockImplementation((input) => {
+          calls.push({ args: input.args, ...(input.env ? { env: input.env } : {}) });
+          if (input.args[0] === "auth" && input.args[1] === "token") {
+            const userIdx = input.args.indexOf("--user");
+            const user = userIdx >= 0 ? input.args[userIdx + 1] : "";
+            return Effect.succeed(processOutput(`secret_tok_${user}\n`));
+          }
+          // Org repository `acme-studios/portal` is inaccessible to default active
+          // `savagedigitalsolutions`, but accessible to `example`.
+          if (input.env?.GH_TOKEN !== "secret_tok_example") {
+            return Effect.fail(
+              new VcsProcessExitError({
+                operation: "GitHubCli.execute",
+                command: "gh",
+                cwd: "/repo",
+                exitCode: 1,
+                failureKind: "command-failed",
+                detail: "Process exited with a non-zero status.",
+                stderrExcerpt:
+                  "GraphQL: Could not resolve to a Repository with the name 'acme-studios/portal'. (repository)",
+              }),
+            );
+          }
+          return Effect.succeed(processOutput('[{"number": 7}]'));
+        });
+
+        const gh = yield* GitHubCli.GitHubCli;
+        const result = yield* gh.execute({
+          cwd: "/repo",
+          args: ["pr", "list", "--repo", "acme-studios/portal"],
+        });
+
+        assert.strictEqual(result.stdout, '[{"number": 7}]');
+        const prCalls = calls.filter((c) => c.args[0] === "pr");
+        assert.strictEqual(prCalls.length, 2);
+        assert.strictEqual(prCalls[0]?.env?.GH_TOKEN, undefined);
+        assert.strictEqual(prCalls[1]?.env?.GH_TOKEN, "secret_tok_example");
+      }).pipe(
+        Effect.provide(layer),
+        Effect.provideService(GitHubAccountScopeConfig, {
+          hosts: multiAccountHosts,
+          processEnv: {},
+        }),
+      ),
+  );
+
+  it.effect("never exposes token values in errors when all configured accounts fail", () =>
+    Effect.gen(function* () {
+      mockRun.mockImplementation((input) => {
+        if (input.args[0] === "auth" && input.args[1] === "token") {
+          const userIdx = input.args.indexOf("--user");
+          const user = userIdx >= 0 ? input.args[userIdx + 1] : "";
+          return Effect.succeed(processOutput(`gho_super_secret_${user}\n`));
+        }
+        return Effect.fail(
+          new VcsProcessExitError({
+            operation: "GitHubCli.execute",
+            command: "gh",
+            cwd: "/repo",
+            exitCode: 1,
+            failureKind: "command-failed",
+            detail: "Process exited with a non-zero status.",
+            stderrExcerpt:
+              "GraphQL: Could not resolve to a Repository with the name 'example/missing'. (repository)",
+          }),
+        );
+      });
+
+      const gh = yield* GitHubCli.GitHubCli;
+      const error = yield* gh
+        .execute({
+          cwd: "/repo",
+          args: ["pr", "list", "--repo", "example/missing"],
+        })
+        .pipe(Effect.flip);
+
+      assert.strictEqual(error._tag, "GitHubCliCommandError");
+      assert.strictEqual(error.message.includes("gho_super_secret"), false);
+      assert.strictEqual(error.detail.includes("gho_super_secret"), false);
+    }).pipe(
+      Effect.provide(layer),
+      Effect.provideService(GitHubAccountScopeConfig, {
+        hosts: multiAccountHosts,
+        processEnv: {},
+      }),
+    ),
+  );
+});

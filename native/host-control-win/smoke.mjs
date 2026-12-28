@@ -1,15 +1,11 @@
-// Starts the built Windows host control helper and checks its answers. Run by CI on a Windows
-// runner after `cargo build --release`: `node native/host-control-win/smoke.mjs <exe>`.
+// Starts the built Windows host control helper and checks its answers. Run by CI on the
+// Windows VM with the helper built on Linux: `node smoke.mjs <exe>`.
 // It sends no input: nothing on the machine is clicked or typed.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeReadline from "node:readline";
 import * as NodeAssert from "node:assert/strict";
 
 const exe = process.argv[2] ?? "native/host-control-win/target/release/codewrench-host-control.exe";
-// Something with a window to list and capture.
-const notepad = NodeChildProcess.spawn("notepad.exe", [], { detached: true, stdio: "ignore" });
-await new Promise((resolve) => setTimeout(resolve, 2_000));
-
 const helper = NodeChildProcess.spawn(exe, [], { stdio: ["pipe", "pipe", "inherit"] });
 const lines = NodeReadline.createInterface({ input: helper.stdout });
 const waiting = new Map();
@@ -37,6 +33,11 @@ const ok = async (request) => {
   return answer.result;
 };
 
+const editors = async () =>
+  (await ok({ op: "apps" })).apps.filter((app) => app.id === "notepad.exe");
+let before = [];
+let pad;
+
 try {
   NodeAssert.deepEqual(await readyLine, { event: "ready", protocol: 1, os: "windows" });
   const hello = await ok({ op: "hello" });
@@ -47,9 +48,16 @@ try {
     accessibility: true,
     screenRecording: true,
   });
-  const { apps } = await ok({ op: "apps" });
-  console.log("apps:", apps.map((app) => `${app.name} (${app.id})`).join(", "));
-  const pad = apps.find((app) => app.id === "notepad.exe");
+  // Something with a window to list and capture. On Windows 11 this program only starts the real
+  // editor, which has another process and can take a while the first time.
+  before = (await editors()).map((app) => app.pid);
+  NodeChildProcess.spawn("notepad.exe", [], { detached: true, stdio: "ignore" }).unref();
+  for (const begun = Date.now(); !pad && Date.now() - begun < 20_000;) {
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    const listed = await editors();
+    pad =
+      listed.find((app) => !before.includes(app.pid)) ?? (before.length ? listed[0] : undefined);
+  }
   NodeAssert.ok(pad, "notepad is listed");
   const front = await ok({ op: "frontmost" });
   NodeAssert.ok("app" in front && "title" in front);
@@ -91,7 +99,10 @@ try {
   console.log("host-control-win smoke passed");
 } finally {
   helper.kill();
-  NodeChildProcess.spawnSync("taskkill", ["/pid", String(notepad.pid), "/t", "/f"], {
-    stdio: "ignore",
-  });
+  // Left open, it would be in the way of the next job on this computer.
+  if (pad && !before.includes(pad.pid)) {
+    NodeChildProcess.spawnSync("taskkill", ["/pid", String(pad.pid), "/t", "/f"], {
+      stdio: "ignore",
+    });
+  }
 }

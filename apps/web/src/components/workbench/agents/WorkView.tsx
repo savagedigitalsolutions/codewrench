@@ -109,7 +109,7 @@ export function WorkView({
             {groups.length === 0 ? (
               <p data-wb-task-empty="">
                 {agentFilter === null
-                  ? "The Director owns no outcomes yet. Add one above, or tell it what you want from Today."
+                  ? "The Director owns no outcomes yet. Add one above, or choose Assign Work in the Inbox."
                   : "This agent has no work from the Director."}
               </p>
             ) : (
@@ -159,7 +159,7 @@ function NewOutcome({ command }: { command: ReturnType<typeof useDirectorCommand
       }}
     >
       <label htmlFor={`${id}-title`} className="sr-only">
-        New outcome
+        New Outcome
       </label>
       <Input
         id={`${id}-title`}
@@ -170,7 +170,7 @@ function NewOutcome({ command }: { command: ReturnType<typeof useDirectorCommand
       />
       <Button type="submit" size="sm" disabled={saving || title.trim().length === 0}>
         <Plus size={14} aria-hidden />
-        {saving ? "Adding…" : "Add outcome"}
+        {saving ? "Adding…" : "Add Outcome"}
       </Button>
     </form>
   );
@@ -205,7 +205,7 @@ function OutcomeSection({
     <section data-wb-task-section="" data-wb-d2-outcome="" aria-labelledby={`${id}-title`}>
       <div data-wb-d2-outcome-head="">
         <Target size={16} aria-hidden />
-        <h3 id={`${id}-title`}>{initiative ? initiative.title : "Not part of an outcome"}</h3>
+        <h3 id={`${id}-title`}>{initiative ? initiative.title : "Not Part of an Outcome"}</h3>
         <span data-wb-task-count="">
           {group.open} open{group.done > 0 ? ` · ${group.done} done` : ""}
         </span>

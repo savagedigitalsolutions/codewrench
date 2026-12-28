@@ -1,7 +1,7 @@
 import {
   countThreadsByAttentionFilter,
   hiddenAsAutomation,
-  isThreadShelvedAsSettled,
+  isThreadActivelyShelvedAsSettled,
   matchesThreadAttentionFilter,
   normalizeThreadAttentionFilter,
   sortThreadsByAttention,
@@ -9,7 +9,7 @@ import {
   type ThreadAttentionFilter,
 } from "@t3tools/client-runtime/state/thread-attention";
 import { threadIsUnread } from "@t3tools/client-runtime/state/thread-read";
-import { isDirectorWorkerThread } from "@t3tools/contracts";
+import { isDirectorPlannerThread, isDirectorWorkerThread } from "@t3tools/contracts";
 import { scoreTextSearchMatch, tokenizeSearchQuery } from "@t3tools/shared/searchQuery";
 import { threadPullRequestSearchTerms } from "@t3tools/shared/threadPullRequests";
 import {
@@ -35,7 +35,11 @@ import {
   sortPinnedThreadsByOrderKey,
   sortSettledThreads,
 } from "@t3tools/client-runtime/state/thread-sort";
-import type { EnvironmentId, ProjectId } from "@t3tools/contracts";
+import type {
+  EnvironmentId,
+  OrchestrationV2SettledCountsByProject,
+  ProjectId,
+} from "@t3tools/contracts";
 import type { SidebarThreadOrder } from "@t3tools/contracts/settings";
 
 import type { ThreadListProvider } from "../../state/thread-list-environments";
@@ -233,8 +237,7 @@ function isListThreadShelvedAsSettled(thread: EnvironmentThreadShell, hasQueuedM
   return (
     !hasQueuedMessages &&
     !threadRuntimeIsActive(thread.runtime) &&
-    thread.latestRun?.status !== "running" &&
-    isThreadShelvedAsSettled(thread)
+    isThreadActivelyShelvedAsSettled(thread)
   );
 }
 
@@ -258,6 +261,7 @@ export function getThreadListV2OrderedSection(input: {
   const threads = input.threads.filter((thread) => {
     if (
       isDirectorWorkerThread(thread.id) ||
+      isDirectorPlannerThread(thread.id) ||
       thread.archivedAt !== null ||
       thread.deletedAt !== null ||
       thread.lineage.relationshipToParent === "subagent"
@@ -550,8 +554,13 @@ export function buildThreadListV2ListItems(input: {
       onto both shelf headers so the disabled state reaches recycled cells. */
   readonly shelfPreferencesLoading?: boolean;
   /** Settled threads are loaded on request and have not been asked for yet: the
-      shelf shows collapsed, without a count, so opening it can load them. */
+      shelf shows collapsed, using `unloadedSettledCount` when reported by the
+      server (or hiding when zero), and falls back to no count on older servers. */
   readonly settledNotLoaded?: boolean;
+  /** Number of settled threads omitted by `unsettledOnly: true` within the
+      active environment/project/automation scope, or `null`/`undefined` when an
+      in-scope server did not report `settledCountsByProject`. */
+  readonly unloadedSettledCount?: number | null;
 }): ThreadListV2ListItem[] {
   const threadItems = input.items.map((item): ThreadListV2ListItem => {
     const snoozeWakeLabelText =
@@ -613,23 +622,45 @@ export function buildThreadListV2ListItems(input: {
     });
     result.push(...threadItems.slice(snoozedShelfHeaderIndex, snoozedEnd));
   }
+  const unloadedSettledCount = input.unloadedSettledCount;
   if (input.settledNotLoaded === true) {
-    result.push({
-      type: "v2-settled-shelf",
-      key: "v2-settled-shelf",
-      count: null,
-      expanded: false,
-      disabled: shelfDisabled,
-    });
-  } else if (settledShelfHeaderIndex !== null && settledCount > 0) {
-    result.push({
-      type: "v2-settled-shelf",
-      key: "v2-settled-shelf",
-      count: settledCount,
-      expanded: input.settledShelfExpanded !== false,
-      disabled: shelfDisabled,
-    });
-    result.push(...threadItems.slice(settledShelfHeaderIndex));
+    if (unloadedSettledCount === undefined || unloadedSettledCount === null) {
+      result.push({
+        type: "v2-settled-shelf",
+        key: "v2-settled-shelf",
+        count: settledCount > 0 ? settledCount : null,
+        expanded: false,
+        disabled: shelfDisabled,
+      });
+    } else {
+      const totalSettledCount = settledCount + unloadedSettledCount;
+      if (totalSettledCount > 0) {
+        result.push({
+          type: "v2-settled-shelf",
+          key: "v2-settled-shelf",
+          count: totalSettledCount,
+          expanded: false,
+          disabled: shelfDisabled,
+        });
+      }
+    }
+  } else {
+    const totalSettledCount = settledCount + (unloadedSettledCount ?? 0);
+    if (
+      (settledShelfHeaderIndex !== null || (unloadedSettledCount ?? 0) > 0) &&
+      totalSettledCount > 0
+    ) {
+      result.push({
+        type: "v2-settled-shelf",
+        key: "v2-settled-shelf",
+        count: totalSettledCount,
+        expanded: input.settledShelfExpanded !== false,
+        disabled: shelfDisabled,
+      });
+      if (settledShelfHeaderIndex !== null) {
+        result.push(...threadItems.slice(settledShelfHeaderIndex));
+      }
+    }
   }
   // Hairlines depend on the final neighbour, so they are stamped after the
   // splice: a recycled cell only re-renders when its divider actually flips.
@@ -648,6 +679,86 @@ export function buildThreadListV2ListItems(input: {
  * How many threads each filter would show in the current environment and project scope.
  * Helper and Director worker threads never appear in the list, so they are not counted.
  */
+/**
+ * Aggregates server-reported omitted settled counts across the active
+ * environment, project, and automation scope. Returns `null` when any in-scope
+ * settlement-capable loaded environment did not report `settledCountsByProject`
+ * (older server), so callers can keep the fallback Settled shelf reachable.
+ */
+export function resolveUnloadedSettledCount(input: {
+  readonly settledCountsByEnvironment: ReadonlyMap<
+    EnvironmentId,
+    OrchestrationV2SettledCountsByProject | null
+  >;
+  readonly settlementEnvironmentIds?: ReadonlySet<EnvironmentId>;
+  readonly knownConfigEnvironmentIds?: ReadonlySet<EnvironmentId>;
+  readonly environmentId: EnvironmentId | null;
+  readonly projectRefs: ReadonlyArray<{
+    readonly environmentId: EnvironmentId;
+    readonly projectId: ProjectId;
+  }> | null;
+  readonly sessionFilter?: SessionFilter;
+  readonly hideAutomation?: boolean;
+}): number | null {
+  const sessionFilter = input.sessionFilter ?? "all";
+  if (sessionFilter !== "all" && sessionFilter !== "automation") {
+    return 0;
+  }
+  let projectIdsByEnvironment: Map<EnvironmentId, Set<ProjectId>> | null = null;
+  if (input.projectRefs !== null) {
+    projectIdsByEnvironment = new Map();
+    for (const ref of input.projectRefs) {
+      if (input.environmentId !== null && ref.environmentId !== input.environmentId) {
+        continue;
+      }
+      let projectIds = projectIdsByEnvironment.get(ref.environmentId);
+      if (projectIds === undefined) {
+        projectIds = new Set();
+        projectIdsByEnvironment.set(ref.environmentId, projectIds);
+      }
+      projectIds.add(ref.projectId);
+    }
+  }
+  let total = 0;
+  for (const [environmentId, countsByProject] of input.settledCountsByEnvironment) {
+    if (input.environmentId !== null && environmentId !== input.environmentId) {
+      continue;
+    }
+    if (projectIdsByEnvironment !== null && !projectIdsByEnvironment.has(environmentId)) {
+      continue;
+    }
+    if (countsByProject === null) {
+      const configLoaded = input.knownConfigEnvironmentIds?.has(environmentId) === true;
+      const supportsSettlement = input.settlementEnvironmentIds?.has(environmentId) === true;
+      if (configLoaded && !supportsSettlement) {
+        continue;
+      }
+      return null;
+    }
+    if (
+      input.knownConfigEnvironmentIds?.has(environmentId) === true &&
+      input.settlementEnvironmentIds !== undefined &&
+      !input.settlementEnvironmentIds.has(environmentId)
+    ) {
+      continue;
+    }
+    const scopedProjectIds = projectIdsByEnvironment?.get(environmentId) ?? null;
+    for (const [projectId, counts] of Object.entries(countsByProject)) {
+      if (scopedProjectIds !== null && !scopedProjectIds.has(projectId as ProjectId)) {
+        continue;
+      }
+      if (sessionFilter === "automation") {
+        total += counts.automation;
+      } else if (input.hideAutomation === true) {
+        total += Math.max(0, counts.total - counts.automation);
+      } else {
+        total += counts.total;
+      }
+    }
+  }
+  return total;
+}
+
 export function countThreadListV2Filters(input: {
   readonly threads: ReadonlyArray<EnvironmentThreadShell>;
   readonly environmentId: EnvironmentId | null;
@@ -657,14 +768,21 @@ export function countThreadListV2Filters(input: {
   }> | null;
   readonly now: number;
   readonly hideAutomation?: boolean;
+  readonly settledCountsByEnvironment?: ReadonlyMap<
+    EnvironmentId,
+    OrchestrationV2SettledCountsByProject | null
+  >;
+  readonly settlementEnvironmentIds?: ReadonlySet<EnvironmentId>;
+  readonly knownConfigEnvironmentIds?: ReadonlySet<EnvironmentId>;
 }): Record<ThreadAttentionFilter, number> {
   const projectKeys = input.projectRefs
     ? new Set(input.projectRefs.map((ref) => `${ref.environmentId}:${ref.projectId}`))
     : null;
-  return countThreadsByAttentionFilter(
+  const counts = countThreadsByAttentionFilter(
     input.threads.filter(
       (thread) =>
         !isDirectorWorkerThread(thread.id) &&
+        !isDirectorPlannerThread(thread.id) &&
         thread.lineage.relationshipToParent !== "subagent" &&
         (input.environmentId === null || thread.environmentId === input.environmentId) &&
         (projectKeys === null || projectKeys.has(`${thread.environmentId}:${thread.projectId}`)),
@@ -672,6 +790,39 @@ export function countThreadListV2Filters(input: {
     input.now,
     input.hideAutomation ?? false,
   );
+  if (input.settledCountsByEnvironment !== undefined) {
+    const unloadedVisible = resolveUnloadedSettledCount({
+      settledCountsByEnvironment: input.settledCountsByEnvironment,
+      ...(input.settlementEnvironmentIds !== undefined
+        ? { settlementEnvironmentIds: input.settlementEnvironmentIds }
+        : {}),
+      ...(input.knownConfigEnvironmentIds !== undefined
+        ? { knownConfigEnvironmentIds: input.knownConfigEnvironmentIds }
+        : {}),
+      environmentId: input.environmentId,
+      projectRefs: input.projectRefs,
+      sessionFilter: "all",
+      ...(input.hideAutomation !== undefined ? { hideAutomation: input.hideAutomation } : {}),
+    });
+    const unloadedAutomation = resolveUnloadedSettledCount({
+      settledCountsByEnvironment: input.settledCountsByEnvironment,
+      ...(input.settlementEnvironmentIds !== undefined
+        ? { settlementEnvironmentIds: input.settlementEnvironmentIds }
+        : {}),
+      ...(input.knownConfigEnvironmentIds !== undefined
+        ? { knownConfigEnvironmentIds: input.knownConfigEnvironmentIds }
+        : {}),
+      environmentId: input.environmentId,
+      projectRefs: input.projectRefs,
+      sessionFilter: "automation",
+    });
+    if (unloadedVisible !== null && unloadedAutomation !== null) {
+      counts.all += unloadedVisible;
+      counts.done += unloadedVisible;
+      counts.automation += unloadedAutomation;
+    }
+  }
+  return counts;
 }
 
 /** Snoozed threads in wake order, soonest first. */
@@ -767,15 +918,23 @@ export function buildThreadListV2Items(input: {
   const snoozed: EnvironmentThreadShell[] = [];
   let nextSnoozeWakeAt: string | null = null;
   for (const thread of input.threads) {
-    if (isDirectorWorkerThread(thread.id)) continue;
+    if (isDirectorWorkerThread(thread.id) || isDirectorPlannerThread(thread.id)) continue;
     if (
       thread.archivedAt !== null ||
       thread.deletedAt !== null ||
       thread.lineage.relationshipToParent === "subagent"
     )
       continue;
-    if (!flatList && !matchesSessionFilter(thread, input.sessionFilter ?? "all")) continue;
-    if (hideAutomation && hiddenAsAutomation(thread)) continue;
+    const hasQueuedForThread = input.queuedThreadKeys?.has(threadKeyOf(thread)) === true;
+    const threadForAttention = hasQueuedForThread ? { ...thread, hasQueuedMessages: true } : thread;
+    if (!flatList && !matchesSessionFilter(threadForAttention, input.sessionFilter ?? "all"))
+      continue;
+    if (
+      hideAutomation &&
+      threadKeyOf(thread) !== (input.selectedThreadKey ?? null) &&
+      hiddenAsAutomation(threadForAttention)
+    )
+      continue;
     // The server stamps settledOverride for the tail.
     if (input.environmentId !== null && thread.environmentId !== input.environmentId) continue;
     if (projectKeys !== null && !projectKeys.has(`${thread.environmentId}:${thread.projectId}`)) {
@@ -845,11 +1004,15 @@ export function buildThreadListV2Items(input: {
       : [...pinned, ...active, ...settled, ...snoozed];
     const snoozedKeys = new Set(snoozed.map(threadKeyOf));
     const matching = flatThreads
-      .map((thread) =>
-        input.queuedThreadKeys?.has(`${thread.environmentId}:${thread.id}`)
+      .map((thread) => {
+        const supportsSnooze = input.snoozeEnvironmentIds?.has(thread.environmentId) ?? true;
+        const withQueued = input.queuedThreadKeys?.has(`${thread.environmentId}:${thread.id}`)
           ? { ...thread, hasQueuedMessages: true }
-          : thread,
-      )
+          : thread;
+        return !supportsSnooze && withQueued.snoozedUntil != null
+          ? { ...withQueued, snoozedUntil: null, snoozedAt: null }
+          : withQueued;
+      })
       // A search in All finds snoozed threads too; the All filter itself leaves them out.
       .filter(
         (thread) =>
@@ -936,7 +1099,11 @@ export function buildThreadListV2Items(input: {
       hiddenSettledCount: orderedSettled.length - expandedSettled.length,
       snoozedCount: snoozed.length,
       snoozedShelfHeaderIndex,
-      settledCount: groupSettled ? orderedSettled.length : settled.length,
+      settledCount: groupSettled
+        ? orderedSettled.length
+        : settled.filter((thread) =>
+            matchesThreadAttentionFilter(thread, attentionFilter, Date.parse(now)),
+          ).length,
       settledShelfHeaderIndex,
       nextSnoozeWakeAt,
     };

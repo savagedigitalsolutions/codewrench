@@ -75,6 +75,28 @@ it.layer(TestLayer)("LegacyV1ThreadImporter", (it) => {
     }),
   );
 
+  it.effect("skips SQL on a reconnect burst after an empty background scan", () =>
+    Effect.gen(function* () {
+      const importer = yield* LegacyV1ThreadImporter.LegacyV1ThreadImporter;
+      const reads = Array.from({ length: 20 }, (_, index) =>
+        importer.ensureTranscript(ThreadId.make(`thread:native-${index}`)),
+      );
+      yield* importer.importPendingTranscripts;
+      let executions = 0;
+      const tracer = Tracer.make({
+        span(options) {
+          if (options.name === "sql.execute") executions++;
+          return new Tracer.NativeSpan(options);
+        },
+      });
+      const results = yield* Effect.all(reads, { concurrency: "unbounded" }).pipe(
+        Effect.withTracer(tracer),
+      );
+      assert.lengthOf(results, 20);
+      assert.equal(executions, 0);
+    }),
+  );
+
   it.effect("imports lightweight shells, hydrates transcripts, and remains idempotent", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
@@ -83,6 +105,9 @@ it.layer(TestLayer)("LegacyV1ThreadImporter", (it) => {
       const projections = yield* ProjectionStore.ProjectionStoreV2;
       const eventSink = yield* EventSink.EventSinkV2;
       const threadId = ThreadId.make("thread:legacy-import");
+      // A later shell import must invalidate even a previously constructed read.
+      yield* importer.importPendingTranscripts;
+      const hydrate = importer.ensureTranscript(threadId);
 
       yield* sql`
         INSERT INTO projection_projects (
@@ -304,7 +329,7 @@ it.layer(TestLayer)("LegacyV1ThreadImporter", (it) => {
         ],
       });
 
-      const transcriptImport = yield* importer.ensureTranscript(threadId);
+      const transcriptImport = yield* hydrate;
       assert.equal(yield* importer.pendingThreadCount, 0);
       assert.deepStrictEqual(transcriptImport, {
         importedThreadCount: 1,

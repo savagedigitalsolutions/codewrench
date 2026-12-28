@@ -233,3 +233,121 @@ it.effect.each(
       ),
     ),
 );
+
+it.effect(
+  "refreshToken forces renewal before expiresAt and writes the renewed token while honoring earliestRefreshAt",
+  () =>
+    Effect.gen(function* () {
+      const instanceId = ProviderInstanceId.make("codex");
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const sharedHome = yield* fs.makeTempDirectoryScoped({ prefix: "codex-refresh-home-" });
+      const data = new Map<string, Uint8Array>();
+      const secrets = ServerSecretStore.ServerSecretStore.of({
+        get: (key) => Effect.sync(() => Option.fromUndefinedOr(data.get(key))),
+        set: (key, value) =>
+          Effect.sync(() => {
+            data.set(key, value);
+          }),
+        remove: (key) =>
+          Effect.sync(() => {
+            data.delete(key);
+          }),
+        create: () => Effect.die("unused"),
+        getOrCreateRandom: () => Effect.die("unused"),
+      });
+      const executable = {
+        executablePath: "/isolated/tools/codex/0.156.1/bin/codex",
+        managedVersionDirectory: "/isolated/tools/codex/0.156.1",
+        source: "managed" as const,
+        version: "0.156.1",
+      };
+      const installerLayer = Layer.mock(CodexInstallation.CodexInstallation)({
+        managedDirectory: "/isolated/tools/codex",
+        resolve: () => Effect.succeed(executable),
+        acquire: () => Effect.succeed(executable),
+      });
+      let tokenCalls = 0;
+      yield* Effect.gen(function* () {
+        const now = yield* Clock.currentTimeMillis;
+        const store = yield* ProviderCredentialStore.make("codex-chatgpt", instanceId);
+        const json = yield* encodeJson({
+          clientId: "oaiapp_test",
+          accessToken: "pre-upgrade-revoked-token",
+          refreshToken: "dummy-refresh-1",
+          expiresAt: now + 3_600_000,
+          earliestRefreshAt: null,
+          scopes: ["chatgpt.tokens.use.direct"],
+          subject: "test-user",
+          email: null,
+        });
+        yield* store.set(new TextEncoder().encode(json));
+        const runtime = yield* makeCodexManagedRuntime({
+          instanceId,
+          enabled: true,
+          config: decodeSettings({ setupMode: "managed", homePath: sharedHome }),
+          environment: { PATH: "/usr/bin" },
+        });
+        const refreshed = yield* runtime.refreshToken;
+        assert.strictEqual(tokenCalls, 1);
+        assert.strictEqual(refreshed.accessToken, "post-upgrade-fresh-token");
+        assert.strictEqual(
+          yield* fs.readFileString(path.join(sharedHome, ".codewrench-access-token")),
+          "post-upgrade-fresh-token",
+        );
+
+        // When OpenAI returned an earliest_refresh_at in the future, forceRefresh respects it
+        // rather than hammering the token endpoint before the server allows renewal.
+        const second = yield* runtime.refreshToken;
+        assert.strictEqual(tokenCalls, 1);
+        assert.strictEqual(second.accessToken, "post-upgrade-fresh-token");
+      }).pipe(
+        Effect.provideService(ServerSecretStore.ServerSecretStore, secrets),
+        Effect.provideService(ServerEnvironment.ServerEnvironmentIdentity, {
+          getEnvironmentId: Effect.succeed(
+            EnvironmentId.make("00000000-0000-4000-8000-000000000001"),
+          ),
+        }),
+        Effect.provide(installerLayer),
+        Effect.provideService(
+          HttpClient.HttpClient,
+          HttpClient.make((request) =>
+            Effect.gen(function* () {
+              const currentNow = yield* Clock.currentTimeMillis;
+              if (request.url.endsWith("/oauth/token")) {
+                tokenCalls++;
+                return HttpClientResponse.fromWeb(
+                  request,
+                  Response.json({
+                    access_token: "post-upgrade-fresh-token",
+                    refresh_token: "dummy-refresh-2",
+                    token_type: "bearer",
+                    expires_in: 3600,
+                    scope: "chatgpt.tokens.use.direct",
+                    earliest_refresh_at: Math.floor(currentNow / 1000) + 600,
+                  }),
+                );
+              }
+              return HttpClientResponse.fromWeb(
+                request,
+                Response.json({
+                  issuer: "https://auth.openai.com",
+                  authorization_endpoint: "https://auth.openai.com/api/accounts/authorize",
+                  token_endpoint: "https://auth.openai.com/api/accounts/oauth/token",
+                  jwks_uri: "https://auth.openai.com/jwks",
+                  revocation_endpoint: "https://auth.openai.com/revoke",
+                }),
+              );
+            }),
+          ),
+        ),
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), {
+          prefix: "t3-managed-runtime-refresh-",
+        }).pipe(Layer.provideMerge(NodeServices.layer)),
+      ),
+    ),
+);

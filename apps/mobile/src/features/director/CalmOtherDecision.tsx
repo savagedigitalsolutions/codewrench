@@ -40,6 +40,7 @@ import { browserTabController } from "../browser/browserControllers";
 import { browserStore, browserTabKey } from "../browser/browserStore";
 import { TaskCard } from "../tasks/TaskCard";
 import { accessAmount } from "../tasks/tasks.logic";
+import type { DecisionSession } from "./CalmBoardRow";
 import { CalmButton, CalmRow } from "./CalmRow";
 import { ageWords } from "./director.logic";
 import { useDirectorCommand, type useDirectorDeviceState } from "./useDirector";
@@ -50,6 +51,7 @@ export type { OtherDecisionSource } from "@t3tools/shared/calmInbox";
 interface Props {
   source: OtherDecisionSource;
   environmentId: EnvironmentId;
+  session?: DecisionSession | undefined;
   agents: ReadonlyMap<string, WorkspaceAgent>;
   nowMs: number;
   device: ReturnType<typeof useDirectorDeviceState>;
@@ -79,6 +81,49 @@ type Access =
       tabId: string | null;
       computer: boolean;
     };
+
+interface ExternalDraft {
+  readonly answer: string;
+  readonly thisClientOnly: boolean;
+}
+
+function spendDraftKey(environmentId: EnvironmentId, accessId: string): string {
+  return JSON.stringify([environmentId, "spend", accessId]);
+}
+
+function externalDraftKey(environmentId: EnvironmentId, questionId: string): string {
+  return JSON.stringify([environmentId, "externalInbox", questionId]);
+}
+
+function readExternalDraft(raw: string | undefined): ExternalDraft {
+  if (!raw) return { answer: "", thisClientOnly: false };
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === "object") {
+      const record = parsed as { answer?: unknown; thisClientOnly?: unknown };
+      return {
+        answer: typeof record.answer === "string" ? record.answer : "",
+        thisClientOnly: record.thisClientOnly === true,
+      };
+    }
+  } catch {
+    return { answer: raw, thisClientOnly: false };
+  }
+  return { answer: "", thisClientOnly: false };
+}
+
+function writeExternalDraft(
+  session: DecisionSession | undefined,
+  key: string,
+  draft: ExternalDraft,
+) {
+  if (!session) return;
+  if (draft.answer || draft.thisClientOnly) {
+    session.drafts.set(key, JSON.stringify(draft));
+  } else {
+    session.drafts.delete(key);
+  }
+}
 
 function spendAmount(amount: string, currency: string) {
   try {
@@ -288,6 +333,7 @@ export function CalmOtherDecision(props: Props) {
 function Decision({
   source,
   environmentId,
+  session,
   agents,
   device,
   nowMs,
@@ -313,13 +359,20 @@ function Decision({
     reportFailure: false,
   });
   const dismissInput = useAtomCommand(threadEnvironment.dismissUserInput, { reportFailure: false });
-  const run = async (send: () => Promise<{ _tag: string }>, label: string) => {
+  const externalCommand = useDirectorCommand(environmentId);
+  const run = async (
+    send: () => Promise<{ _tag: string }>,
+    label: string,
+    onSuccess?: () => void,
+  ) => {
     if (sending.current || result) return;
     sending.current = true;
     setBusy(true);
     try {
-      if ((await send())._tag === "Success") setResult(label);
-      else
+      if ((await send())._tag === "Success") {
+        onSuccess?.();
+        setResult(label);
+      } else
         Alert.alert(
           "Could not save your answer.",
           "The request may have been answered on another device.",
@@ -330,7 +383,15 @@ function Decision({
     }
   };
   const sendAnswer = (input: AgentApprovalAnswerInput, label: string) =>
-    run(() => answer({ environmentId, input }), label);
+    run(
+      () => answer({ environmentId, input }),
+      label,
+      () => {
+        if (input._tag === "spend") {
+          session?.drafts.delete(spendDraftKey(environmentId, input.id));
+        }
+      },
+    );
   function close() {
     if (access) {
       if (access.kind === "sign_in")
@@ -449,9 +510,11 @@ function Decision({
           <View className="gap-2">
             {access && !result ? (
               <AccessControls
+                key={`${environmentId}:${access.kind}:${access.id}`}
                 access={access}
                 title={copy.title}
                 environmentId={environmentId}
+                session={session}
                 threadId={threadId ?? null}
                 busy={busy}
                 send={sendAnswer}
@@ -486,9 +549,13 @@ function Decision({
             )}
             {source.kind === "externalInbox" && !result && (
               <MobileExternalAnswerControls
+                key={`${environmentId}:${source.question.id}`}
                 environmentId={environmentId}
+                command={externalCommand}
+                session={session}
                 question={source.question}
                 onAnswered={(thisClientOnly, sharedAnswerSaved) => {
+                  session?.drafts.delete(externalDraftKey(environmentId, source.question.id));
                   setResult(
                     thisClientOnly
                       ? "Answered for This Client"
@@ -499,6 +566,7 @@ function Decision({
                   dismiss();
                 }}
                 onDismissed={() => {
+                  session?.drafts.delete(externalDraftKey(environmentId, source.question.id));
                   setResult("No Reply Needed");
                   dismiss();
                 }}
@@ -539,6 +607,7 @@ function AccessControls({
   access,
   title,
   environmentId,
+  session,
   threadId,
   busy,
   send,
@@ -550,6 +619,7 @@ function AccessControls({
   access: Access;
   title: string;
   environmentId: EnvironmentId;
+  session?: DecisionSession | undefined;
   threadId: string | null;
   busy: boolean;
   send: (input: AgentApprovalAnswerInput, label: string) => Promise<void>;
@@ -558,8 +628,9 @@ function AccessControls({
   nowMs: number;
   otherThreads: number;
 }) {
-  const [note, setNote] = useState("");
-  const [noting, setNoting] = useState(false);
+  const draftKey = access.kind === "spend" ? spendDraftKey(environmentId, access.id) : null;
+  const [note, setNote] = useState(() => (draftKey ? (session?.drafts.get(draftKey) ?? "") : ""));
+  const [noting, setNoting] = useState(() => Boolean(draftKey && session?.drafts.get(draftKey)));
   const navigation = useNavigation();
   const expired = expiresAt !== null && Date.parse(expiresAt) <= nowMs;
   const disabled = busy || expired;
@@ -693,7 +764,12 @@ function AccessControls({
           placeholder="Optional note"
           placeholderTextColorClassName="accent-placeholder"
           value={note}
-          onChangeText={setNote}
+          onChangeText={(next) => {
+            setNote(next);
+            if (!draftKey) return;
+            if (next) session?.drafts.set(draftKey, next);
+            else session?.drafts.delete(draftKey);
+          }}
           maxLength={SPEND_NOTE_MAX}
           editable={!busy}
           multiline
@@ -710,16 +786,20 @@ function AccessControls({
 
 function MobileExternalAnswerControls(props: {
   environmentId: EnvironmentId;
+  command: ReturnType<typeof useDirectorCommand>;
+  session?: DecisionSession | undefined;
   question: Extract<OtherDecisionSource, { kind: "externalInbox" }>["question"];
   onAnswered: (thisClientOnly: boolean, sharedAnswerSaved: boolean | null) => void;
   onDismissed: () => void;
   onOpenPortal: () => void;
 }) {
-  const { question } = props;
-  const command = useDirectorCommand(props.environmentId);
-  const [answer, setAnswer] = useState("");
+  const { command, question } = props;
+  const draftKey = externalDraftKey(props.environmentId, question.id);
+  const initialDraft = readExternalDraft(props.session?.drafts.get(draftKey));
+  const draftRef = useRef<ExternalDraft>(initialDraft);
+  const [answer, setAnswer] = useState(initialDraft.answer);
   // Answers teach Team Inbox for future clients unless Owner keeps one to this client, as in the portal.
-  const [thisClientOnly, setThisClientOnly] = useState(false);
+  const [thisClientOnly, setThisClientOnly] = useState(initialDraft.thisClientOnly);
   const [confirmingDismiss, setConfirmingDismiss] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   // Read once: the label says when the reply went out, not a clock that keeps ticking.
@@ -730,6 +810,17 @@ function MobileExternalAnswerControls(props: {
     renderedAtMs,
   );
   const earlierCount = question.collapsedQuestionIds?.length ?? 0;
+
+  const updateDraft = (patch: Partial<ExternalDraft>) => {
+    const next: ExternalDraft = {
+      answer: patch.answer ?? draftRef.current.answer,
+      thisClientOnly: patch.thisClientOnly ?? draftRef.current.thisClientOnly,
+    };
+    draftRef.current = next;
+    if (patch.answer !== undefined) setAnswer(next.answer);
+    if (patch.thisClientOnly !== undefined) setThisClientOnly(next.thisClientOnly);
+    writeExternalDraft(props.session, draftKey, next);
+  };
 
   const answerKey = `externalInbox:${question.id}`;
   const dismissKey = `externalInbox:dismiss:${question.id}`;
@@ -915,9 +1006,8 @@ function MobileExternalAnswerControls(props: {
                 label="Use Draft"
                 disabled={pending || trimmed.length > 0}
                 onPress={() => {
-                  setAnswer(question.proposedReply ?? "");
                   // Team Inbox's draft is written to this client, not a rule for future clients.
-                  setThisClientOnly(true);
+                  updateDraft({ answer: question.proposedReply ?? "", thisClientOnly: true });
                   setConfirmingDismiss(false);
                 }}
               />
@@ -945,7 +1035,7 @@ function MobileExternalAnswerControls(props: {
         accessibilityLabel="Answer for Team Inbox"
         value={answer}
         onChangeText={(next) => {
-          setAnswer(next);
+          updateDraft({ answer: next });
           setConfirmingDismiss(false);
         }}
         placeholder="Tell Team Inbox how to answer (or add an optional note before choosing No Reply Needed)…"
@@ -958,7 +1048,7 @@ function MobileExternalAnswerControls(props: {
         <CalmButton
           label={thisClientOnly ? "This Client Only" : "Remember for Future Clients"}
           disabled={pending}
-          onPress={() => setThisClientOnly((prev) => !prev)}
+          onPress={() => updateDraft({ thisClientOnly: !draftRef.current.thisClientOnly })}
         />
         <Text className="text-xs text-foreground-muted">
           {externalAnswerScopeHint(thisClientOnly)} Tap to switch.

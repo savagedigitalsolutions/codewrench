@@ -9,8 +9,15 @@
  */
 import * as NodeCrypto from "node:crypto";
 
-import type { DirectorPriority, ProjectId } from "@t3tools/contracts";
+import type {
+  DirectorBoard,
+  DirectorPriority,
+  OrchestrationV2ThreadShell,
+  ProjectId,
+} from "@t3tools/contracts";
 
+import { canStart, type StartFacts, workCategory } from "./BackgroundAllocation.ts";
+import { isClaudeOnlyLane } from "./ClaudeOnlyLanes.ts";
 import { iso } from "./DirectorDecide.ts";
 import type { ScoutFinding, ScoutScan, ScoutSource } from "./ScoutReconcile.ts";
 import { clipLine as clip, providerCard } from "./ScoutProviderCard.ts";
@@ -27,11 +34,29 @@ const ok = (
 // ---------------------------------------------------------------------------------------------
 // Conversations that stopped mid-task
 
+/** Canonical IDs survive detached workers and archived or missing agent records. */
+export const isPrivateScoutThread = (
+  id: string | null | undefined,
+  privateGoal: (id: string) => boolean = isClaudeOnlyLane,
+) => {
+  if (!id) return false;
+  if (id.startsWith("agent:")) return isClaudeOnlyLane(id.slice("agent:".length));
+  if (id.startsWith("director-planner:")) {
+    const owner = id.slice("director-planner:".length);
+    for (let end = owner.indexOf(":"); end !== -1; end = owner.indexOf(":", end + 1))
+      if (isClaudeOnlyLane(owner.slice(0, end))) return true;
+    return isClaudeOnlyLane(owner);
+  }
+  const wake = /^director-worker:wake:agent-goal:(.+):[0-9]+:(?:manual|scheduled)$/.exec(id);
+  return wake !== null && privateGoal(wake[1]!);
+};
+
 export interface ScoutThreadView {
   readonly id: string;
   readonly projectId: ProjectId;
   readonly title: string;
   readonly createdBy: "user" | "agent" | "system";
+  readonly lineage?: OrchestrationV2ThreadShell["lineage"];
   readonly subagent: boolean;
   readonly directorWorker: boolean;
   /** Archived, deleted, settled or snoozed: put away by someone. */
@@ -75,6 +100,7 @@ export const stoppedThreadFindings = (
 ): ScoutScan => {
   const findings: ScoutFinding[] = [];
   for (const thread of threads) {
+    if (isPrivateScoutThread(thread.id)) continue;
     if (thread.createdBy === "user" || thread.subagent || thread.directorWorker) continue;
     if (thread.putAway || thread.activeRun || thread.autoResumes) continue;
     if (thread.status !== "failed" && thread.status !== "interrupted" && !thread.stoppedByRestart)
@@ -103,6 +129,7 @@ export const stoppedThreadFindings = (
       acceptance: [{ kind: "source_cleared", target: key }],
       priority: "normal",
       expectedMinutes: 30,
+      jobKind: "build",
       projectId: thread.projectId,
     });
   }
@@ -120,6 +147,7 @@ export const failureSpikeFindings = (
 ): ScoutScan => {
   const byClass = new Map<string, ScoutThreadView[]>();
   for (const thread of threads) {
+    if (isPrivateScoutThread(thread.id)) continue;
     if (thread.status !== "failed" || thread.latestRunCompletedAt === null) continue;
     if (now - thread.latestRunCompletedAt > HOUR) continue;
     const failureClass = thread.lastErrorClass ?? "unknown";
@@ -152,6 +180,7 @@ export const failureSpikeFindings = (
       acceptance: [{ kind: "source_cleared", target: key }],
       priority: "high",
       expectedMinutes: 30,
+      jobKind: "build",
     });
   }
   return ok("health", "health:failure-spike", findings);
@@ -254,7 +283,8 @@ export const pullRequestFindings = (
       ].join("\n"),
       acceptance: [{ kind: "pr_merged", target: pr.url }],
       priority: problem === "ready" ? "normal" : "low",
-      expectedMinutes: problem === "ready" ? 20 : 45,
+      expectedMinutes: problem === "ready" ? 30 : 45,
+      jobKind: "build",
       projectId: pr.threads[0]?.projectId ?? null,
     });
   }
@@ -424,6 +454,7 @@ export const agentStateFindings = (
       acceptance: [{ kind: "source_cleared", target: key }],
       priority: "low",
       expectedMinutes: 30,
+      jobKind: "build",
     });
   }
   return ok("threads", "threads:agent-state", findings);
@@ -460,6 +491,7 @@ export interface ScoutScheduleView {
   readonly lastRunError: string | null;
   readonly projectId: ProjectId | null;
   readonly threadId: string | null;
+  readonly runThreadId?: string | null | undefined;
 }
 
 /** The morning brief and goal check-ins are reported by their own features. */
@@ -470,6 +502,7 @@ export const scheduleFindings = (tasks: ReadonlyArray<ScoutScheduleView>): Scout
   const findings: ScoutFinding[] = [];
   for (const task of tasks) {
     if (!task.enabled || isOwnFeatureTask(task.id)) continue;
+    if (isPrivateScoutThread(task.threadId) || isPrivateScoutThread(task.runThreadId)) continue;
     if (task.lastRunStatus !== "failed" && task.lastRunStatus !== "blocked") continue;
     const key = `schedule:${task.id}`;
     findings.push({
@@ -494,6 +527,7 @@ export const scheduleFindings = (tasks: ReadonlyArray<ScoutScheduleView>): Scout
       acceptance: [{ kind: "source_cleared", target: key }],
       priority: "normal",
       expectedMinutes: 30,
+      jobKind: "build",
       projectId: task.projectId,
     });
   }
@@ -506,12 +540,14 @@ export interface ScoutProviderView {
   readonly status: string;
   readonly authStatus: string;
   readonly message: string | null;
+  /** False when excluded from Auto-Pilot and referenced by no active agent. */
+  readonly inUse?: boolean;
 }
 
 export const providerFindings = (providers: ReadonlyArray<ScoutProviderView>): ScoutScan => {
   const findings: ScoutFinding[] = [];
   for (const provider of providers) {
-    if (!provider.enabled) continue;
+    if (!provider.enabled || provider.inUse === false) continue;
     const signedOut = provider.authStatus === "unauthenticated";
     if (provider.status !== "error" && !signedOut) continue;
     const key = `provider:${provider.instanceId}`;
@@ -523,7 +559,8 @@ export const providerFindings = (providers: ReadonlyArray<ScoutProviderView>): S
       ...providerCard({ instanceId: provider.instanceId, signedOut, message: provider.message }),
       acceptance: [{ kind: "source_cleared", target: key }],
       priority: "urgent",
-      expectedMinutes: 20,
+      expectedMinutes: 30,
+      jobKind: "build",
     });
   }
   return ok("health", "health:providers", findings);
@@ -544,7 +581,7 @@ export interface ScoutProbeLine {
   readonly priority?: DirectorPriority;
   /** Leads: who is waiting, for the title. */
   readonly name?: string;
-  /** Leads: where the conversation is, for the worker. */
+  /** Reference link for the worker (never used as an HTTP acceptance gate). */
   readonly link?: string;
   /** Leads: opt into a second independent LLM review item (high-stakes disputes/complaints). */
   readonly review?: boolean;
@@ -591,9 +628,23 @@ export const parseProbeOutput = (stdout: string): ReadonlyArray<ScoutProbeLine> 
   return lines;
 };
 
+const isGitHubUrl = (value: string): boolean => {
+  try {
+    const hostname = new URL(value).hostname.toLowerCase();
+    return hostname === "github.com" || hostname.endsWith(".github.com");
+  } catch {
+    return false;
+  }
+};
+
 /** A health probe's problem: fix it and prove it. */
 export const healthProbeFinding = (probe: string, line: ScoutProbeLine): ScoutFinding => {
   const key = `probe:${probe}:${line.id}`;
+  const gitHubUrl = line.url !== undefined && isGitHubUrl(line.url) ? line.url : undefined;
+  const referenceLinks = [
+    ...(line.link !== undefined ? [line.link] : []),
+    ...(gitHubUrl !== undefined && gitHubUrl !== line.link ? [gitHubUrl] : []),
+  ];
   return {
     key,
     source: "health",
@@ -603,16 +654,20 @@ export const healthProbeFinding = (probe: string, line: ScoutProbeLine): ScoutFi
     spec: [
       `The health check "${probe}" found a problem: ${clip(line.title, 200)}.`,
       ...(line.detail ? [clip(line.detail, 1200)] : []),
+      ...referenceLinks.map((link) => `Reference: ${link}`),
       "",
       "Find the cause and fix it, then prove the fix with a check that passes now (the page answers, the job runs, the alert clears).",
       'If fixing it needs Owner (a sign-in, a key, a payment, a decision), call evidence_submit with needsOwner set to the one thing he must do and choices (2 to 4 short answers in Title Case, such as "Signed In", "Skip It").',
     ].join("\n"),
     acceptance: [
-      ...(line.url ? [{ kind: "url" as const, target: line.url }] : []),
+      ...(line.url !== undefined && gitHubUrl === undefined
+        ? [{ kind: "url" as const, target: line.url }]
+        : []),
       { kind: "source_cleared", target: key },
     ],
     priority: line.priority ?? "normal",
     expectedMinutes: 30,
+    jobKind: "build",
   };
 };
 
@@ -689,12 +744,13 @@ export const leadProbeFinding = (
                 target: `d=${shellQuote(folder)}; case "$(cat "$d/review.md")" in 'Verdict: Pass') email-voice-lint --client "$d/draft.txt" ;; 'Verdict: Fail') exit 0 ;; *) exit 1 ;; esac`,
               },
             ],
-            expectedMinutes: 15,
+            expectedMinutes: 25,
           },
         }
       : {}),
     priority: line.priority ?? "high",
-    expectedMinutes: 25,
+    expectedMinutes: 30,
+    jobKind: "copy",
   };
 };
 
@@ -717,6 +773,8 @@ export interface ScoutGoalView {
   readonly scheduleEnabled?: boolean | null;
   /** How its schedule's last wake ended (`failed`, `blocked`, `succeeded`, ...); null without one. */
   readonly lastRunStatus?: string | null;
+  /** Its check-ins that wait for the owner's answer; at the limit the goal pauses itself. */
+  readonly pendingReviews?: number;
   readonly lastCheckIn: { readonly at: number; readonly summary: string } | null;
 }
 
@@ -727,41 +785,53 @@ export interface ScoutGoalInitiative {
   readonly status: "active" | "paused" | "done" | "cancelled";
 }
 
-/** Every goal becomes one outcome on the board, in step with the goal's status. */
+export const isPrivateScoutGoal = (goal: Pick<ScoutGoalView, "id" | "agentId">) =>
+  isClaudeOnlyLane(goal.agentId) || isClaudeOnlyLane(goal.id);
+
+/** Shared goals become outcomes on the board, in step with their status. */
 export const goalInitiatives = (
   goals: ReadonlyArray<ScoutGoalView>,
 ): ReadonlyArray<ScoutGoalInitiative> =>
-  goals.map((goal) => ({
-    goalId: goal.id,
-    title: clip(goal.title, 200),
-    detail: [
-      `${goal.agentName}'s goal: ${clip(goal.outcome || goal.title, 2000)}`,
-      "Break it into steps, each with one agent and checkable evidence. Report progress in the goal's check-ins.",
-    ].join("\n\n"),
-    status: goal.status,
-  }));
+  goals
+    .filter((goal) => !isPrivateScoutGoal(goal))
+    .map((goal) => ({
+      goalId: goal.id,
+      title: clip(goal.title, 200),
+      detail: [
+        `${goal.agentName}'s goal: ${clip(goal.outcome || goal.title, 2000)}`,
+        "Break it into steps, each with one agent and checkable evidence. Report progress in the goal's check-ins.",
+      ].join("\n\n"),
+      status: goal.status,
+    }));
+
+/** Rolling cooldown between proactive goal-replenishment planner asks (4 hours). */
+export const GOAL_REPLAN_COOLDOWN_MS = 4 * 60 * 60_000;
 
 /**
- * Active goals whose outcome has no open work: the Director plans their next steps, once a day
- * each. The planner gives every step its own checkable evidence, so nothing waits on the owner's OK
- * just for being a goal. A goal whose own check-in ran in the last day is being worked already.
+ * Active goals whose outcome has no active (queued/running/verifying) work: the Director plans
+ * their next steps on a rolling cooldown (default 4 hours). The planner gives every step its own
+ * checkable evidence, so nothing waits on the owner's OK just for being a goal. A goal whose own
+ * check-in ran inside the cooldown window is being worked already.
  */
 export const goalsNeedingSteps = (
   goals: ReadonlyArray<ScoutGoalView>,
   openItemsByGoal: ReadonlyMap<string, number>,
-  askedToday: ReadonlySet<string>,
+  askedRecently: ReadonlySet<string>,
   now: number,
+  cooldownMs: number = GOAL_REPLAN_COOLDOWN_MS,
 ): ReadonlyArray<ScoutGoalView> =>
   goals.filter(
     (goal) =>
+      !isPrivateScoutGoal(goal) &&
       goal.status === "active" &&
       (openItemsByGoal.get(goal.id) ?? 0) === 0 &&
-      !askedToday.has(goal.id) &&
-      (goal.lastRunAt === null || now - goal.lastRunAt >= DAY),
+      !askedRecently.has(goal.id) &&
+      (goal.lastRunAt === null || now - goal.lastRunAt >= cooldownMs),
   );
 
-export const goalPlannerAsk = (goal: ScoutGoalView, initiativeId: string) =>
-  [
+export const goalPlannerAsk = (goal: ScoutGoalView, initiativeId: string) => {
+  if (isPrivateScoutGoal(goal)) return null;
+  return [
     `Director scout: the goal "${clip(goal.title, 120)}" (${goal.agentName}, goal ${goal.id}) has no open work on its outcome ${initiativeId}.`,
     `Outcome wanted: ${clip(goal.outcome || goal.title, 1500)}`,
     ...(goal.lastCheckIn
@@ -769,4 +839,117 @@ export const goalPlannerAsk = (goal: ScoutGoalView, initiativeId: string) =>
       : ["No progress has been reported yet."]),
     "",
     "Plan today's next steps: add one to three items to that outcome with item_create, each with one agent, its jobKind and evidence code can check. If the goal is reached, or only Owner can move it, say so with escalate on the outcome's last item or in your reply.",
+  ].join("\n");
+};
+
+/** A sales department is asked for its next revenue item at most once in this long. */
+export const REVENUE_SUPPLY_COOLDOWN_MS = 24 * 60 * 60_000;
+
+const isSalesDepartment = (agentId: string) =>
+  agentId.startsWith("org:") && agentId.includes("sales");
+
+type RevenueBoard = Pick<DirectorBoard, "items" | "initiatives" | "lanes">;
+
+/** The revenue items on the board, each with the department whose outcome it sits under. */
+const revenueItems = (board: RevenueBoard, goals: ReadonlyArray<ScoutGoalView>) => {
+  const owners = new Map(goals.map((goal) => [goal.id, goal.agentId]));
+  const outcomes = new Map(
+    board.initiatives.map((i) => [i.id, i.goalId === null ? undefined : owners.get(i.goalId)]),
+  );
+  return board.items.flatMap((item) => {
+    const outcomeOwner =
+      item.initiativeId === null ? undefined : (outcomes.get(item.initiativeId) ?? undefined);
+    const category = workCategory({
+      lane: item.laneAgentId,
+      kind: item.jobKind,
+      outcomeOwner,
+      checksWork: item.dependsOn.length > 0,
+    });
+    return category === "revenue" ? [{ item, outcomeOwner }] : [];
+  });
+};
+
+/** True when the kernel would start some sales or marketing item as soon as a slot is free. */
+export const hasReadyRevenueItem = (
+  board: RevenueBoard,
+  goals: ReadonlyArray<ScoutGoalView>,
+  /** Read from the store for each queued item: finished work and old outcomes leave the board. */
+  facts: ReadonlyMap<string, Omit<StartFacts, "lanePaused">>,
+  now: number,
+): boolean => {
+  const pausedLanes = new Set(board.lanes.filter((l) => l.paused).map((l) => l.agentId));
+  return revenueItems(board, goals).some(({ item }) => {
+    const known = facts.get(item.id);
+    return (
+      known !== undefined &&
+      canStart(
+        item,
+        { ...known, lanePaused: item.laneAgentId !== null && pausedLanes.has(item.laneAgentId) },
+        now,
+      )
+    );
+  });
+};
+
+/**
+ * Departments that already have a revenue item waiting, whatever holds it. Asking them for another
+ * would only pile work up behind the same hold.
+ */
+export const departmentsWithWaitingRevenue = (
+  board: RevenueBoard,
+  goals: ReadonlyArray<ScoutGoalView>,
+): ReadonlySet<string> =>
+  new Set(
+    revenueItems(board, goals).flatMap(({ item, outcomeOwner }) =>
+      item.state === "queued" || (item.state === "needs_owner" && item.attempts === 0)
+        ? [item.laneAgentId, outcomeOwner].filter((agentId) => agentId != null)
+        : [],
+    ),
+  );
+
+/**
+ * One goal for each sales department that can be asked for its next revenue item. A paused goal,
+ * a goal whose schedule is off and a paused lane are never asked. Pass only goals whose outcome is
+ * active, so a paused outcome never hides a department's other goal.
+ */
+export const goalsForRevenueSupply = (
+  goals: ReadonlyArray<ScoutGoalView>,
+  pausedLanes: ReadonlySet<string>,
+  /** Goals planned inside the ordinary cooldown, and departments not to ask now. */
+  skip: { readonly goals: ReadonlySet<string>; readonly departments: ReadonlySet<string> },
+): ReadonlyArray<ScoutGoalView> => {
+  const chosen = new Map<string, ScoutGoalView>();
+  for (const goal of goals) {
+    if (
+      !isSalesDepartment(goal.agentId) ||
+      isPrivateScoutGoal(goal) ||
+      goal.status !== "active" ||
+      goal.scheduleEnabled === false ||
+      pausedLanes.has(goal.agentId) ||
+      skip.goals.has(goal.id) ||
+      skip.departments.has(goal.agentId)
+    )
+      continue;
+    // The department's standing goal carries its own id and comes before any other.
+    if (!chosen.has(goal.agentId) || goal.id === goal.agentId) chosen.set(goal.agentId, goal);
+  }
+  return [...chosen.values()];
+};
+
+export const revenueSupplyAsk = (goal: ScoutGoalView, initiativeId: string) =>
+  [
+    `Director scout: no sales or marketing item is ready to run. Ask for the next one from ${goal.agentName} (goal ${goal.id}, outcome ${initiativeId}).`,
+    `Outcome wanted: ${clip(goal.outcome || goal.title, 1500)}`,
+    ...(goal.lastCheckIn
+      ? [`Last progress (${iso(goal.lastCheckIn.at)}): ${clip(goal.lastCheckIn.summary, 600)}`]
+      : ["No progress has been reported yet."]),
+    "",
+    "Look here first:",
+    ...(goal.agentId.includes("northwind")
+      ? ["- Northwind Labs' first paying clients: the step that brings one closer."]
+      : []),
+    "- Proposals close to expiry with no next step.",
+    "- Estimates that have not booked within seven days.",
+    "",
+    `Check the board for the same work first. Then add at most one item to that outcome with item_create, for ${goal.agentId}, with its jobKind and evidence code can check. The usual filing limits apply. The item prepares work only: nothing is sent to a client, and no price, offer or promise is made. Do not resume a paused goal or lift a hold. If nothing real is waiting, add nothing and say so in your reply.`,
   ].join("\n");

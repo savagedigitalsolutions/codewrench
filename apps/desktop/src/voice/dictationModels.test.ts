@@ -76,12 +76,7 @@ it("searches the app's own folder first, then the usual places", () => {
 
 it("downloads and discovers Windows models in app data, never a Mac Library folder", () => {
   const join = (...parts: string[]) => parts.join("/");
-  const input = {
-    home: "C:/Users/developer",
-    platform: "win32" as const,
-    appData: "D:/App Data",
-    join,
-  };
+  const input = { home: "C:/Users/alex", platform: "win32" as const, appData: "D:/App Data", join };
   expect(modelDownloadDirectory(input)).toBe("D:/App Data/CodeWrench/whisper");
   expect(modelDirectories(input)[0]).toBe(modelDownloadDirectory(input));
   expect(modelDirectories(input).some((directory) => directory.includes("Library"))).toBe(false);

@@ -13,14 +13,8 @@ import {
   type DecisionFilter,
   type OtherDecisionSource,
 } from "@t3tools/shared/calmInbox";
-import {
-  boardHoldLabel,
-  directorDigest,
-  directorNotNowKey,
-  itemsNeedingYou,
-} from "@t3tools/shared/director2Board";
-import { directorStatus } from "@t3tools/shared/directorStatus";
-import { classifyDirectorMessage } from "@t3tools/shared/directorFrontDoor";
+import { boardHoldLabel, directorDigest, directorNotNowKey } from "@t3tools/shared/director2Board";
+import { directorStatus, type StuckEntry } from "@t3tools/shared/directorStatus";
 
 import { Button } from "../../ui/button";
 import { toastManager } from "../../ui/toast";
@@ -30,6 +24,7 @@ import { useWorkbenchStore } from "../workbenchStore";
 import { agentName } from "../agentTasks.logic";
 import { inboxRemove } from "../inboxStateStore";
 import type { AgentProfile } from "../workbenchPreferences";
+import { useNextDecision } from "./NextDecision";
 import { CalmDecision } from "./CalmDecision";
 import { OtherDecision } from "./OtherDecision";
 import { calmText, titleCaseLabel, type CalmInbox } from "./calmInbox.logic";
@@ -62,7 +57,7 @@ function isEditableTarget(target: EventTarget | null): boolean {
   if (target.isContentEditable) return true;
   return Boolean(
     target.closest(
-      '[contenteditable="true"], [role="dialog"], [role="alertdialog"], [role="menu"]',
+      '[data-wb-d2-bar], [contenteditable="true"], [role="dialog"], [role="alertdialog"], [role="menu"]',
     ),
   );
 }
@@ -87,6 +82,8 @@ export function TodayView({
   onShowWork,
   onVoiceAskDone,
   callDirector,
+  decisionLoading = false,
+  decisionUnavailable = false,
   focusPendingCompanyReset = false,
   onAddOutcome,
   onAskDirector,
@@ -113,6 +110,8 @@ export function TodayView({
   onShowWork: (agentId?: string | null) => void;
   onVoiceAskDone: (sequence: number) => void;
   callDirector: ReactNode;
+  decisionLoading?: boolean;
+  decisionUnavailable?: boolean;
   focusPendingCompanyReset?: boolean;
   onAddOutcome: (text: string) => Promise<boolean>;
   onAskDirector?: (text: string) => Promise<boolean>;
@@ -120,6 +119,7 @@ export function TodayView({
   onOpen: (target: OpenTarget, agentId: string | null) => void;
 }) {
   const id = useId();
+  const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const [showHandling, setShowHandling] = useState(false);
   const [showLater, setShowLater] = useState(false);
   const [activeFilter, setActiveFilter] = useState<DecisionFilter>("all");
@@ -130,7 +130,7 @@ export function TodayView({
   const [keyboardAction, setKeyboardAction] = useState<{
     readonly key: string;
     readonly nonce: number;
-    readonly kind: "open" | "snooze" | "choice";
+    readonly kind: "open" | "preview" | "snooze" | "choice";
     readonly choiceIndex?: number;
   } | null>(null);
   const keyboardNonceRef = useRef(0);
@@ -160,6 +160,20 @@ export function TodayView({
     () => filteredGroups.flatMap((group) => group.decisions),
     [filteredGroups],
   );
+  useNextDecision(
+    environmentId,
+    visibleDecisions,
+    boardLoading || decisionLoading,
+    decisionUnavailable || !!boardError || focusPendingCompanyReset,
+    ({ key }) => {
+      setKeyboardAction({ key, nonce: ++keyboardNonceRef.current, kind: "preview" });
+    },
+  );
+  // An action is a one-shot event. Filtering a row out and back in must never replay it.
+  useEffect(() => {
+    if (keyboardAction) setKeyboardAction(null);
+  }, [keyboardAction]);
+
   const filterCounts = useMemo(() => {
     const counts: Record<DecisionFilter, number> = {
       all: inbox.decisions.length,
@@ -201,10 +215,15 @@ export function TodayView({
       clearFocusedDecision();
       return;
     }
-    toastManager.add({
-      type: "info",
-      title: "That decision has already been resolved.",
-    });
+    const result = board.items.find((item) => item.id === focusedDecisionKey);
+    if (result && (result.state === "done" || result.state === "cancelled")) {
+      setSelectedJobId(result.id);
+    } else {
+      toastManager.add({
+        type: "info",
+        title: "This decision is unavailable. Check your access or refresh the Inbox.",
+      });
+    }
     clearFocusedDecision();
   }, [
     focusedDecisionKey,
@@ -313,15 +332,43 @@ export function TodayView({
 
   const digest = useMemo(() => (board ? directorDigest(board, nowMs) : null), [board, nowMs]);
   const showDigest = Boolean(digest && dismissedDigestAt !== digest.at);
-  const waitingBoardItems = useMemo(() => (board ? itemsNeedingYou(board) : []), [board]);
+  const waitingBoardItems = useMemo(
+    () => visibleDecisions.flatMap((entry) => (entry.kind === "question" ? [entry.item] : [])),
+    [visibleDecisions],
+  );
 
   const status = useMemo(() => {
     if (!board) return null;
     // "Today" is the viewer's own day, from their local midnight.
     const dayStart = new Date(nowMs);
     dayStart.setHours(0, 0, 0, 0);
-    return directorStatus(board, nowMs, dayStart.getTime());
-  }, [board, nowMs]);
+    const current = directorStatus(board, nowMs, dayStart.getTime());
+    // Use the full inventory so changing a filter never sends a decision back to System Issues.
+    const decisions = new Set(
+      inbox.decisions.flatMap((entry) => ("item" in entry ? [entry.item.id] : [])),
+    );
+    for (const item of inbox.later) decisions.add(item.id);
+    const outcomes = new Map(board.initiatives.map((outcome) => [outcome.id, outcome.title]));
+    const pausedOutcomes = new Map<string, { title: string; jobs: StuckEntry[] }>();
+    const stuck = current.stuck.filter((entry) => {
+      const item = entry.item;
+      if (decisions.has(item.id)) return false;
+      if (
+        item.state !== "queued" ||
+        item.handlingReason ||
+        item.holdReason !== "initiative_paused" ||
+        !item.initiativeId
+      )
+        return true;
+      const title = outcomes.get(item.initiativeId);
+      if (!title) return true;
+      const group = pausedOutcomes.get(item.initiativeId) ?? { title, jobs: [] as StuckEntry[] };
+      group.jobs.push(entry);
+      pausedOutcomes.set(item.initiativeId, group);
+      return false;
+    });
+    return { ...current, stuck, pausedOutcomes };
+  }, [board, nowMs, inbox.decisions, inbox.later]);
   // The agents' own tasks the board does not already own; a task paused for a usage limit is stuck.
   const extra = useMemo(() => {
     const owned = new Set(
@@ -332,7 +379,7 @@ export function TodayView({
   const count = inbox.decisions.length;
   const paused = extra.filter((task) => task.pausedForLimit).length;
   const running = (status?.working.length ?? 0) + extra.length - paused;
-  const stuck = (status?.stuck.length ?? 0) + paused;
+  const issues = (status?.stuck.length ?? 0) + (status?.pausedOutcomes.size ?? 0) + paused;
   const done = status?.finished.length ?? 0;
   const hold = board && boardHoldLabel(board);
   const agentNames = useMemo(
@@ -357,15 +404,15 @@ export function TodayView({
     <section className="calm-page" aria-labelledby={id}>
       <header>
         <h1 className="calm-heading" id={id}>
-          Today
+          Inbox
         </h1>
         {board && (
           <p className="calm-summary" aria-live="polite">
             {count === 0
               ? "Nothing needs you"
               : `${count} ${count === 1 ? "decision needs" : "decisions need"} you`}
-            . {running} {running === 1 ? "job is" : "jobs are"} running. {stuck} stuck. {done}{" "}
-            finished today.
+            . {running} {running === 1 ? "job is" : "jobs are"} running. {issues}{" "}
+            {issues === 1 ? "system issue" : "system issues"}. {done} finished today.
           </p>
         )}
       </header>
@@ -406,8 +453,8 @@ export function TodayView({
                   hour: "numeric",
                   minute: "2-digit",
                 })}
-                {digest.done.length > 0 ? ` · ${digest.done.length} done` : ""}
-                {digest.doing.length > 0 ? ` · ${digest.doing.length} in progress` : ""}
+                {digest.done.length > 0 ? ` · ${digest.done.length} Done` : ""}
+                {digest.doing.length > 0 ? ` · ${digest.doing.length} in Progress` : ""}
               </span>
             </button>
             <Button
@@ -472,7 +519,7 @@ export function TodayView({
             </Button>
           )}
         </div>
-        {environmentId && count > 1 && (
+        {environmentId && (count > 1 || activeFilter !== "all") && (
           <div className="calm-filter-bar" role="group" aria-label="Filter Decisions">
             {DECISION_FILTERS.map((filter) => {
               const filterCount = filterCounts[filter.id];
@@ -500,7 +547,7 @@ export function TodayView({
           <div className="calm-batch-panel" data-wb-calm-batch="">
             <DepartmentNeeds
               environmentId={environmentId}
-              board={board}
+              board={{ ...board, items: waitingBoardItems }}
               profiles={profiles}
               team={team}
               company={null}
@@ -695,6 +742,10 @@ export function TodayView({
         )}
       </section>
       <StatusSections
+        selectedId={selectedJobId}
+        setSelectedId={setSelectedJobId}
+        key={environmentId}
+        board={board}
         environmentId={environmentId}
         status={status}
         nowMs={nowMs}
@@ -722,71 +773,78 @@ function DirectorComposer({
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
   const trimmed = text.trim();
-  const messageKind = useMemo(() => (trimmed ? classifyDirectorMessage(trimmed) : null), [trimmed]);
-  const routesToChat = Boolean(onAskDirector && messageKind && messageKind !== "work");
-  const submit = async (mode: "auto" | "outcome" = "auto") => {
-    if (!ready || !trimmed || sending) return;
+  const [assign, setAssign] = useState(false);
+  const pending = useRef(false);
+  const chat = !assign && onAskDirector !== undefined;
+  const submit = async () => {
+    if (!ready || !trimmed || pending.current) return;
+    pending.current = true;
     setSending(true);
     try {
-      const send = mode === "auto" && routesToChat && onAskDirector ? onAskDirector : onSend;
-      if (await send(trimmed)) setText("");
+      const send = chat ? onAskDirector : onSend;
+      if (await send(trimmed)) {
+        setText("");
+        setAssign(false);
+      }
     } finally {
+      pending.current = false;
       setSending(false);
     }
   };
-  const label = "Tell the Director What You Want Done";
+  const label = chat ? "Ask the Director" : "Describe the Work";
   return (
     <div data-wb-director-composer="">
       <form
         className="calm-composer"
         onSubmit={(event) => {
           event.preventDefault();
-          void submit("auto");
+          void submit();
         }}
       >
+        {onAskDirector && (
+          <div className="calm-intent" role="group" aria-label="Message Type">
+            <Button
+              type="button"
+              variant="ghost"
+              disabled={sending}
+              aria-pressed={chat}
+              onClick={() => setAssign(false)}
+            >
+              Ask Director
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              disabled={sending}
+              aria-pressed={!chat}
+              onClick={() => setAssign(true)}
+            >
+              Assign Work
+            </Button>
+          </div>
+        )}
         <textarea
           aria-label={label}
-          placeholder={label}
-          rows={1}
+          placeholder={chat ? "What would you like to know?" : "What should the team accomplish?"}
+          rows={2}
           disabled={!ready || sending}
           value={text}
           onChange={(event) => setText(event.target.value)}
           onKeyDown={(event) => {
             if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
               event.preventDefault();
-              void submit("auto");
+              void submit();
             }
           }}
         />
-        {callDirector}
-        <Button
-          type="submit"
-          size="icon"
-          aria-label="Send"
-          title={routesToChat ? "Ask the Director in chat" : "Add outcome"}
-          disabled={!ready || !trimmed || sending}
-        >
-          <ArrowUp aria-hidden />
-        </Button>
-      </form>
-      {routesToChat && (
-        <div className="calm-summary" data-wb-composer-route="chat" role="status">
-          <span>
-            {messageKind === "question"
-              ? "Question — will ask the Director in chat."
-              : "Chat — will message the Director directly."}
-          </span>{" "}
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={!ready || sending}
-            onClick={() => void submit("outcome")}
-          >
-            Add as Outcome
+        <div className="calm-submit">
+          {callDirector}
+          <Button type="submit" disabled={!ready || !trimmed || sending}>
+            {chat ? "Send to Chat" : "Create Outcome"}
+            <ArrowUp aria-hidden />
           </Button>
         </div>
-      )}
+      </form>
     </div>
   );
 }

@@ -1,18 +1,10 @@
 .calm-watch {
+  --calm-button-height: 44px;
+  --calm-action: var(--foreground);
   width: 100%;
   min-height: 0;
   overflow: auto;
   padding: 1.5rem;
-}
-
-.calm-watch .calm-copy small {
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
-
-.calm-watch .calm-section-head h3 {
-  font-size: 0.875rem;
-  font-weight: 600;
 }
 
 .calm-watch pre {
@@ -47,11 +39,133 @@
     margin: 0 12px 12px 0;
   }
 }
-.calm-watch .calm-link {
+
+.calm-watch .watch-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 24px;
+  margin-bottom: 20px;
+}
+.watch-head > :first-child {
+  flex: 1 1 218px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.watch-head [data-running="true"]::before {
+  content: "";
+  display: inline-block;
+  vertical-align: 0.1em;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: light-dark(#16805c, #64c996);
+  margin-right: 8px;
+}
+.calm-watch .watch-head .calm-link {
   display: inline-flex;
-  margin-top: 12px;
-  padding: 7px 14px;
-  border-radius: 999px;
-  background: var(--calm-pill);
-  font-size: 13px;
+  align-items: center;
+  padding-inline: 12px;
+  font-weight: 500;
+  font-size: 14px;
+  color: var(--foreground);
+}
+.calm-watch :is(button, .calm-link, summary) {
+  min-height: 44px;
+  cursor: pointer;
+}
+.calm-watch :is(button, .calm-link):hover {
+  background-color: var(--calm-pill);
+}
+.calm-watch .watch-activity {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.watch-activity li {
+  padding: 16px 0;
+  border-top: 1px solid var(--border);
+}
+.watch-meta {
+  display: flex;
+  gap: 10px;
+  align-items: baseline;
+  font-size: 14px;
+}
+.watch-meta time {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted-foreground);
+}
+.watch-activity p {
+  margin: 4px 0 0;
+  line-height: 1.55;
+  font-size: 15px;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+.watch-controls form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  padding: 12px;
+  background: var(--calm-solid);
+  border: 1px solid var(--border);
+  border-radius: 22px;
+  margin: 8px 0;
+}
+.watch-controls form:focus-within {
+  border-color: var(--muted-foreground);
+}
+.watch-controls form textarea {
+  display: block;
+  width: 100%;
+  padding: 6px;
+  resize: none;
+  min-height: 60px;
+  max-height: 180px;
+  font: inherit;
+  font-size: 16px;
+  border: 0;
+  border-radius: 10px;
+  outline: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.calm-watch .watch-controls form button[data-slot="button"][type="submit"] {
+  margin-left: auto;
+  background: var(--foreground);
+  color: var(--background);
+}
+.calm-watch .watch-controls form button[data-slot="button"][type="submit"]:disabled {
+  opacity: 0.48;
+  cursor: default;
+}
+.calm-watch .watch-controls form button[data-slot="button"][type="submit"]:enabled:hover {
+  opacity: 0.84;
+}
+.watch-controls [role="status"],
+.watch-history summary {
+  font-size: 14px;
+  color: var(--muted-foreground);
+}
+.watch-history summary {
+  line-height: 44px;
+}
+.watch-history article {
+  overflow-wrap: anywhere;
+}
+@container (max-width:420px) {
+  .watch-head > :first-child {
+    flex-basis: 100%;
+  }
+  .calm-watch .watch-head {
+    gap: 0;
+    margin-bottom: 6px;
+  }
+}
+
+.watch-controls form .calm-actions {
+  justify-content: space-between;
 }

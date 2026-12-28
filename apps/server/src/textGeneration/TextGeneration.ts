@@ -120,6 +120,14 @@ export interface StopCheckReviewResult {
   reason: string;
 }
 
+export interface CallAnswerInput {
+  /** What the model is told to be, and how it must reply. */
+  readonly system: string;
+  /** What was said, and the details needed to answer it. */
+  readonly user: string;
+  readonly modelSelection: ModelSelection;
+}
+
 /**
  * TextGeneration - Service tag for commit and change request text generation.
  */
@@ -164,6 +172,16 @@ export class TextGeneration extends Context.Service<
     readonly reviewStopCheck?: (
       input: StopCheckReviewInput,
     ) => Effect.Effect<StopCheckReviewResult, TextGenerationError>;
+
+    /**
+     * Answers one spoken turn of a Director call, with no tools and nothing kept. Only providers
+     * that can promise both have it. The reply is the model's own text, unchecked: the caller
+     * parses it. Reached through the provider instance picked on the call screen, never through
+     * the service, so no default can ever stand in for that choice.
+     */
+    readonly answerCall?: (
+      input: CallAnswerInput,
+    ) => Effect.Effect<{ readonly reply: string }, TextGenerationError>;
   }
 >()("t3/textGeneration/TextGeneration") {}
 

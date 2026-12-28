@@ -55,7 +55,7 @@ const bundledDictationTools = Effect.gen(function* () {
 });
 
 /** Packaged: next to the other bundled helpers in Resources. Dev: where `native/mac-speech/build.sh` writes it. */
-const findNativeHelper = Effect.gen(function* () {
+export const findNativeHelper = Effect.gen(function* () {
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
   const fs = yield* FileSystem.FileSystem;
   if (environment.platform !== "darwin") return undefined;

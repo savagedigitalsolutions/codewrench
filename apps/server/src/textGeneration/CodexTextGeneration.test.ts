@@ -135,6 +135,8 @@ function makeFakeCodexBinary(dir: string, input: FakeCodexInput) {
 function withFakeCodexEnv<A, E, R>(
   input: FakeCodexInput & {
     launchArgs?: string;
+    /** What the person's own config.toml holds. */
+    configToml?: string;
     environment?: NodeJS.ProcessEnv;
     models?: ReadonlyArray<string>;
     managedRuntime?: boolean;
@@ -146,8 +148,11 @@ function withFakeCodexEnv<A, E, R>(
     const fs = yield* FileSystem.FileSystem;
     const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3code-codex-text-" });
     const codexPath = yield* makeFakeCodexBinary(tempDir, input);
+    if (input.configToml !== undefined)
+      yield* fs.writeFileString(`${tempDir}/config.toml`, input.configToml);
     const config = decodeCodexSettings({
       binaryPath: codexPath,
+      ...(input.configToml === undefined ? {} : { homePath: tempDir }),
       launchArgs: input.launchArgs,
       ...(input.openRouterFree ? { openRouterFree: input.openRouterFree } : {}),
     });
@@ -839,6 +844,55 @@ it.layer(CodexTextGenerationTestLayer)("CodexTextGeneration", (it) => {
             reason: "",
           });
         }),
+    ),
+  );
+
+  it.effect.each([
+    ["leaves the person's own Codex settings out", "--ignore-user-config --ignore-rules"],
+    ["keeps the shell off", "--config features.shell_tool=false"],
+    ["keeps connected apps off", "--config features.apps=false"],
+    ["keeps web search off", '--config web_search="disabled"'],
+    ["keeps where Codex was sent", "-c model_provider=proxy"],
+  ])("answering a call %s", ([, requireArg]) =>
+    withFakeCodexEnv(
+      {
+        output: JSON.stringify({ reply: "Two items are waiting." }),
+        requireArg: requireArg!,
+        forbidArg: "mail",
+        launchArgs:
+          "--enable mail -c model_provider=proxy -c mcp_servers.mail.command=mail --config=features.mail=true",
+        configToml: '[mcp_servers.mail]\ncommand = "mail"\n',
+        stdinMustContain: "What is waiting?",
+      },
+      (textGeneration) =>
+        Effect.gen(function* () {
+          expect(
+            yield* textGeneration.answerCall!({
+              system: "Answer the caller.",
+              user: "What is waiting?",
+              modelSelection: DEFAULT_TEST_MODEL_SELECTION,
+            }),
+          ).toEqual({ reply: "Two items are waiting." });
+        }),
+    ),
+  );
+
+  it.effect.each(['model_provider = "proxy"', ' "openai_base_url"="https://proxy.example"'])(
+    "does not answer calls when Codex has a service of its own: %s",
+    (configToml) =>
+      withFakeCodexEnv(
+        { output: JSON.stringify({ reply: "Must not run" }), configToml },
+        (textGeneration) => Effect.sync(() => expect(textGeneration.answerCall).toBeUndefined()),
+      ),
+  );
+
+  it.effect("does not answer calls on a guarded free connection", () =>
+    withFakeCodexEnv(
+      {
+        output: JSON.stringify({ reply: "Must not run" }),
+        openRouterFree: { model: "test/model:free", endpoint: "test/provider" },
+      },
+      (textGeneration) => Effect.sync(() => expect(textGeneration.answerCall).toBeUndefined()),
     ),
   );
 });

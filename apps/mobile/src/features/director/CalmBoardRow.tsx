@@ -1,3 +1,4 @@
+import { DecisionContext } from "./DecisionContext";
 import type {
   AgentTaskItem,
   DirectorCommand,
@@ -58,10 +59,17 @@ function extractScopeChips(item: DirectorItem): string[] {
   return chips;
 }
 
+export interface DecisionSession {
+  readonly drafts: Map<string, string>;
+  readonly submitted: Set<string>;
+}
+
 export function CalmBoardRow(props: {
   onSheetClose?: (() => void) | undefined;
   focusNonce?: number | undefined;
   onFocusConsumed?: (() => void) | undefined;
+  session?: DecisionSession;
+  environmentId?: string;
   kind: Kind;
   item: DirectorItem;
   events: readonly DirectorEvent[];
@@ -78,8 +86,18 @@ export function CalmBoardRow(props: {
 }) {
   const { item, kind, command, device } = props;
   const needsYou = kind === "question" || kind === "suggestion" || kind === "stopped";
-  const [note, setNote] = useState("");
-  const disabled = command.pending !== null;
+  const draftKey = JSON.stringify([
+    props.environmentId,
+    item.id,
+    item.revision,
+    item.question,
+    item.questionChoices,
+  ]);
+  const [note, setNote] = useState(() => props.session?.drafts.get(draftKey) ?? "");
+  const [localSubmitted] = useState(() => new Set<string>());
+  const submitted = props.session?.submitted ?? localSubmitted;
+  const answered = kind === "question" && submitted.has(draftKey);
+  const disabled = command.pending !== null || answered;
   const title = titleCaseLabel(calmText(item.title, "Director Item"));
   const summary = {
     handling: () => handlingLine(item),
@@ -113,11 +131,23 @@ export function CalmBoardRow(props: {
               : "Open"
             : "Details";
   const run = async (input: DirectorCommand, key: string, success: string) => {
-    const result = await command.run(input, {
-      key: key + ":" + item.id,
-      success,
-      failure: "Could not save this change",
-    });
+    const answeringQuestion = input._tag === "item.answer";
+    // A second tap or a stale snapshot after reconnect can precede the next board revision.
+    if (answeringQuestion && submitted.has(draftKey)) return null;
+    if (answeringQuestion) submitted.add(draftKey);
+    let result;
+    try {
+      result = await command.run(input, {
+        key: key + ":" + item.id,
+        success,
+        failure: "Could not save this change",
+      });
+    } finally {
+      if (answeringQuestion) {
+        if (result) props.session?.drafts.delete(draftKey);
+        else submitted.delete(draftKey);
+      }
+    }
     if (
       result &&
       input._tag === "item.answer" &&
@@ -214,6 +244,7 @@ export function CalmBoardRow(props: {
       >
         {(dismiss) => (
           <>
+            <DecisionContext item={item} />
             {scopeChips.length > 0 ? (
               <View className="flex-row flex-wrap gap-1.5">
                 {scopeChips.map((chip) => (
@@ -253,7 +284,12 @@ export function CalmBoardRow(props: {
                 ))}
               </View>
             )}
-            {kind === "question" && (
+            {answered && (
+              <Text accessibilityLiveRegion="polite" className="text-base text-foreground-muted">
+                Waiting for the board to update.
+              </Text>
+            )}
+            {kind === "question" && !answered && (
               <>
                 <Text accessibilityRole="header" className="text-sm font-semibold text-foreground">
                   Your Answer
@@ -292,7 +328,11 @@ export function CalmBoardRow(props: {
                       placeholder={answerInWords ? "Your Answer" : "Your Note"}
                       placeholderTextColorClassName="accent-placeholder"
                       value={note}
-                      onChangeText={setNote}
+                      onChangeText={(value) => {
+                        setNote(value);
+                        if (value) props.session?.drafts.set(draftKey, value);
+                        else props.session?.drafts.delete(draftKey);
+                      }}
                       maxLength={4000}
                       multiline
                       className="min-h-11 rounded-xl bg-subtle px-3 py-2 text-base text-foreground"

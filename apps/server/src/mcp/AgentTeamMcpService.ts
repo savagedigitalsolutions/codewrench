@@ -21,6 +21,7 @@ import * as Schema from "effect/Schema";
 
 import * as AgentReplies from "../agents/AgentReplies.ts";
 import * as AgentWorkspace from "../agents/AgentWorkspace.ts";
+import { isClaudeAccount, isClaudeOnlyLane } from "../director/ClaudeOnlyLanes.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import { makeKeyedSerialExecutor } from "../orchestration-v2/KeyedSerialExecutor.ts";
@@ -96,6 +97,14 @@ const make = Effect.gen(function* () {
   const ownerOf = (all: ReadonlyArray<WorkspaceAgent>, threadId: ThreadId) =>
     all.find((agent) => agent.primaryThreadId === threadId) ??
     all.find((agent) => agent.threadIds?.includes(threadId));
+
+  // Check before matching, provisioning an empty conversation or saving a teammate.
+  // Even a local private owner cannot route private work out through another agent.
+  const privateCaller = (all: ReadonlyArray<WorkspaceAgent>, scope: McpInvocationScope) =>
+    (scope.threadId.startsWith("agent:") &&
+      isClaudeOnlyLane(scope.threadId.slice("agent:".length))) ||
+    isClaudeOnlyLane(ownerOf(all, scope.threadId)?.profile.id);
+  const privateDenied = () => failure("capability_denied", "This work stays with its local owner.");
 
   // The same deterministic primary conversation that the clients open. Preparing it is inert;
   // only the subsequent send starts work, after the agent's identity has been bound to it.
@@ -252,6 +261,7 @@ const make = Effect.gen(function* () {
         Effect.gen(function* () {
           yield* requireCapability(scope);
           const all = yield* listAgents;
+          if (privateCaller(all, scope)) return yield* privateDenied();
           const you = ownerOf(all, scope.threadId);
           const id = `team:${NodeCrypto.createHash("sha256").update(`${scope.threadId}\n${input.clientRequestId}`).digest("hex").slice(0, 32)}`;
           const existing = all.find((agent) => agent.profile.id === id);
@@ -321,7 +331,11 @@ const make = Effect.gen(function* () {
         const all = (yield* listAgents).filter((agent) => !agent.archivedAt);
         const you = ownerOf(all, scope.threadId);
         const members = yield* Effect.forEach(
-          all,
+          all.filter(
+            (agent) =>
+              !isClaudeOnlyLane(agent.profile.id) ||
+              (isClaudeAccount(scope.providerInstanceId) && agent.profile.id === you?.profile.id),
+          ),
           (agent) =>
             Effect.gen(function* () {
               const threadId = agent.primaryThreadId as ThreadId | null;
@@ -347,7 +361,11 @@ const make = Effect.gen(function* () {
       Effect.gen(function* () {
         yield* requireCapability(scope);
         const all = yield* listAgents;
-        const match = matchAgent(all, input.agent);
+        if (privateCaller(all, scope)) return yield* privateDenied();
+        const match = matchAgent(
+          all.filter((agent) => !isClaudeOnlyLane(agent.profile.id)),
+          input.agent,
+        );
         if (match._tag === "ambiguous") {
           return yield* failure(
             "invalid_request",

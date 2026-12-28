@@ -1,4 +1,5 @@
-import type { ExternalMcpServerConfig } from "@t3tools/contracts";
+import { ExternalMcpServerConfig, ServerSettings } from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 import {
   filterExternalMcpServersForProvider,
@@ -7,6 +8,7 @@ import {
   toCursorExternalMcpServers,
 } from "./ExternalMcpConfig.ts";
 
+const decodeSaved = Schema.decodeUnknownSync(Schema.Array(ExternalMcpServerConfig));
 const SAMPLE_SERVERS: ReadonlyArray<ExternalMcpServerConfig> = [
   {
     id: "linear",
@@ -94,5 +96,62 @@ describe("ExternalMcpConfig", () => {
         headers: [{ name: "Authorization", value: "Bearer tok" }],
       },
     ]);
+  });
+
+  it("keeps an app for the Director alone away from every other agent", () => {
+    const base = {
+      transport: "stdio",
+      command: "records",
+      enabled: true,
+      source: "manual",
+    } as const;
+    const servers: ReadonlyArray<ExternalMcpServerConfig> = [
+      { ...base, id: "private", name: "Private", providerScopes: ["director"] },
+      { ...base, id: "shared", name: "Shared", providerScopes: ["all"] },
+      { ...base, id: "coding", name: "Coding", providerScopes: ["claude", "codex"] },
+    ];
+    const ids = (scope: Parameters<typeof filterExternalMcpServersForProvider>[1]) =>
+      filterExternalMcpServersForProvider(servers, scope).map(({ id }) => id);
+    expect(ids("director")).toEqual(["private", "shared"]);
+    expect([ids("claude"), ids("codex"), ids("cursor"), ids("acp")]).toEqual([
+      ["shared", "coding"],
+      ["shared", "coding"],
+      ["shared"],
+      ["shared"],
+    ]);
+    expect(Object.keys(toClaudeExternalMcpServers(servers))).not.toContain("private");
+    expect(Object.keys(toCursorExternalMcpServers(servers))).not.toContain("private");
+    expect(toAcpExternalMcpServers(servers, "acp").map(({ name }) => name)).not.toContain(
+      "private",
+    );
+  });
+
+  it("still reads a list saved before the Director had apps, and includes it", () => {
+    const saved = decodeSaved([
+      { id: "old", name: "Old", transport: "http", url: "https://records.example/mcp" },
+      { id: "some", name: "Some", transport: "stdio", command: "x", providerScopes: ["codex"] },
+      { id: "none", name: "None", transport: "stdio", command: "x", providerScopes: [] },
+    ]);
+    expect(filterExternalMcpServersForProvider(saved, "director").map(({ id }) => id)).toEqual([
+      "old",
+      "none",
+    ]);
+  });
+
+  it("reads settings a newer version saved, and gives an app with an unknown scope to nobody", () => {
+    const newer = {
+      id: "newer",
+      name: "Newer",
+      transport: "http",
+      url: "https://records.example/mcp",
+      providerScopes: ["somebody-new"],
+    };
+    const { externalMcpServers: servers } = Schema.decodeUnknownSync(ServerSettings)({
+      externalMcpServers: [newer],
+    });
+    // Kept word for word: dropped, it would read as "everyone".
+    expect(servers[0]?.providerScopes).toEqual(["somebody-new"]);
+    for (const scope of ["director", "claude", "codex", "cursor", "acp"] as const)
+      expect(filterExternalMcpServersForProvider(servers, scope)).toEqual([]);
   });
 });

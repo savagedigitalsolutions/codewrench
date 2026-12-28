@@ -235,7 +235,8 @@ export function parseExternalMcpConfig(
 
 /**
  * Merge newly imported MCP servers into an existing list without losing
- * unrelated entries. Matching IDs are updated in place when `overwrite` is true.
+ * unrelated entries. Matching IDs are updated in place when `overwrite` is true, but keep the
+ * scopes chosen for them: no imported format carries any.
  */
 export function mergeExternalMcpServers(
   existing: ReadonlyArray<ExternalMcpServerConfig>,
@@ -270,7 +271,9 @@ export function mergeExternalMcpServers(
       byId.set(candidate.id, candidate);
       added += 1;
     } else if (overwrite) {
-      byId.set(candidate.id, candidate);
+      // Pasting a config again must not hand an app kept to one user of it to every agent.
+      const providerScopes = byId.get(candidate.id)?.providerScopes ?? candidate.providerScopes;
+      byId.set(candidate.id, { ...candidate, providerScopes });
       updated += 1;
     } else {
       skipped += 1;

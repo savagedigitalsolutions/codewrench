@@ -1248,3 +1248,31 @@ describe("limit recovery choice updates", () => {
     expect(decode({ ...identity, ...choice })).toEqual({ ...identity, ...choice });
   });
 });
+
+describe("who sent a client command", () => {
+  const base = { commandId: "command-1", threadId: "thread-1" };
+  it.each([
+    {
+      ...base,
+      type: "message.dispatch",
+      messageId: "message-1",
+      text: "Tidy my downloads",
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "user",
+      creationSource: "web",
+    },
+    {
+      ...base,
+      type: "queued-message.promote-to-steer",
+      queuedRunId: "run-2",
+      targetRunId: "run-1",
+    },
+    { ...base, type: "queued-run.edit", runId: "run-2", text: "Tidy my desktop" },
+  ])("drops an owner mark a client puts on its own $type", (command) => {
+    const plain = decodeOrchestrationV2Command(command);
+    for (const ownerSession of [true, false, "yes"])
+      expect(decodeOrchestrationV2Command({ ...command, ownerSession })).toEqual(plain);
+    expect(plain).not.toHaveProperty("ownerSession");
+  });
+});

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 
 import { EnvironmentProject, EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
@@ -20,11 +20,23 @@ import { threadEnvironment } from "../state/threads";
 import { vcsActionManager, vcsEnvironment } from "../state/vcs";
 import { uuidv4 } from "../lib/uuid";
 import { appAtomRegistry } from "./atom-registry";
+import { scheduleThreadBackgroundWork } from "./schedule-thread-background-work";
 import { setPendingConnectionError } from "./use-remote-environment-registry";
 import { useAtomCommand } from "./use-atom-command";
 import { showGitActionResult } from "./use-vcs-action-state";
 import { useThreadSelection } from "./use-thread-selection";
 import { useSelectedThreadWorktree } from "./use-selected-thread-worktree";
+
+function finishGitStatusRefresh<A>(result: AtomCommandResult<A, unknown>) {
+  if (AsyncResult.isFailure(result)) {
+    const error = Cause.squash(result.cause);
+    const message = error instanceof Error ? error.message : "Failed to refresh git status.";
+    setPendingConnectionError(message);
+    return null;
+  }
+  setPendingConnectionError(null);
+  return result.value;
+}
 
 export function useSelectedThreadGitActions() {
   const updateThreadMetadata = useAtomCommand(threadEnvironment.updateMetadata, {
@@ -35,7 +47,8 @@ export function useSelectedThreadGitActions() {
   const createRef = useAtomCommand(vcsEnvironment.createRef, { reportFailure: false });
   const createWorktree = useAtomCommand(vcsEnvironment.createWorktree, { reportFailure: false });
   const pull = useAtomCommand(vcsEnvironment.pull, { reportFailure: false });
-  const { selectedThread, selectedThreadProject } = useThreadSelection();
+  const { selectedThread, selectedThreadProject, selectedEnvironmentRuntime } =
+    useThreadSelection();
   const { selectedThreadCwd, selectedThreadWorktreePath } = useSelectedThreadWorktree();
   const runStackedAction = useAtomCommand(
     vcsActionManager.runStackedAction({
@@ -75,9 +88,13 @@ export function useSelectedThreadGitActions() {
     [updateThreadMetadata],
   );
 
+  const environmentId = selectedThreadProject ? selectedThread?.environmentId : undefined;
+  const pendingRefresh = useRef<{ environmentId: string; cwd: string; cancel: () => void } | null>(
+    null,
+  );
   const refreshSelectedThreadGitStatus = useCallback(
     async (options?: { readonly quiet?: boolean; readonly cwd?: string | null }) => {
-      if (!selectedThread || !selectedThreadProject) {
+      if (!environmentId) {
         return null;
       }
 
@@ -86,10 +103,15 @@ export function useSelectedThreadGitActions() {
         return null;
       }
 
-      const target = { environmentId: selectedThread.environmentId, cwd };
+      const pending = pendingRefresh.current;
+      if (pending?.environmentId === environmentId && pending.cwd === cwd) {
+        pending.cancel();
+        pendingRefresh.current = null;
+      }
+      const target = { environmentId, cwd };
       const execute = () =>
         refreshStatus({
-          environmentId: selectedThread.environmentId,
+          environmentId,
           input: { cwd },
         });
       const result = options?.quiet
@@ -103,24 +125,57 @@ export function useSelectedThreadGitActions() {
             },
             execute,
           );
-      if (AsyncResult.isFailure(result)) {
-        const error = Cause.squash(result.cause);
-        const message = error instanceof Error ? error.message : "Failed to refresh git status.";
-        setPendingConnectionError(message);
-        return null;
-      }
-      setPendingConnectionError(null);
-      return result.value;
+      return finishGitStatusRefresh(result);
     },
-    [refreshStatus, selectedThread, selectedThreadCwd, selectedThreadProject],
+    [refreshStatus, environmentId, selectedThreadCwd],
   );
 
+  // The header already subscribes to live status. A forced refresh also invalidates
+  // the environment's cached refs, so don't repeat it on every streamed shell update.
+  const connected = selectedEnvironmentRuntime?.connectionState === "connected";
+  const refreshTarget = useMemo(
+    () =>
+      connected && environmentId && selectedThreadCwd
+        ? {
+            environmentId,
+            cwd: selectedThreadCwd,
+            threadId: selectedThread?.id,
+            branch: selectedThread?.branch,
+            runId: selectedThread?.latestRun?.runId,
+            runStatus: selectedThread?.latestRun?.status,
+          }
+        : null,
+    [
+      connected,
+      environmentId,
+      selectedThreadCwd,
+      selectedThread?.id,
+      selectedThread?.branch,
+      selectedThread?.latestRun?.runId,
+      selectedThread?.latestRun?.status,
+    ],
+  );
   useEffect(() => {
-    if (!selectedThread || !selectedThreadProject) {
-      return;
-    }
-    void refreshSelectedThreadGitStatus({ quiet: true });
-  }, [refreshSelectedThreadGitStatus, selectedThread, selectedThreadProject]);
+    if (!refreshTarget) return;
+    const { environmentId, cwd } = refreshTarget;
+    const cancel = scheduleThreadBackgroundWork(() => {
+      if (pendingRefresh.current !== pending) return;
+      void refreshStatus({ environmentId, input: { cwd } }).then((result) => {
+        // A manual refresh or an environment switch supersedes this response.
+        if (pendingRefresh.current !== pending) return;
+        pendingRefresh.current = null;
+        finishGitStatusRefresh(result);
+      });
+    });
+    const pending = { environmentId, cwd, cancel };
+    pendingRefresh.current = pending;
+    return () => {
+      if (pendingRefresh.current === pending) {
+        pendingRefresh.current = null;
+        cancel();
+      }
+    };
+  }, [refreshStatus, refreshTarget]);
 
   const runSelectedThreadGitMutation = useCallback(
     async <T, E>(

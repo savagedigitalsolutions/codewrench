@@ -1,3 +1,4 @@
+import { isThreadMarkedSettled } from "@t3tools/client-runtime/state/thread-attention";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
   generateSpreadPinOrderKeys,
@@ -310,7 +311,7 @@ export function threadDropLifecycle(
   return {
     pin: false,
     unpin: thread.pinnedAt != null,
-    unsettle: thread.settledOverride === "settled",
+    unsettle: isThreadMarkedSettled(thread),
     unsnooze: effectiveSnoozed(thread, { now }),
   };
 }

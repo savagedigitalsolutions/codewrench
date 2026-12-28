@@ -1,8 +1,11 @@
 import {
   AGENT_BRIEF_TASK_ID,
+  goalIdFromTaskId,
   isDirectorWorkerThread,
+  type DirectorBoard,
   type DirectorWaitingExternalQuestion,
   type OrchestrationV2ThreadShell,
+  type WorkspaceAgent,
 } from "@t3tools/contracts";
 import { threadPullRequestsOf } from "@t3tools/shared/threadPullRequests";
 import * as Context from "effect/Context";
@@ -10,19 +13,31 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as NodeOS from "node:os";
 import * as Option from "effect/Option";
+import * as Redacted from "effect/Redacted";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import * as AgentWorkspace from "../agents/AgentWorkspace.ts";
 import { ServerConfig } from "../config.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { ProcessRunner } from "../processRunner.ts";
+import {
+  extractGitHubPullRequestOwner,
+  isGitHubRepositoryResolutionError,
+  makeGitHubAccountScope,
+  mergeGitHubTokenEnv,
+} from "../sourceControl/gitHubAccountScope.ts";
+import { isClaudeOnlyLane } from "./ClaudeOnlyLanes.ts";
+import { directorItemIdOfThread } from "./DirectorDispatch.ts";
 import { listExternalQuestions } from "./ExternalInboxBridge.ts";
 import * as ProviderRegistry from "../provider/Services/ProviderRegistry.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import {
+  isPrivateScoutThread,
   parseAgentStateEntry,
   parsePullRequestAnswer,
   parseProbeOutput,
@@ -90,6 +105,84 @@ export class ScoutWorld extends Context.Service<
   }
 >()("t3/director/ScoutWorld") {}
 
+type ScheduleBinding = Pick<ScoutScheduleView, "id" | "threadId" | "runThreadId">;
+
+/** Read bindings even for disabled tasks and rows whose schedule no longer decodes. */
+export const scheduleBindings = (sql: SqlClient.SqlClient) => sql<ScheduleBinding>`
+  SELECT task_id AS id, thread_id AS threadId, run_thread_id AS runThreadId
+  FROM scheduled_tasks WHERE thread_id IS NOT NULL OR run_thread_id IS NOT NULL`;
+
+/** Ownership outlives activation. Retain only identifiers for excluded work. */
+export const scoutPrivacy = (
+  team: readonly WorkspaceAgent[],
+  bindings: readonly ScheduleBinding[] = [],
+  board?: DirectorBoard,
+) => {
+  const goals = new Set<string>();
+  const tasks = new Set<string>();
+  const threads = new Set<string>();
+  for (const agent of team) {
+    const restricted = isClaudeOnlyLane(agent.profile.id);
+    if (restricted) {
+      if (agent.primaryThreadId) threads.add(agent.primaryThreadId);
+      for (const id of agent.threadIds ?? []) threads.add(id);
+    }
+    for (const goal of agent.goals ?? []) {
+      if (!restricted && !isClaudeOnlyLane(goal.id)) continue;
+      goals.add(goal.id);
+      if (goal.scheduledTaskId) tasks.add(goal.scheduledTaskId);
+    }
+  }
+  const privateGoal = (id: string) => isClaudeOnlyLane(id) || goals.has(id);
+  const initiatives = new Set(
+    board?.initiatives.filter((i) => i.goalId !== null && privateGoal(i.goalId)).map((i) => i.id),
+  );
+  const items = new Set<string>();
+  for (const item of board?.items ?? []) {
+    if (
+      isClaudeOnlyLane(item.laneAgentId) ||
+      isClaudeOnlyLane(item.requestedByAgentId) ||
+      (item.initiativeId !== null && initiatives.has(item.initiativeId))
+    ) {
+      items.add(item.id);
+      if (item.threadId) threads.add(item.threadId);
+    }
+  }
+  const privateThread = (id: string | null | undefined) =>
+    !!id &&
+    (threads.has(id) ||
+      isPrivateScoutThread(id, privateGoal) ||
+      items.has(directorItemIdOfThread(id) ?? ""));
+  const privateTask = (id: string) => {
+    const goal = goalIdFromTaskId(id);
+    return tasks.has(id) || (goal !== null && privateGoal(goal));
+  };
+  for (const task of bindings) {
+    if (!privateTask(task.id) && !privateThread(task.threadId) && !privateThread(task.runThreadId))
+      continue;
+    tasks.add(task.id);
+    if (task.threadId) threads.add(task.threadId);
+    if (task.runThreadId) threads.add(task.runThreadId);
+  }
+  return {
+    privateGoal,
+    privateThread,
+    privateSource: (key: string) => {
+      if (key.startsWith("schedule:")) return privateTask(key.slice("schedule:".length));
+      if (key.startsWith("thread:") && key.endsWith(":stopped"))
+        return privateThread(key.slice("thread:".length, -":stopped".length));
+      return false;
+    },
+    privateItem: (id: string) => items.has(id),
+    visibleThread: (thread: Pick<ScoutThreadView, "id" | "lineage">) =>
+      !privateThread(thread.id) &&
+      !privateThread(thread.lineage?.rootThreadId) &&
+      !privateThread(thread.lineage?.parentThreadId),
+    visibleSchedule: (task: ScheduleBinding) =>
+      !privateTask(task.id) && !privateThread(task.threadId) && !privateThread(task.runThreadId),
+  };
+};
+
 const ms = (value: DateTime.Utc | null | undefined) =>
   value == null ? null : DateTime.toEpochMillis(value);
 
@@ -103,6 +196,7 @@ const threadView = (shell: OrchestrationV2ThreadShell, now: number): ScoutThread
     projectId: shell.projectId,
     title: shell.title,
     createdBy: shell.createdBy,
+    lineage: shell.lineage,
     subagent: shell.lineage.relationshipToParent === "subagent",
     directorWorker: isDirectorWorkerThread(shell.id),
     putAway: shell.archivedAt !== null || settled || snoozed,
@@ -155,6 +249,7 @@ const make = Effect.gen(function* () {
   const scheduler = yield* Effect.serviceOption(ScheduledTaskService.ScheduledTaskService);
   const registry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
   const config = yield* Effect.serviceOption(ServerConfig);
+  const serverSettings = yield* Effect.serviceOption(ServerSettingsService);
   const home = process.env.HOME ?? "";
   const kbDir = process.env.KB_DIR ?? path.join(home, "knowledge-base");
   const probesDir =
@@ -171,9 +266,30 @@ const make = Effect.gen(function* () {
   const readThreads = Effect.gen(function* () {
     const now = DateTime.toEpochMillis(yield* DateTime.now);
     const snapshot = yield* threads.getShellSnapshot({ location: "active" });
-    return snapshot.threads.map((shell) => threadView(shell, now));
+    const privacy = scoutPrivacy(yield* agents.list, yield* scheduleBindings(sql));
+    return snapshot.threads.filter(privacy.visibleThread).map((shell) => threadView(shell, now));
   }).pipe(
     Effect.mapError(() => new ScoutReadError({ reason: "Could not read the conversations." })),
+  );
+
+  const accountScope = makeGitHubAccountScope(({ host, user }) =>
+    runner
+      .run({
+        command: "gh",
+        args: ["auth", "token", "--user", user, "--hostname", host],
+        cwd: NodeOS.tmpdir(),
+        env: { GH_DEBUG: "" },
+        timeout: GH_TIMEOUT,
+        maxOutputBytes: 16 * 1024,
+        outputMode: "truncate",
+      })
+      .pipe(
+        Effect.map((output) => {
+          const token = output.stdout.trim();
+          return output.code === 0 && token.length > 0 ? token : null;
+        }),
+        Effect.catchCause(() => Effect.succeed(null)),
+      ),
   );
 
   /** Facts for each pull request, fresh at most every PR_CACHE_MS; unanswered ones are absent. */
@@ -186,26 +302,79 @@ const make = Effect.gen(function* () {
         if (cached !== undefined && now - cached.at < PR_CACHE_MS) facts.set(url, cached.value);
         else stale.push(url);
       }
-      for (let start = 0; start < stale.length; start += PR_BATCH) {
-        const batch = stale.slice(start, start + PR_BATCH);
-        const query = pullRequestQuery(batch);
-        if (query === null) continue;
-        const output = yield* runner
-          .run({
-            command: "gh",
-            args: ["api", "graphql", "-f", `query=${query}`],
-            timeout: GH_TIMEOUT,
-            maxOutputBytes: 1024 * 1024,
-            outputMode: "truncate",
-          })
-          .pipe(Effect.option);
-        // A partly failed answer still carries the pull requests it could read.
-        if (Option.isNone(output)) continue;
-        const answer = decodeGraphQlAnswer(output.value.stdout);
-        if (Option.isNone(answer)) continue;
-        for (const [url, value] of parsePullRequestAnswer(batch, answer.value)) {
-          prCache.set(url, { at: now, value });
-          facts.set(url, value);
+
+      // Group by repository owner so each GraphQL batch can be scoped to that owner's `gh` account
+      // without mixing private repositories across different accounts in one query.
+      const groups = new Map<string, { readonly owner: string | null; readonly urls: string[] }>();
+      for (const url of stale) {
+        const owner = extractGitHubPullRequestOwner(url);
+        const key = owner?.toLowerCase() ?? "";
+        const existing = groups.get(key);
+        if (existing !== undefined) {
+          existing.urls.push(url);
+        } else {
+          groups.set(key, { owner, urls: [url] });
+        }
+      }
+
+      for (const group of groups.values()) {
+        for (let start = 0; start < group.urls.length; start += PR_BATCH) {
+          const batch = group.urls.slice(start, start + PR_BATCH);
+          const query = pullRequestQuery(batch);
+          if (query === null) continue;
+          const args = ["api", "graphql", "-f", `query=${query}`] as const;
+          const scope = yield* accountScope.resolveCommandScope({
+            args,
+            target: { host: "github.com", owner: group.owner },
+          });
+          const runBatch = (env: NodeJS.ProcessEnv | undefined) =>
+            runner
+              .run({
+                command: "gh",
+                args,
+                ...(env !== undefined ? { env } : {}),
+                timeout: GH_TIMEOUT,
+                maxOutputBytes: 1024 * 1024,
+                outputMode: "truncate",
+              })
+              .pipe(Effect.option);
+          const parseOutput = (stdout: string) => {
+            const answer = decodeGraphQlAnswer(stdout);
+            return Option.isSome(answer)
+              ? parsePullRequestAnswer(batch, answer.value)
+              : new Map<string, GitHubPullRequestFacts>();
+          };
+
+          const output = yield* runBatch(scope.env);
+          // A partly failed answer still carries the pull requests it could read.
+          if (Option.isNone(output)) continue;
+          let parsed = parseOutput(output.value.stdout);
+          if (
+            parsed.size === 0 &&
+            scope.fallbackUsers.length > 0 &&
+            isGitHubRepositoryResolutionError(output.value.stderr, output.value.stdout)
+          ) {
+            for (const candidateUser of scope.fallbackUsers) {
+              const candidateToken = yield* accountScope.resolveUserToken(
+                scope.host,
+                candidateUser,
+              );
+              if (candidateToken === null) continue;
+              const retry = yield* runBatch(
+                mergeGitHubTokenEnv(scope.host, undefined, Redacted.value(candidateToken)),
+              );
+              if (Option.isNone(retry)) continue;
+              const retryParsed = parseOutput(retry.value.stdout);
+              if (retryParsed.size > 0) {
+                parsed = retryParsed;
+                break;
+              }
+            }
+          }
+          for (const [url, value] of parsed) {
+            prCache.set(url, { at: now, value });
+            facts.set(url, value);
+          }
         }
       }
       return facts;
@@ -218,7 +387,7 @@ const make = Effect.gen(function* () {
         { link: ScoutThreadView["pullRequests"][number]; threads: ScoutThreadView[] }
       >();
       for (const thread of views) {
-        if (thread.directorWorker || thread.subagent) continue;
+        if (thread.directorWorker || thread.subagent || isPrivateScoutThread(thread.id)) continue;
         for (const link of thread.pullRequests) {
           if (link.lastKnownUpdatedAt !== null && now - link.lastKnownUpdatedAt > PR_LOOKBACK_MS)
             continue;
@@ -299,21 +468,24 @@ const make = Effect.gen(function* () {
 
   const schedules = Option.isNone(scheduler)
     ? Effect.fail(new ScoutReadError({ reason: "Scheduled tasks are not available." }))
-    : scheduler.value.list().pipe(
-        Effect.map((result) =>
-          result.tasks
-            .filter((task) => task.id !== AGENT_BRIEF_TASK_ID)
-            .map((task): ScoutScheduleView => ({
-              id: task.id,
-              title: task.title,
-              enabled: task.enabled,
-              lastRunStatus: task.lastRunStatus,
-              lastRunAt: task.lastRunAt === null ? null : Date.parse(task.lastRunAt),
-              lastRunError: task.lastRunError,
-              projectId: task.projectId,
-              threadId: task.threadId,
-            })),
-        ),
+    : Effect.gen(function* () {
+        const { tasks } = yield* scheduler.value.list();
+        const privacy = scoutPrivacy(yield* agents.list, tasks);
+        return tasks
+          .filter(privacy.visibleSchedule)
+          .filter((task) => task.id !== AGENT_BRIEF_TASK_ID)
+          .map((task): ScoutScheduleView => ({
+            id: task.id,
+            title: task.title,
+            enabled: task.enabled,
+            lastRunStatus: task.lastRunStatus,
+            lastRunAt: task.lastRunAt === null ? null : Date.parse(task.lastRunAt),
+            lastRunError: task.lastRunError,
+            projectId: task.projectId,
+            threadId: task.threadId,
+            runThreadId: task.runThreadId ?? null,
+          }));
+      }).pipe(
         Effect.mapError(
           () => new ScoutReadError({ reason: "Could not read the scheduled tasks." }),
         ),
@@ -321,35 +493,78 @@ const make = Effect.gen(function* () {
 
   const providers = Option.isNone(registry)
     ? Effect.fail(new ScoutReadError({ reason: "Providers are not available." }))
-    : registry.value.getProviders.pipe(
-        Effect.map((list) =>
-          list
-            .filter((provider) => provider.installed)
-            .map((provider): ScoutProviderView => ({
+    : Effect.gen(function* () {
+        const list = yield* registry.value.getProviders;
+        const autoPilotAccounts = Option.isSome(serverSettings)
+          ? (yield* serverSettings.value.getSettings.pipe(Effect.orElseSucceed(() => null)))
+              ?.autoPilotAccounts
+          : undefined;
+        const referencedInstances = new Set<string>();
+        if (autoPilotAccounts) {
+          const team = yield* agents.list.pipe(Effect.orElseSucceed(() => []));
+          for (const agent of team) {
+            if (agent.archivedAt) continue;
+            const instanceId = agent.profile.modelSelection?.instanceId;
+            if (instanceId) referencedInstances.add(instanceId);
+          }
+        }
+        return list
+          .filter((provider) => provider.installed)
+          .map((provider): ScoutProviderView => {
+            const pref = autoPilotAccounts?.[provider.instanceId];
+            const inUse = pref?.use !== false || referencedInstances.has(provider.instanceId);
+            return {
               instanceId: provider.instanceId,
               enabled: provider.enabled,
               status: provider.status,
               authStatus: provider.auth.status,
               message: provider.message ?? null,
-            })),
-        ),
-      );
+              inUse,
+            };
+          });
+      });
 
   const goals = Effect.gen(function* () {
     const team = yield* agents.list;
-    const checkIns = yield* sql<{ goal_id: string; created_at: string; summary: string }>`
-      SELECT goal_id, MAX(created_at) AS created_at, summary FROM workbench_agent_checkins
-      GROUP BY goal_id`;
-    const lastCheckIn = new Map(checkIns.map((row) => [row.goal_id, row]));
+    const privacy = scoutPrivacy(team);
+    const visible = team.filter(
+      (agent) => !agent.archivedAt && !isClaudeOnlyLane(agent.profile.id),
+    );
+    const ids = visible
+      .flatMap((agent) => (agent.goals ?? []).map((goal) => goal.id))
+      .filter((id) => !privacy.privateGoal(id));
+    if (ids.length === 0) return [];
+    const checkIns = yield* sql<{
+      agent_id: string;
+      goal_id: string;
+      created_at: string;
+      summary: string;
+    }>`
+      SELECT agent_id, goal_id, MAX(created_at) AS created_at, summary FROM workbench_agent_checkins
+      WHERE agent_id IN ${sql.in(visible.map((agent) => agent.profile.id))}
+        AND goal_id IN ${sql.in(ids)}
+      GROUP BY agent_id, goal_id`;
+    const byGoal = Map.groupBy(checkIns, (row) => row.goal_id);
+    // The same count that pauses a goal in AgentGoals.
+    const pending = new Map(
+      (yield* sql<{ goal_id: string; n: number }>`
+        SELECT goal_id, COUNT(*) AS n FROM workbench_agent_checkins
+        WHERE agent_id IN ${sql.in(visible.map((agent) => agent.profile.id))}
+          AND goal_id IN ${sql.in(ids)} AND status = 'pending'
+          AND needs_from_owner IS NOT NULL AND TRIM(needs_from_owner) <> ''
+        GROUP BY goal_id`).map((row) => [row.goal_id, row.n]),
+    );
     const tasks = Option.isNone(scheduler)
       ? []
       : (yield* scheduler.value.list().pipe(Effect.orElseSucceed(() => ({ tasks: [] })))).tasks;
-    const byTask = new Map(tasks.map((task) => [task.id as string, task]));
+    const byTask = new Map(
+      tasks.filter(privacy.visibleSchedule).map((task) => [task.id as string, task]),
+    );
     const views: ScoutGoalView[] = [];
-    for (const agent of team) {
-      if (agent.archivedAt) continue;
+    for (const agent of visible) {
       for (const goal of agent.goals ?? []) {
-        const checkIn = lastCheckIn.get(goal.id);
+        if (privacy.privateGoal(goal.id)) continue;
+        const checkIn = byGoal.get(goal.id)?.find((row) => row.agent_id === agent.profile.id);
         const task = goal.scheduledTaskId ? byTask.get(goal.scheduledTaskId) : undefined;
         const ran = task?.lastRunAt ?? null;
         const next = task?.enabled ? task.nextRunAt : null;
@@ -366,6 +581,7 @@ const make = Effect.gen(function* () {
           // A schedule the goal names but the scheduler no longer has is off as well.
           scheduleEnabled: goal.scheduledTaskId ? (task?.enabled ?? false) : null,
           lastRunStatus: task?.lastRunStatus ?? null,
+          pendingReviews: pending.get(goal.id) ?? 0,
           lastCheckIn: checkIn
             ? { at: Date.parse(checkIn.created_at), summary: checkIn.summary }
             : null,

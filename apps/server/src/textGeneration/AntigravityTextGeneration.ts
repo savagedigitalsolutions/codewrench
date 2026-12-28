@@ -23,6 +23,7 @@ import type { AcpSessionRuntime } from "../provider/acp/AcpSessionRuntime.ts";
 import type * as TextGeneration from "./TextGeneration.ts";
 import {
   buildBranchNamePrompt,
+  buildCallAnswerPrompt,
   buildCommitMessagePrompt,
   buildPrContentPrompt,
   buildReplySuggestionPrompt,
@@ -443,6 +444,13 @@ export const makeAntigravityTextGeneration = Effect.fn("makeAntigravityTextGener
       };
     });
 
+  const answerCall: NonNullable<TextGeneration.TextGeneration["Service"]["answerCall"]> = (input) =>
+    runAntigravityJson({
+      operation: "answerCall",
+      ...buildCallAnswerPrompt(input),
+      modelSelection: input.modelSelection,
+    });
+
   return {
     generateCommitMessage,
     generatePrContent,
@@ -450,5 +458,6 @@ export const makeAntigravityTextGeneration = Effect.fn("makeAntigravityTextGener
     generateThreadTitle,
     generateReplySuggestion,
     reviewStopCheck,
+    answerCall,
   } satisfies TextGeneration.TextGeneration["Service"];
 });

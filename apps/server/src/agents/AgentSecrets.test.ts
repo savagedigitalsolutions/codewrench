@@ -37,6 +37,7 @@ import * as ServerConfig from "../config.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { observeRpcEffect } from "../observability/RpcInstrumentation.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
+import { PLANNER_KEY_SECRET } from "../voice/ComputerPlannerModel.ts";
 import * as AgentSecrets from "./AgentSecrets.ts";
 import * as AgentWorkspace from "./AgentWorkspace.ts";
 
@@ -622,6 +623,24 @@ it.effect("an agent cannot reach another agent's secret by name or by thread", (
       assert.equal(valueA.reason, "secret_not_found");
       const stranger = yield* failureOf(secrets.agentForThread(ThreadId.make("missing-thread")));
       assert.equal(stranger.reason, "not_an_agent_thread");
+    }),
+  ),
+);
+
+it.effect("no agent can get the key the server keeps for its computer planner", () =>
+  withHarness((fakes) =>
+    Effect.gen(function* () {
+      yield* seedAgents;
+      const secrets = yield* AgentSecrets.AgentSecrets;
+      const store = yield* ServerSecretStore.ServerSecretStore;
+      yield* store.set(PLANNER_KEY_SECRET, new TextEncoder().encode(VALUE));
+      for (const name of [PLANNER_KEY_SECRET, "CODEWRENCH_PLANNER_ANTHROPIC_KEY"]) {
+        const input = { agentId: "agent-a", threadId: threadA, name };
+        assert.equal((yield* failureOf(secrets.useFile(input))).reason, "secret_not_found");
+        assert.equal((yield* failureOf(secrets.useForTyping(input))).reason, "secret_not_found");
+      }
+      assert.deepEqual(yield* secrets.listUsable({ agentId: "agent-a", threadId: threadA }), []);
+      assert.equal(yield* Ref.get(fakes.storeReads), 0);
     }),
   ),
 );

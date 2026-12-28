@@ -25,6 +25,7 @@ import {
   InvalidThreadHistoryCursorError,
   selectHistoryPageFromCursor,
   THREAD_HISTORY_QUERY_BYTE_BUDGET,
+  THREAD_INITIAL_QUERY_BYTE_BUDGET,
   THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
   THREAD_HISTORY_PAGE_POLICY,
   OLDER_THREAD_USER_TURN_LIMIT,
@@ -149,7 +150,10 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
         return yield* threadManagement
           .getThreadSnapshotWindow(threadId, {
             rowLimit: THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
-            byteBudget: THREAD_HISTORY_QUERY_BYTE_BUDGET,
+            byteBudget:
+              anchorItemId === undefined
+                ? THREAD_INITIAL_QUERY_BYTE_BUDGET
+                : THREAD_HISTORY_QUERY_BYTE_BUDGET,
             userTurnLimit:
               anchorItemId === undefined
                 ? THREAD_HISTORY_PAGE_POLICY.maxUserTurns

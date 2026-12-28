@@ -10,6 +10,7 @@ import { act, createElement, type ComponentProps } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
+import { sessionOpenFor } from "../diagnostics/session-open";
 import { SessionsView } from "./SessionsView";
 
 const transport = vi.hoisted(() => ({
@@ -17,6 +18,11 @@ const transport = vi.hoisted(() => ({
   send: vi.fn(),
   interrupt: vi.fn(),
   refresh: vi.fn(),
+  focused: true,
+  pending: false,
+  snapshot: { threads: [] as string[] },
+  changed: vi.fn<() => void>(),
+  wake: vi.fn<(state: string) => void>(),
   rows: [] as DirectorSessionRow[],
   error: null as string | null,
 }));
@@ -35,6 +41,7 @@ vi.mock("../../state/query", () => ({
     data: transport.error ? null : { sessions: transport.rows },
     error: transport.error,
     refresh: transport.refresh,
+    isPending: transport.pending,
   }),
 }));
 vi.mock("../../state/threads", () => ({ threadEnvironment: { interruptTurn: "interruptTurn" } }));
@@ -46,7 +53,30 @@ vi.mock("../../state/use-atom-command", () => ({
         ? transport.interrupt
         : undefined,
 }));
-vi.mock("react-native", () => ({ View: "div", Pressable: "button" }));
+vi.mock("@react-navigation/native", () => ({ useIsFocused: () => transport.focused }));
+vi.mock("../../state/shell", () => ({ environmentSnapshotAtom: (id: string) => id }));
+vi.mock("../../state/atom-registry", () => ({
+  appAtomRegistry: {
+    get: () => transport.snapshot,
+    subscribe: (id: string, notify: () => void) => {
+      expect(id).toBe("home");
+      transport.changed.mockImplementation(notify);
+      return () => transport.changed.mockReset();
+    },
+  },
+}));
+vi.mock("react-native", () => ({
+  Platform: { OS: "ios", isPad: false },
+  View: "div",
+  Pressable: "button",
+  AppState: {
+    currentState: "active",
+    addEventListener: (_: string, notify: (state: string) => void) => {
+      transport.wake.mockImplementation(notify);
+      return { remove: () => transport.wake.mockReset() };
+    },
+  },
+}));
 vi.mock("../../components/AppText", () => ({ AppText: "span" }));
 vi.mock("../../components/GlassSurface", () => ({ GlassSurface: "section" }));
 vi.mock("../settings/AgentAvatar", () => ({ AgentAvatar: () => null }));
@@ -100,6 +130,7 @@ vi.mock("./ItemTranscript", () => ({
 const environmentId = EnvironmentId.make("home");
 const agent = { profile: { name: "Sales", id: "sales" } } as WorkspaceAgent;
 const defaults = {
+  nowMs: Date.parse("2026-11-22T09:12:00Z"),
   environmentId,
   company: "All",
   agents: new Map([["sales", agent]]),
@@ -143,12 +174,15 @@ beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.resetAllMocks();
   transport.rows = [];
+  transport.focused = true;
+  transport.pending = false;
   transport.error = null;
   transport.send.mockResolvedValue(success);
   transport.interrupt.mockResolvedValue(success);
 });
 afterEach(async () => {
   await act(() => renderer?.unmount());
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -163,6 +197,7 @@ it("requests agent sessions first, then includes personal sessions under All", a
     input: { scope: "agents" },
   });
   expect(text()).toContain("Fix the Invoice");
+  expect(text()).toContain("12m ago");
   expect(text()).not.toContain("Your Task");
   await press("All");
   expect(transport.list).toHaveBeenLastCalledWith(WS_METHODS.directorSessionsList, {
@@ -226,13 +261,23 @@ it("serializes duplicate resume taps until the server replies", async () => {
 it("settles a finished session through the owner action without archiving it", async () => {
   transport.rows = [session("finished invoice", "finished"), session("busy", "running")];
   await render();
-  await press("Settle Finished Invoice");
+  expect(() => button("Mark Handled Finished Invoice")).toThrow();
+  await act(() =>
+    renderer.root
+      .find(
+        (node) =>
+          node.type === "button" &&
+          node.props.accessibilityLabel === "More Actions for Finished Invoice",
+      )
+      .props.onPress(),
+  );
+  await press("Mark Handled Finished Invoice");
   expect(transport.send).toHaveBeenCalledWith({
     environmentId,
     input: { threadId: "finished invoice", action: "settle" },
   });
   expect(text()).toContain("Settle Requested");
-  expect(() => button("Settle Busy")).toThrow();
+  expect(() => button("Mark Handled Busy")).toThrow();
 });
 
 it("archives only the visible finished group and reports partial acceptance", async () => {
@@ -270,10 +315,13 @@ it("opens board-only questions with the board and runtime questions in their thr
   await press("Answer Board");
   expect(onAnswerBoardItem).toHaveBeenCalledWith("board-item");
   expect(defaults.onOpen).not.toHaveBeenCalled();
+  expect(sessionOpenFor("home:board")).toBeNull();
   await press("Answer Board");
   expect(defaults.onOpen).toHaveBeenCalledWith("board");
   await press("Answer Runtime");
   expect(defaults.onOpen).toHaveBeenLastCalledWith("runtime");
+  expect(sessionOpenFor("home:board")).toBeNull();
+  expect(sessionOpenFor("home:runtime")).not.toBeNull();
   expect(onAnswerBoardItem).toHaveBeenCalledTimes(2);
 });
 
@@ -316,4 +364,74 @@ it("lets the owner retry a list error without exposing diagnostic text on the li
   expect(text()).not.toContain("No Matching Sessions");
   await press("Try Again");
   expect(transport.refresh).toHaveBeenCalledOnce();
+});
+
+it("refreshes after a session event without a request per token and pauses offscreen", async () => {
+  vi.useFakeTimers();
+  await render();
+  const change = () => {
+    transport.snapshot = { threads: ["running"] };
+    transport.changed();
+  };
+  transport.changed();
+  vi.advanceTimersByTime(300);
+  expect(transport.refresh).not.toHaveBeenCalled();
+  change();
+  vi.advanceTimersByTime(100);
+  change();
+  vi.advanceTimersByTime(100);
+  expect(transport.refresh).toHaveBeenCalledOnce();
+  for (let i = 0; i < 14; i++) {
+    change();
+    vi.advanceTimersByTime(100);
+  }
+  expect(transport.refresh).toHaveBeenCalledOnce();
+  vi.advanceTimersByTime(100);
+  expect(transport.refresh).toHaveBeenCalledTimes(2);
+  change();
+  transport.wake("background");
+  vi.advanceTimersByTime(20_000);
+  expect(transport.refresh).toHaveBeenCalledTimes(2);
+  transport.wake("active");
+  expect(transport.refresh).toHaveBeenCalledTimes(3);
+  transport.focused = false;
+  await act(() => renderer.update(<SessionsView {...defaults} />));
+  change();
+  vi.advanceTimersByTime(20_000);
+  expect(transport.refresh).toHaveBeenCalledTimes(3);
+  transport.focused = true;
+  await act(() => renderer.update(<SessionsView {...defaults} />));
+  expect(transport.refresh).toHaveBeenCalledTimes(4);
+});
+
+it("keeps a change during a slow read and still catches board-only changes", async () => {
+  vi.useFakeTimers();
+  transport.pending = true;
+  await render();
+  transport.snapshot = { threads: ["waiting"] };
+  transport.changed();
+  vi.advanceTimersByTime(200);
+  expect(transport.refresh).not.toHaveBeenCalled();
+  transport.pending = false;
+  await act(() => renderer.update(<SessionsView {...defaults} />));
+  vi.advanceTimersByTime(500);
+  expect(transport.refresh).toHaveBeenCalledOnce();
+  vi.advanceTimersByTime(10_000);
+  expect(transport.refresh).toHaveBeenCalledTimes(2);
+});
+
+it("keeps active work visible and mounts finished sessions in pages", async () => {
+  transport.rows = [
+    ...Array.from({ length: 35 }, (_, i) => session("Report " + i, "finished")),
+    session("Waiting", "waiting"),
+    session("Running", "running"),
+  ];
+  await render();
+  expect(text()).toContain("Running");
+  expect(text()).toContain("Report 11");
+  expect(text()).not.toContain("Report 12");
+  expect(button("Archive All 35 Finished Sessions")).toBeTruthy();
+  await press("Show More Finished Sessions");
+  expect(text()).toContain("Report 23");
+  expect(text()).not.toContain("Report 24");
 });

@@ -1,5 +1,5 @@
 import { TASKS_NEED_SERVER_UPDATE } from "@t3tools/client-runtime/errors";
-import type { AgentTasksState } from "@t3tools/client-runtime/operations/agent-tasks";
+import { notNowKey, type AgentTasksState } from "@t3tools/client-runtime/operations/agent-tasks";
 import { EnvironmentId, RuntimeRequestId, type AgentTaskItem } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -10,7 +10,9 @@ import {
   mergeEnvironmentTasks,
   mobileTaskActions,
   questionsOf,
+  splitTaskRowsNotNow,
   taskHint,
+  taskNotNowKey,
   taskRowKey,
   taskWhen,
 } from "./tasks.logic";
@@ -147,6 +149,53 @@ describe("mergeEnvironmentTasks", () => {
   });
 });
 
+describe("splitTaskRowsNotNow & taskNotNowKey", () => {
+  it("computes Desktop-compatible notNow keys for needs-you items and null for other sections", () => {
+    const waiting = taskItem({
+      key: "thread:t1",
+      section: "needs-you",
+      need: "approval",
+      request: request({ id: RuntimeRequestId.make("r-42") }),
+    });
+    expect(taskNotNowKey(waiting)).toBe(notNowKey(waiting));
+    expect(taskNotNowKey(waiting)).toBe("thread:t1|r-42");
+    expect(taskNotNowKey(taskItem({ section: "working" }))).toBeNull();
+  });
+
+  it("splits put-off rows per environment without leaking across machines", () => {
+    const sharedItem = taskItem({
+      key: "thread:shared",
+      section: "needs-you",
+      need: "approval",
+      request: request({ id: RuntimeRequestId.make("r1") }),
+    });
+    const secondHomeItem = taskItem({
+      key: "thread:other",
+      section: "needs-you",
+      need: "input",
+      request: request({ id: RuntimeRequestId.make("r2") }),
+    });
+    const rows = [
+      { environmentId: home, environmentLabel: "Home", item: sharedItem },
+      { environmentId: home, environmentLabel: "Home", item: secondHomeItem },
+      { environmentId: laptop, environmentLabel: "Laptop", item: sharedItem },
+    ];
+    const notNowMap = new Map<EnvironmentId, ReadonlySet<string>>([
+      [home, new Set([notNowKey(sharedItem)])],
+      [laptop, new Set()],
+    ]);
+
+    const split = splitTaskRowsNotNow(rows, notNowMap);
+    expect(split.later.map((row) => [row.environmentId, row.item.key])).toEqual([
+      [home, "thread:shared"],
+    ]);
+    expect(split.shown.map((row) => [row.environmentId, row.item.key])).toEqual([
+      [home, "thread:other"],
+      [laptop, "thread:shared"],
+    ]);
+  });
+});
+
 describe("mobileTaskActions", () => {
   it("answers approvals, questions and check-ins in place", () => {
     expect(
@@ -264,7 +313,7 @@ describe("taskWhen", () => {
         nextRunAt: "2026-10-24T14:00:00Z",
         cadence: { type: "interval", everyMs: 3_600_000 },
       }),
-    ).toBe("Next run in 2 hours · Every Hour");
+    ).toBe("Next run in 2 hours \u00b7 Every Hour");
     expect(
       scheduled({ taskId: "s", state: "on", nextRunAt: "2026-10-24T11:00:00Z", cadence: null }),
     ).toBe("Due now");

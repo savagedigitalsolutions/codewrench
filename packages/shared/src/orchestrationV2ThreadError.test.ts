@@ -1,7 +1,13 @@
-import type { OrchestrationV2Run } from "@t3tools/contracts";
+import type { OrchestrationV2Run, OrchestrationV2TurnItem } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
-import { resumableRun, threadFailureReason } from "./orchestrationV2ThreadError.ts";
+import {
+  resumableRun,
+  threadFailureReason,
+  worktreeWasNotCreated,
+  WORKTREE_NOT_CREATED_CODE,
+} from "./orchestrationV2ThreadError.ts";
 
 const run = (ordinal: number, status: OrchestrationV2Run["status"]) =>
   ({
@@ -24,6 +30,37 @@ describe("resumableRun", () => {
     const cut = { ...run(1, "cancelled"), stoppedByRestart: true } as OrchestrationV2Run;
     expect(resumableRun([cut])?.id).toBe("run-1");
     expect(resumableRun([run(1, "cancelled")])).toBeNull();
+  });
+});
+
+describe("worktreeWasNotCreated", () => {
+  const error = (runOrdinal: number, code: string | null) =>
+    ({
+      type: "error",
+      status: "failed",
+      runId: `run-${runOrdinal}`,
+      nodeId: "root",
+      updatedAt: DateTime.makeUnsafe("2026-12-19T12:00:00.000Z"),
+      failure: { class: "validation_error", message: "No.", code, retryable: false },
+    }) as unknown as OrchestrationV2TurnItem;
+  const rooted = (ordinal: number, status: OrchestrationV2Run["status"]) =>
+    ({ ...run(ordinal, status), rootNodeId: "root" }) as OrchestrationV2Run;
+  const failed = {
+    thread: { worktreePath: null },
+    runs: [rooted(1, "failed"), rooted(2, "queued")],
+    turnItems: [error(1, WORKTREE_NOT_CREATED_CODE)],
+  };
+
+  it("holds while the thread has no worktree and nothing newer ran", () => {
+    expect(worktreeWasNotCreated(failed)).toBe(true);
+    expect(worktreeWasNotCreated({ ...failed, thread: { worktreePath: "/tmp/w" } })).toBe(false);
+    expect(
+      worktreeWasNotCreated({ ...failed, runs: [rooted(1, "failed"), rooted(2, "completed")] }),
+    ).toBe(false);
+  });
+
+  it("leaves every other failure alone", () => {
+    expect(worktreeWasNotCreated({ ...failed, turnItems: [error(1, null)] })).toBe(false);
   });
 });
 

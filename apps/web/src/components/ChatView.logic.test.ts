@@ -43,6 +43,8 @@ import {
   resolveComposerPlanShortcut,
   restorePlanFollowUpComposer,
   resolveComposerProviderSelection,
+  resolveResumeModelSelection,
+  resolveEntryEvidence,
   resolveProactiveTurnDiffAction,
   resolveDraftHeroState,
   resolveWorktreeSetupProgress,
@@ -891,6 +893,61 @@ describe("floating browser preview", () => {
   });
 });
 
+describe("evidence on entry", () => {
+  const pullRequest = { id: "pull-requests", kind: "pull-requests" } as const;
+  const diff = { id: "diff", kind: "diff" } as const;
+  const waiting = {
+    panel: { isOpen: false, surfaces: [] },
+    userActionRevision: 0,
+    pullRequest: null,
+    threadLoading: false,
+    agentWorking: false,
+    hasOwnWorktree: true,
+    latestRunChangedFiles: false,
+    gitStatus: { isRepo: true, hasWorkingTreeChanges: true },
+  };
+
+  it("shows the pull request first, then the session's own changes", () => {
+    expect(resolveEntryEvidence({ ...waiting, pullRequest })).toEqual(pullRequest);
+    expect(resolveEntryEvidence(waiting)).toEqual(diff);
+    expect(
+      resolveEntryEvidence({
+        ...waiting,
+        gitStatus: { isRepo: true, hasWorkingTreeChanges: false },
+      }),
+    ).toBeNull();
+  });
+
+  it("leaves a panel the user arranged alone", () => {
+    const browser = { id: "browser:1", kind: "preview", resourceId: "1" } as const;
+    expect(
+      resolveEntryEvidence({ ...waiting, panel: { isOpen: true, surfaces: [browser] } }),
+    ).toBeNull();
+    expect(resolveEntryEvidence({ ...waiting, userActionRevision: 1 })).toBeNull();
+    // Closed in an earlier visit.
+    expect(
+      resolveEntryEvidence({ ...waiting, panel: { isOpen: false, surfaces: [diff] } }),
+    ).toBeNull();
+    // Only the agent's browser tab, never opened by the user.
+    expect(
+      resolveEntryEvidence({ ...waiting, panel: { isOpen: false, surfaces: [browser] } }),
+    ).toEqual(diff);
+  });
+
+  it("skips changes that are unfinished or may belong to another session", () => {
+    expect(resolveEntryEvidence({ ...waiting, agentWorking: true })).toBeNull();
+    const shared = { ...waiting, hasOwnWorktree: false };
+    expect(resolveEntryEvidence(shared)).toBeNull();
+    expect(resolveEntryEvidence({ ...shared, latestRunChangedFiles: true })).toEqual(diff);
+  });
+
+  it("waits for what it still has to load", () => {
+    expect(resolveEntryEvidence({ ...waiting, pullRequest: undefined })).toBe("defer");
+    expect(resolveEntryEvidence({ ...waiting, threadLoading: true })).toBe("defer");
+    expect(resolveEntryEvidence({ ...waiting, gitStatus: null })).toBe("defer");
+  });
+});
+
 describe("proactive panels", () => {
   it("opens an existing pull request on entry and follows newly observed links", () => {
     expect(shouldOpenProactivePullRequest(undefined, "project:repo:42")).toBe(true);
@@ -1100,6 +1157,16 @@ describe("resolveThreadSwitchTimeline", () => {
         nextEntries: [],
       }),
     ).toEqual({ entries: [], displayThreadKey: "env-1:thread-a" });
+  });
+
+  it("drops the previous thread's timeline once the wait is long enough to mention", () => {
+    const input = { loading: true, activeThreadKey: "env-1:thread-b", nextEntries: [] };
+    expect(resolveThreadSwitchTimeline({ ...input, lastReady: held }).displayThreadKey).toBe(
+      "env-1:thread-a",
+    );
+    expect(resolveThreadSwitchTimeline({ ...input, loadingIsSlow: true, lastReady: held })).toEqual(
+      { entries: [], displayThreadKey: "env-1:thread-b" },
+    );
   });
 
   it("does not hold another environment's timeline across a jump", () => {
@@ -2276,5 +2343,156 @@ describe("resolveComposerPlanShortcut", () => {
         provider: { showInteractionModeToggle: false },
       }),
     ).toBe("none");
+  });
+});
+
+describe("resolveResumeModelSelection", () => {
+  const disabledClaude: ServerProvider = {
+    instanceId: ProviderInstanceId.make("claudeAgent"),
+    driver: ProviderDriverKind.make("claudeAgent"),
+    displayName: "Claude",
+    enabled: false,
+    installed: true,
+    version: "1.0.0",
+    status: "disabled",
+    auth: { status: "unknown" },
+    checkedAt: "2026-12-20T10:00:00.000Z",
+    slashCommands: [],
+    skills: [],
+    models: [],
+  };
+  const enabledClaude2: ServerProvider = {
+    instanceId: ProviderInstanceId.make("claude-2"),
+    driver: ProviderDriverKind.make("claudeAgent"),
+    displayName: "Claude 2",
+    enabled: true,
+    installed: true,
+    version: "1.0.0",
+    status: "ready",
+    auth: { status: "authenticated" },
+    checkedAt: "2026-12-20T10:00:00.000Z",
+    slashCommands: [],
+    skills: [],
+    models: [],
+  };
+  const enabledCodex: ServerProvider = {
+    instanceId: ProviderInstanceId.make("codex"),
+    driver: ProviderDriverKind.make("codex"),
+    displayName: "Codex",
+    enabled: true,
+    installed: true,
+    version: "1.0.0",
+    status: "ready",
+    auth: { status: "authenticated" },
+    checkedAt: "2026-12-20T10:00:00.000Z",
+    slashCommands: [],
+    skills: [],
+    models: [],
+  };
+  const providers = [disabledClaude, enabledClaude2, enabledCodex];
+
+  it("moves Continue to the composer's enabled provider when the thread provider is disabled", () => {
+    const selection = resolveResumeModelSelection({
+      threadModelSelection: {
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+        model: "claude-sonnet-5-5",
+      },
+      composerModelSelection: {
+        instanceId: ProviderInstanceId.make("claude-2"),
+        model: "claude-sonnet-5-5",
+      },
+      composerModelSelectionExplicit: false,
+      supportsProviderSwitchingViaHandoff: true,
+      providers,
+    });
+    expect(selection).toEqual({
+      instanceId: ProviderInstanceId.make("claude-2"),
+      model: "claude-sonnet-5-5",
+    });
+  });
+
+  it("honors an explicit composer selection on Continue even when the thread provider is enabled", () => {
+    const selection = resolveResumeModelSelection({
+      threadModelSelection: {
+        instanceId: ProviderInstanceId.make("claude-2"),
+        model: "claude-sonnet-5-5",
+      },
+      composerModelSelection: {
+        instanceId: ProviderInstanceId.make("codex"),
+        model: "gpt-6.3-astra",
+      },
+      composerModelSelectionExplicit: true,
+      supportsProviderSwitchingViaHandoff: true,
+      providers,
+    });
+    expect(selection).toEqual({
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "gpt-6.3-astra",
+    });
+  });
+
+  it("keeps the thread's provider when it is enabled and the composer was not explicitly changed", () => {
+    const selection = resolveResumeModelSelection({
+      threadModelSelection: {
+        instanceId: ProviderInstanceId.make("claude-2"),
+        model: "claude-sonnet-5-5",
+      },
+      composerModelSelection: {
+        instanceId: ProviderInstanceId.make("codex"),
+        model: "gpt-6.3-astra",
+      },
+      composerModelSelectionExplicit: false,
+      supportsProviderSwitchingViaHandoff: true,
+      providers,
+    });
+    expect(selection).toBeUndefined();
+  });
+
+  it("ignores a stale composer target that is no longer in the provider list", () => {
+    expect(
+      resolveResumeModelSelection({
+        threadModelSelection: { instanceId: disabledClaude.instanceId, model: "claude-sonnet-5-5" },
+        composerModelSelection: {
+          instanceId: enabledClaude2.instanceId,
+          model: "claude-sonnet-5-5",
+        },
+        composerModelSelectionExplicit: true,
+        supportsProviderSwitchingViaHandoff: true,
+        providers: [disabledClaude],
+      }),
+    ).toBeUndefined();
+  });
+
+  it("returns undefined when provider handoff is unsupported or composer target is disabled", () => {
+    expect(
+      resolveResumeModelSelection({
+        threadModelSelection: {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          model: "claude-sonnet-5-5",
+        },
+        composerModelSelection: {
+          instanceId: ProviderInstanceId.make("claude-2"),
+          model: "claude-sonnet-5-5",
+        },
+        composerModelSelectionExplicit: true,
+        supportsProviderSwitchingViaHandoff: false,
+        providers,
+      }),
+    ).toBeUndefined();
+    expect(
+      resolveResumeModelSelection({
+        threadModelSelection: {
+          instanceId: ProviderInstanceId.make("claude-2"),
+          model: "claude-sonnet-5-5",
+        },
+        composerModelSelection: {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          model: "claude-sonnet-5-5",
+        },
+        composerModelSelectionExplicit: true,
+        supportsProviderSwitchingViaHandoff: true,
+        providers,
+      }),
+    ).toBeUndefined();
   });
 });

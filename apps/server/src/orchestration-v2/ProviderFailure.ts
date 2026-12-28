@@ -166,6 +166,7 @@ export function makeProviderFailure(input: {
 }
 
 function failureTitle(failure: OrchestrationV2ProviderFailure): string {
+  if (failure.code === "repeated_tool_call") return "Repeated tool call stopped";
   if (failure.class === "usage_limit") return "Usage limit reached";
   if (
     failure.class === "permission_error" ||

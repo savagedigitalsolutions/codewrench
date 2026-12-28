@@ -10,6 +10,7 @@ import {
 } from "@t3tools/contracts";
 import { applyDictatedText, type DictationSession } from "../components/workbench/dictationDraft";
 import { useComposerDictationPolish } from "./useComposerDictationPolish";
+import { polishModeStorageKey } from "./useDictationPolish";
 import { replacePolishDraft } from "./polishDraft";
 const mocks = vi.hoisted(() => ({ request: vi.fn() }));
 vi.mock("./useDictationPolishRequest", () => ({ useDictationPolishRequest: () => mocks.request }));
@@ -19,7 +20,8 @@ afterEach(() => {
   localStorage.clear();
   mocks.request.mockReset();
 });
-function fixture() {
+function fixture(mode?: "cleanup" | "polished") {
+  if (mode) localStorage.setItem(polishModeStorageKey("account", "env"), mode);
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.useFakeTimers();
   const node = document.createElement("div");
@@ -74,10 +76,10 @@ function fixture() {
     render: async (thread = "thread") => {
       await act(async () => root.render(<Host thread={thread} />));
     },
-    native: async (raw: string) => {
+    native: async (raw: string, final = true) => {
       await act(async () => {
         const next = applyDictatedText(session, text, raw);
-        hook!.record(next.session, session === null);
+        hook!.record(next.session, final);
         session = next.session;
         if (next.prompt !== null) write(next.prompt);
       });
@@ -120,9 +122,9 @@ function deferredRequest() {
     });
   };
 }
-it("auto-polishes only the dictated range, preserves prefix, and honors five-second cadence", async () => {
+it("keeps the speaker's exact wording by default, including after Stop", async () => {
   mocks.request.mockImplementation(async (input: DictationPolishInput) => ({
-    text: input.text + ".",
+    text: "Rewrite this.",
     revision: input.revision,
     status: "ready",
     requiresAcceptance: false,
@@ -131,25 +133,48 @@ it("auto-polishes only the dictated range, preserves prefix, and honors five-sec
   const f = fixture();
   try {
     await f.render();
-    await f.native("hello");
-    expect(f.text).toBe("Typed prefix\nhello.");
-    expect(mocks.request).toHaveBeenCalledTimes(1);
-    await f.native("hello world");
-    expect(mocks.request).toHaveBeenCalledTimes(1);
-    await act(async () => vi.advanceTimersByTimeAsync(5000));
-    expect(mocks.request).toHaveBeenCalledTimes(2);
-    expect(f.text).toBe("Typed prefix\nhello world.");
+    await f.native("keep these words", false);
+    await f.native("keep these words as spoken", true);
     await act(async () => vi.advanceTimersByTimeAsync(10000));
-    expect(mocks.request).toHaveBeenCalledTimes(2);
+    expect(f.text).toBe("Typed prefix\nkeep these words as spoken");
+    expect(mocks.request).not.toHaveBeenCalled();
   } finally {
     await f.close();
   }
 });
+it.each(["cleanup", "polished"] as const)(
+  "defers opted-in %s until Stop, even for an unchanged final",
+  async (mode) => {
+    mocks.request.mockImplementation(async (input: DictationPolishInput) => ({
+      text: input.text + ".",
+      revision: input.revision,
+      status: "ready",
+      requiresAcceptance: false,
+      reasons: [],
+    }));
+    const f = fixture(mode);
+    try {
+      await f.render();
+      await f.native("hello", false);
+      await act(async () => vi.advanceTimersByTimeAsync(6000));
+      await f.native("hello world", false);
+      await act(async () => vi.advanceTimersByTimeAsync(6000));
+      expect(f.text).toBe("Typed prefix\nhello world");
+      expect(mocks.request).not.toHaveBeenCalled();
+      await f.native("hello world");
+      await act(async () => vi.advanceTimersByTimeAsync(10000));
+      expect(mocks.request).toHaveBeenCalledTimes(1);
+      expect(f.text).toBe("Typed prefix\nhello world.");
+    } finally {
+      await f.close();
+    }
+  },
+);
 it.each(["manual", "thread", "cancel", "send"] as const)(
   "invalidates late polish on %s",
   async (change) => {
     const resolve = deferredRequest();
-    const f = fixture();
+    const f = fixture("cleanup");
     try {
       await f.render();
       await f.native("hello");
@@ -169,7 +194,7 @@ it.each(["manual", "thread", "cancel", "send"] as const)(
 );
 it("pending semantic changes require acceptance and undo restores raw within the same range", async () => {
   const resolve = deferredRequest();
-  const f = fixture();
+  const f = fixture("cleanup");
   try {
     await f.render();
     await f.native("hello");

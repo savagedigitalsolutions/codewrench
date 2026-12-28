@@ -2,6 +2,7 @@ import { assert, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
+import * as Statement from "effect/unstable/sql/Statement";
 
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import { listLinkedPullRequestThreads } from "./linkedThreads.ts";
@@ -180,5 +181,92 @@ it.effect(
         }),
         { threads: [] },
       );
+    }).pipe(Effect.provide(SqlitePersistenceMemory)),
+);
+
+it.effect(
+  "listLinkedPullRequestThreads uses indexed lookups on both UNION ALL branches without scanning orchestration_v2_projection_threads",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const createdAt = "2026-09-01T00:00:00.000Z";
+
+      yield* sql.withTransaction(
+        Effect.gen(function* () {
+          for (let index = 0; index < 200; index++) {
+            yield* sql`
+              INSERT INTO orchestration_v2_projection_threads (
+                thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
+                created_at, updated_at, payload_json
+              ) VALUES (
+                ${`no-pr-${index}`}, 'project-1', ${`No PR ${index}`}, 'codex', 'full-access',
+                'default', ${createdAt}, ${createdAt}, '{"pullRequests":[]}'
+              )
+            `;
+          }
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_threads (
+              thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
+              created_at, updated_at, payload_json
+            ) VALUES (
+              'linked-modern', 'project-1', 'Modern', 'codex', 'full-access', 'default',
+              ${createdAt}, '2026-09-02T00:00:00.000Z',
+              '{"pullRequests":[{"host":"github.com","repository":"acme/web","number":433,"url":"https://github.com/acme/web/pull/433","source":"manual","linkedAt":"2026-09-01T00:00:00.000Z"}]}'
+            )
+          `;
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_threads (
+              thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
+              created_at, updated_at, payload_json
+            ) VALUES (
+              'linked-legacy', 'project-1', 'Legacy', 'codex', 'full-access', 'default',
+              ${createdAt}, ${createdAt},
+              '{"linkedPullRequest":{"projectId":"project-1","repository":"acme/web","number":433,"url":"https://github.com/acme/web/pull/433"}}'
+            )
+          `;
+        }),
+      );
+
+      const queries: Array<readonly [string, ReadonlyArray<unknown>]> = [];
+      const record: Statement.Transformer = (statement) =>
+        Effect.sync(() => {
+          queries.push(statement.compile());
+          return statement;
+        });
+
+      const result = yield* listLinkedPullRequestThreads({
+        host: "github.com",
+        repository: "acme/web",
+        number: 433,
+      }).pipe(Effect.provideService(Statement.CurrentTransformer, record));
+
+      expect(result.threads.map((thread) => thread.id)).toEqual(["linked-modern", "linked-legacy"]);
+
+      const linkedThreadsQuery = queries.find(([query]) =>
+        query.includes("FROM orchestration_v2_projection_thread_pull_request_numbers AS idx"),
+      );
+      expect(linkedThreadsQuery).toBeDefined();
+
+      const assertIndexedPlan = Effect.gen(function* () {
+        const plan = yield* sql.unsafe<{ readonly detail: string }>(
+          `EXPLAIN QUERY PLAN ${linkedThreadsQuery![0]}`,
+          linkedThreadsQuery![1],
+        );
+        const details = plan.map((row) => row.detail).join("\n");
+        const idxSearches = details.match(
+          /SEARCH idx USING (?:COVERING )?PRIMARY KEY \(number=\?\)/g,
+        );
+        const threadSearches = details.match(
+          /SEARCH t USING INDEX sqlite_autoindex_orchestration_v2_projection_threads_1 \(thread_id=\?\)/g,
+        );
+        expect(idxSearches?.length).toBe(2);
+        expect(threadSearches?.length).toBe(2);
+        expect(details).not.toMatch(/\bSCAN (?:t|idx|orchestration_v2_projection_threads)\b/);
+      });
+
+      // Check both without sqlite_stat1 (production default) and after ANALYZE.
+      yield* assertIndexedPlan;
+      yield* sql`ANALYZE`;
+      yield* assertIndexedPlan;
     }).pipe(Effect.provide(SqlitePersistenceMemory)),
 );

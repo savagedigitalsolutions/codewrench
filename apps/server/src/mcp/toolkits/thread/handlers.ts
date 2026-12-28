@@ -1,12 +1,15 @@
 import { refuseDirectorWorker } from "../../directorWorkers.ts";
+import * as OrchestratorService from "../../OrchestratorMcpService.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as AgentDirector from "../../../agents/AgentDirector.ts";
+import { isClaudeAccount } from "../../../director/ClaudeOnlyLanes.ts";
 import {
   type CommandId,
   type RuntimeRequestId,
   ThreadId,
   type OrchestrationV2ThreadProjection,
   type RunId,
+  describeScheduledTaskRunNow,
   OrchestratorMcpFailure,
   type OrchestrationV2Command,
 } from "@t3tools/contracts";
@@ -21,12 +24,19 @@ import {
   readWritableThread,
   requireOtherConversations,
   unavailable,
+  visibleThreads,
 } from "../../threadAccess.ts";
 import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
 import * as ScheduledTasks from "../../../scheduledTasks/ScheduledTaskService.ts";
 import { queuedRunsInDeliveryOrder } from "../../../orchestration-v2/QueuedRunOrder.ts";
 import { crossProjectReach } from "../../agentThreadReach.ts";
 import { ThreadToolkit } from "./tools.ts";
+
+const privateTransferDenied = () =>
+  new OrchestratorMcpFailure({
+    code: "capability_denied",
+    message: "Private thread context must stay with its local owner.",
+  });
 
 function queueEntry(
   projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
@@ -94,7 +104,7 @@ export const ThreadToolkitHandlersLive = ThreadToolkit.toLayer({
         yield* McpInvocationContext.McpInvocationContext,
         "run_scheduled_task_now",
       );
-      const { caller } = yield* readMutationCaller();
+      const { caller, scope } = yield* readMutationCaller();
       if (
         caller.archivedAt !== null ||
         caller.runtimeMode !== "full-access" ||
@@ -105,32 +115,48 @@ export const ThreadToolkitHandlersLive = ThreadToolkit.toLayer({
           message: "Running a scheduled task requires a live full-access/default thread.",
         });
       const scheduler = yield* ScheduledTasks.ScheduledTaskService;
-      const { tasks } = yield* scheduler.list().pipe(Effect.mapError(unavailable));
-      if (!tasks.some((task) => task.id === input.taskId && task.projectId === caller.projectId))
+      // Project membership alone cannot authorize a private or unowned goal wake.
+      const orchestrator = yield* OrchestratorService.OrchestratorMcpService;
+      const { tasks } = yield* orchestrator.listScheduledTasks(scope);
+      if (!tasks.some((task) => task.scheduledTaskId === input.taskId))
         return yield* new OrchestratorMcpFailure({
           code: "invalid_request",
           message: "The task was not found in the calling project.",
         });
-      const { task } = yield* scheduler
+      const runResult = yield* scheduler
         .runNow({ id: input.taskId })
         .pipe(Effect.mapError(unavailable));
+      const { task } = runResult;
+      const outcome =
+        runResult.message !== undefined && runResult.waitingForCapacity !== undefined
+          ? {
+              waitingForCapacity: runResult.waitingForCapacity,
+              waitingUntil: runResult.waitingUntil ?? null,
+              message: runResult.message,
+            }
+          : describeScheduledTaskRunNow(task);
       return {
         taskId: task.id,
         threadId: task.threadId,
         lastRunStatus: task.lastRunStatus,
         runCount: task.runCount,
         nextRunAt: task.nextRunAt,
+        waitingForCapacity: outcome.waitingForCapacity,
+        waitingUntil: outcome.waitingUntil,
+        message: outcome.message,
       };
     }),
   t3_thread_search: (input) =>
     Effect.gen(function* () {
       const { caller } = yield* readCaller();
+      const visible = yield* visibleThreads;
       const threadSearch = yield* ThreadSearch.ThreadSearch;
       const result = yield* threadSearch.search(input).pipe(Effect.mapError(unavailable));
       const everyProject = yield* crossProjectReach;
       return {
         matches: result.matches.filter(
-          (match) => everyProject || match.projectId === caller.projectId,
+          (match) =>
+            (everyProject || match.projectId === caller.projectId) && visible(match.threadId),
         ),
       };
     }),
@@ -140,9 +166,10 @@ export const ThreadToolkitHandlersLive = ThreadToolkit.toLayer({
         yield* McpInvocationContext.McpInvocationContext,
         "t3_thread_fork",
       );
-      const { scope, threads, projection } = yield* readWritableThread();
+      const { scope, threads, projection, privateSource } = yield* readWritableThread();
       // A fork acts on this thread but starts a new one.
       yield* requireOtherConversations(scope);
+      if (privateSource) return yield* privateTransferDenied();
       const commandId = yield* newCommandId();
       const targetThreadId = ThreadId.make(`${commandId}:fork`);
       const result = yield* threads
@@ -161,7 +188,10 @@ export const ThreadToolkitHandlersLive = ThreadToolkit.toLayer({
     }),
   t3_thread_merge_back: (input) =>
     Effect.gen(function* () {
-      const { threads, caller } = yield* readWritableThread(input.targetThreadId);
+      const { threads, caller, privateSource, privateTarget } = yield* readWritableThread(
+        input.targetThreadId,
+      );
+      if (privateSource && !privateTarget) return yield* privateTransferDenied();
       const result = yield* threads
         .dispatch({
           type: "thread.merge_back",
@@ -178,15 +208,18 @@ export const ThreadToolkitHandlersLive = ThreadToolkit.toLayer({
   t3_thread_transfers: (input) =>
     Effect.gen(function* () {
       const { projection } = yield* readThread(input.threadId, ["contextTransfers"]);
+      const visible = yield* visibleThreads;
       return {
-        transfers: projection.contextTransfers.map(
-          ({ id, sourceThreadId, targetThreadId, status }) => ({
+        transfers: projection.contextTransfers
+          .filter(
+            (transfer) => visible(transfer.sourceThreadId) && visible(transfer.targetThreadId),
+          )
+          .map(({ id, sourceThreadId, targetThreadId, status }) => ({
             id,
             sourceThreadId,
             targetThreadId,
             status,
-          }),
-        ),
+          })),
       };
     }),
   t3_thread_configuration: (input) =>
@@ -205,8 +238,11 @@ export const ThreadToolkitHandlersLive = ThreadToolkit.toLayer({
     Effect.gen(function* () {
       const {
         threads,
+        privateSource,
         projection: { thread },
       } = yield* readWritableThread();
+      if (privateSource && !isClaudeAccount(input.modelSelection.instanceId))
+        return yield* privateTransferDenied();
       const type = modelSelectionCommandType(thread.providerInstanceId, input.modelSelection);
       const result = yield* threads
         .dispatch({
@@ -278,6 +314,7 @@ export const ThreadToolkitHandlersLive = ThreadToolkit.toLayer({
       type: "queued-run.edit",
       runId: input.queuedRunId,
       text: input.text,
+      editedByAgent: true,
     })),
   t3_queue_cancel: (input) =>
     dispatch(input.threadId, (common) => ({

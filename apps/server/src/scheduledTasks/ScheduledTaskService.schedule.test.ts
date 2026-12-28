@@ -19,7 +19,10 @@ const decodeUpsertInput = Schema.decodeUnknownEffect(ScheduledTaskUpsertInput);
 it.effect("rejects a stale form save after deletion while preserving explicit-id creates", () =>
   Effect.gen(function* () {
     const dependencies = Layer.mergeAll(
-      Layer.mock(AgentWorkspace.AgentWorkspace)({ list: Effect.succeed([]) }),
+      Layer.mock(AgentWorkspace.AgentWorkspace)({
+        threadAgent: () => Effect.succeed(null),
+        list: Effect.succeed([]),
+      }),
       NodeCrypto.layer,
       Scheduler.layer,
       Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
@@ -62,7 +65,10 @@ it.effect("preserves a due run when a save only pads the scheduled hour", () =>
     yield* TestClock.setTime(DateTime.toEpochMillis(dueAt) - 1_000);
 
     const dependencies = Layer.mergeAll(
-      Layer.mock(AgentWorkspace.AgentWorkspace)({ list: Effect.succeed([]) }),
+      Layer.mock(AgentWorkspace.AgentWorkspace)({
+        threadAgent: () => Effect.succeed(null),
+        list: Effect.succeed([]),
+      }),
       NodeCrypto.layer,
       Scheduler.layer,
       Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
@@ -112,7 +118,10 @@ it.effect("preserves a due run when a save only pads the scheduled hour", () =>
 it.effect("deduplicates new tasks matching project, thread, schedule, and normalized prompt", () =>
   Effect.gen(function* () {
     const dependencies = Layer.mergeAll(
-      Layer.mock(AgentWorkspace.AgentWorkspace)({ list: Effect.succeed([]) }),
+      Layer.mock(AgentWorkspace.AgentWorkspace)({
+        threadAgent: () => Effect.succeed(null),
+        list: Effect.succeed([]),
+      }),
       NodeCrypto.layer,
       Scheduler.layer,
       Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),

@@ -6,6 +6,9 @@
  */
 import type { DirectorItem } from "@t3tools/contracts";
 
+/** The Director charter holds new routine filings independently of dispatch limits. */
+export const INTAKE_QUESTION_LIMIT = 10;
+
 /**
  * The board-wide ceiling: more open questions than this and no new non-urgent work starts in
  * any department. Stop-check asks and repeats of a question already asked do not count.

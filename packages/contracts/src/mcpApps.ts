@@ -29,6 +29,7 @@ export const ExternalMcpProviderScope = Schema.Literals([
   "antigravity",
   "cursor",
   "acp",
+  "director",
 ]);
 export type ExternalMcpProviderScope = typeof ExternalMcpProviderScope.Type;
 
@@ -55,9 +56,14 @@ export const ExternalMcpServerConfig = Schema.Struct({
     ),
   ),
   source: ExternalMcpSource.pipe(Schema.withDecodingDefault(Effect.succeed("manual" as const))),
-  /** Optional provider scopes; empty or `["all"]` attaches to every provider. */
-  providerScopes: Schema.Array(ExternalMcpProviderScope).pipe(
-    Schema.withDecodingDefault(Effect.succeed(["all"] as ReadonlyArray<ExternalMcpProviderScope>)),
+  /**
+   * Who may use this app. Empty or `["all"]` means every provider and the Director on a call;
+   * `["director"]` keeps it to the Director, so no agent is given it. A name this version does not
+   * know, saved by a newer one, stays as it is and gives the app to nobody; refusing it would lose
+   * the whole settings file, and dropping it would give a private app to everyone.
+   */
+  providerScopes: Schema.Array(Schema.String.check(Schema.isMaxLength(128))).pipe(
+    Schema.withDecodingDefault(Effect.succeed(["all"])),
   ),
   /** Optional human note or imported source file path. */
   note: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(400))),

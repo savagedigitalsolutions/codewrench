@@ -5,7 +5,12 @@ import {
   ORCHESTRATION_PROTOCOL_VERSION_TEXT,
 } from "@t3tools/contracts";
 import * as Result from "effect/Result";
-import { FetchHttpClient, type HttpMethod } from "effect/unstable/http";
+import {
+  FetchHttpClient,
+  HttpClient,
+  HttpClientRequest,
+  type HttpMethod,
+} from "effect/unstable/http";
 
 import type { RemoteEnvironmentAuthorization } from "../authorization/service.ts";
 import type { PreparedConnection, PreparedHttpAuthorization } from "../connection/model.ts";
@@ -45,9 +50,15 @@ export function withOrchestrationProtocolHeader(
 const withEnvironmentCredentials = <A, E, R>(
   authorization: PreparedHttpAuthorization | null,
   request: Effect.Effect<A, E, R>,
+  keepalive = false,
 ): Effect.Effect<A, E, R> =>
-  authorization === null
-    ? request.pipe(Effect.provideService(FetchHttpClient.RequestInit, { credentials: "include" }))
+  authorization === null || keepalive
+    ? request.pipe(
+        Effect.provideService(FetchHttpClient.RequestInit, {
+          ...(authorization === null ? { credentials: "include" } : {}),
+          ...(keepalive ? { keepalive } : {}),
+        }),
+      )
     : request;
 
 /**
@@ -120,6 +131,8 @@ export const executeAuthenticatedEnvironmentHttpRequest = Effect.fn(
   }) => Effect.Effect<A, E, R>;
   /** Some endpoints report rejected credentials in a successful response. */
   readonly isUnauthorizedResponse?: (response: NoInfer<A>) => boolean;
+  /** Lets a browser finish the request after its page is gone. The body must stay under 64 KB. */
+  readonly keepalive?: boolean;
 }): Effect.fn.Return<
   A,
   RemoteEnvironmentRequestError,
@@ -167,7 +180,11 @@ export const executeAuthenticatedEnvironmentHttpRequest = Effect.fn(
       const result = yield* executeEnvironmentHttpRequest(
         requestUrl,
         input.timeoutMs,
-        withEnvironmentCredentials(authorization, input.request({ client, headers })),
+        withEnvironmentCredentials(
+          authorization,
+          input.request({ client, headers }),
+          input.keepalive,
+        ),
       ).pipe(Effect.result);
 
       if (Result.isFailure(result)) {
@@ -197,6 +214,130 @@ export const executeAuthenticatedEnvironmentHttpRequest = Effect.fn(
         });
       }
       return result.success;
+    }
+  }).pipe(
+    Effect.timeoutOrElse({
+      duration: input.timeoutMs,
+      orElse: () =>
+        Effect.fail(new RemoteEnvironmentAuthTimeoutError(input.url(httpBaseUrl), input.timeoutMs)),
+    }),
+  );
+});
+
+export interface AuthenticatedEnvironmentFetchResponse {
+  readonly status: number;
+  readonly text: string;
+}
+
+/**
+ * Authenticated raw HTTP request against an environment route outside the typed `HttpApi`
+ * group (e.g. clipboard sync, which returns `304 Not Modified` and lives off `WsRpcGroup`).
+ * Reuses the exact same local-cookie / bearer / Managed-Relay-DPoP auth + 401 refresh loop.
+ */
+export const executeAuthenticatedEnvironmentFetch = Effect.fn(
+  "clientRuntime.state.executeAuthenticatedEnvironmentFetch",
+)(function* (input: {
+  readonly prepared: PreparedConnection;
+  readonly signer: Option.Option<ManagedRelayDpopSigner["Service"]>;
+  readonly remoteAuthorization?: Option.Option<RemoteEnvironmentAuthorization["Service"]>;
+  readonly method: "GET" | "POST";
+  readonly url: (httpBaseUrl: string) => string;
+  readonly timeoutMs: number;
+  readonly jsonBody?: string;
+}): Effect.fn.Return<
+  AuthenticatedEnvironmentFetchResponse,
+  RemoteEnvironmentRequestError,
+  HttpClient.HttpClient
+> {
+  const httpClient = yield* HttpClient.HttpClient;
+  let httpBaseUrl = input.prepared.httpBaseUrl;
+  return yield* Effect.gen(function* () {
+    let rejectedAccessToken: string | undefined;
+    for (;;) {
+      let authorization = input.prepared.httpAuthorization;
+      if (authorization?._tag === "Dpop") {
+        const remote = input.remoteAuthorization;
+        if (remote === undefined || Option.isNone(remote)) {
+          return yield* new RemoteEnvironmentAuthFetchError({
+            message: "No relay authorization service is available for the environment request.",
+            cause: input.prepared.target._tag,
+          });
+        }
+        const current = yield* remote.value
+          .authorizeDpopHttp({
+            expectedEnvironmentId: input.prepared.environmentId,
+            ...(rejectedAccessToken === undefined ? {} : { rejectedAccessToken }),
+          })
+          .pipe(
+            Effect.mapError(
+              (cause) =>
+                new RemoteEnvironmentAuthFetchError({
+                  message: "Could not authorize the environment request.",
+                  cause,
+                }),
+            ),
+          );
+        httpBaseUrl = current.httpBaseUrl;
+        authorization = current.httpAuthorization;
+      }
+
+      const requestUrl = input.url(httpBaseUrl);
+      const authHeaders = yield* buildEnvironmentAuthHeaders(
+        authorization,
+        input.method,
+        requestUrl,
+        input.signer,
+      );
+      const headers: Record<string, string> = {};
+      if (authHeaders.authorization !== undefined) {
+        headers.authorization = authHeaders.authorization;
+      }
+      if (authHeaders.dpop !== undefined) {
+        headers.dpop = authHeaders.dpop;
+      }
+      const baseRequest =
+        input.method === "GET"
+          ? HttpClientRequest.get(requestUrl)
+          : HttpClientRequest.post(requestUrl);
+      const preparedRequest = (
+        input.jsonBody === undefined
+          ? baseRequest
+          : HttpClientRequest.bodyText(baseRequest, input.jsonBody, "application/json")
+      ).pipe(HttpClientRequest.setHeaders(headers));
+
+      const response = yield* withEnvironmentCredentials(
+        authorization,
+        Effect.scoped(
+          httpClient
+            .execute(preparedRequest)
+            .pipe(
+              Effect.flatMap((res) =>
+                res.status === 304
+                  ? Effect.succeed({ status: 304, text: "" })
+                  : res.text.pipe(Effect.map((text) => ({ status: res.status, text }))),
+              ),
+            ),
+        ),
+      ).pipe(
+        Effect.mapError(
+          (cause) =>
+            new RemoteEnvironmentAuthFetchError({
+              message: `Could not reach ${requestUrl}.`,
+              cause,
+            }),
+        ),
+      );
+
+      if (
+        response.status === 401 &&
+        authorization?._tag === "Dpop" &&
+        rejectedAccessToken === undefined
+      ) {
+        rejectedAccessToken = authorization.accessToken;
+        continue;
+      }
+
+      return response;
     }
   }).pipe(
     Effect.timeoutOrElse({

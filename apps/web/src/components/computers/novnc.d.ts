@@ -15,5 +15,7 @@ declare module "@novnc/novnc" {
     focus(): void;
     /** Sends one key press or release as an X keysym with its DOM code. */
     sendKey(keysym: number, code: string | null, down?: boolean): void;
+    /** Sends UTF-8 text to the remote X server clipboard over RFB. */
+    clipboardPasteFrom(text: string): void;
   }
 }

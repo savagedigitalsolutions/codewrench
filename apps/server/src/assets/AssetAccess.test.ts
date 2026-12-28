@@ -505,6 +505,27 @@ describe("AssetAccess", () => {
         kind: "file",
         path: canonicalCssPath,
       });
+      yield* fileSystem.makeDirectory(path.join(root, "media"));
+      for (const [name, mimeType] of [
+        ["media/clip.mp4", "video/mp4"],
+        ["media/voice.mp3", "audio/mpeg"],
+      ] as const) {
+        yield* fileSystem.writeFileString(path.join(root, name), "0123456789");
+        const asset = yield* resolveAsset(token, name);
+        expect(asset).toEqual({
+          kind: "file",
+          path: yield* fileSystem.realPath(path.join(root, name)),
+          mimeType,
+        });
+        if (asset?.kind !== "file") throw new Error("Expected a file");
+        const response = HttpServerResponse.toWeb(yield* assetFileResponse(asset, "bytes=2-5"));
+        expect(response.status).toBe(206);
+        expect(response.headers.get("content-type")).toBe(mimeType);
+        expect(yield* Effect.promise(() => response.text())).toBe("2345");
+      }
+      yield* fileSystem.writeFileString(path.join(root, "notes.txt"), "private notes");
+      expect(yield* resolveAsset(token, "notes.txt")).toBeNull();
+      expect(yield* resolveAsset(token, "../clip.mp4")).toBeNull();
       expect(yield* resolveAsset(token, "../secret.txt")).toBeNull();
       expect(yield* resolveAsset(token, ".env")).toBeNull();
       expect(yield* resolveAsset(`${token}tampered`, "report.html")).toBeNull();
@@ -1294,6 +1315,45 @@ describe("AssetAccess", () => {
         const encoded = yield* Schema.encodeEffect(Schema.fromJsonString(AssetAccessError))(error);
         expect(encoded).not.toContain(url);
       }
+    }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.effect("signs a changed image for one Git object, and only once it has been located", () =>
+    Effect.gen(function* () {
+      const resource = {
+        _tag: "review-image",
+        cwd: "/repo",
+        sourceKind: "branch-range",
+        baseRef: "main",
+        headRef: "feature",
+        side: "before",
+        path: "shots/home page.png",
+      } as const;
+      const objectId = "a".repeat(40);
+      const issued = yield* issueAssetUrl({
+        resource,
+        reviewImage: { kind: "git-blob", cwd: "/repo", objectId, mimeType: "image/png" },
+      });
+      const suffix = issued.relativeUrl.slice(`${ASSET_ROUTE_PREFIX}/`.length);
+      const separator = suffix.indexOf("/");
+      const token = suffix.slice(0, separator);
+      expect(suffix.slice(separator + 1)).toBe("home%20page.png");
+      expect(yield* resolveAsset(token, "home%20page.png")).toEqual({
+        kind: "git-blob",
+        cwd: "/repo",
+        objectId,
+        mimeType: "image/png",
+        expiresAt: issued.expiresAt,
+      });
+
+      const payload = Buffer.from(token.slice(0, token.indexOf(".")), "base64url").toString("utf8");
+      const forged = Buffer.from(payload.replace(objectId, "b".repeat(40))).toString("base64url");
+      expect(
+        yield* resolveAsset(`${forged}${token.slice(token.indexOf("."))}`, "home%20page.png"),
+      ).toBeNull();
+
+      const unlocated = yield* issueAssetUrl({ resource }).pipe(Effect.flip);
+      expect(unlocated._tag).toBe("AssetWorkspaceContextNotFoundError");
     }).pipe(Effect.provide(testLayer)),
   );
 });

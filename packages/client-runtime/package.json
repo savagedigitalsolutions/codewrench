@@ -439,6 +439,22 @@
       "types": "./src/device/duoControl.ts",
       "default": "./src/device/duoControl.ts"
     },
+    "./voice-conversation/director-talk": {
+      "types": "./src/voice-conversation/directorTalk.ts",
+      "default": "./src/voice-conversation/directorTalk.ts"
+    },
+    "./voice-conversation/keep-trying": {
+      "types": "./src/voice-conversation/keepTrying.ts",
+      "default": "./src/voice-conversation/keepTrying.ts"
+    },
+    "./voice-conversation/meter": {
+      "types": "./src/voice-conversation/meter.ts",
+      "default": "./src/voice-conversation/meter.ts"
+    },
+    "./voice-conversation/one-voice": {
+      "types": "./src/voice-conversation/oneVoice.ts",
+      "default": "./src/voice-conversation/oneVoice.ts"
+    },
     "./voice-conversation/protocol": {
       "types": "./src/voice-conversation/protocol.ts",
       "default": "./src/voice-conversation/protocol.ts"
@@ -450,6 +466,10 @@
     "./voice-conversation/director-notices": {
       "types": "./src/voice-conversation/directorNotices.ts",
       "default": "./src/voice-conversation/directorNotices.ts"
+    },
+    "./voice-conversation/speech-failure": {
+      "types": "./src/voice-conversation/speechFailure.ts",
+      "default": "./src/voice-conversation/speechFailure.ts"
     },
     "./voice-conversation/work-updates": {
       "types": "./src/voice-conversation/workUpdates.ts",

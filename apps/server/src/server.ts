@@ -4,10 +4,23 @@ import * as ProviderQuotaStore from "./provider/ProviderQuotaStore.ts";
 import * as DictationPolish from "./voice/DictationPolish.ts";
 import * as DictationPolishContext from "./voice/DictationPolishContext.ts";
 import * as DictationPolishCredentials from "./voice/DictationPolishCredentials.ts";
+import * as ComputerPlannerSend from "./voice/ComputerPlannerSend.ts";
+import * as VoiceComputer from "./voice/VoiceComputer.ts";
 import * as VoiceConversation from "./voice/VoiceConversation.ts";
 import { voiceHttpApiLayer } from "./voice/http.ts";
 import * as VoiceDirectorLlm from "./voice/VoiceDirectorLlm.ts";
+import * as VoiceDirectorStream from "./voice/VoiceDirectorStream.ts";
+import * as VoiceBusinessFacts from "./voice/voiceBusinessFacts.ts";
+import { openCallsRouteLayer } from "./voice/openCallsRoute.ts";
+import * as VoiceCallQuality from "./voice/voiceCallQuality.ts";
+import * as VoiceDirectorApps from "./voice/VoiceDirectorApps.ts";
+import * as VoiceDirectorReminders from "./voice/VoiceDirectorReminders.ts";
 import * as VoiceDirectorTools from "./voice/VoiceDirectorTools.ts";
+import * as VoiceLock from "./voice/VoiceLock.ts";
+import * as VoiceOwnNames from "./voice/VoiceOwnNames.ts";
+import * as VoiceSelfCheck from "./voice/VoiceSelfCheck.ts";
+import * as VoiceTurnEnd from "./voice/VoiceTurnEnd.ts";
+import * as VoiceWorkReports from "./voice/VoiceWorkReports.ts";
 import * as AccountSync from "./cloud/AccountSync.ts";
 import * as AgentBrief from "./agents/AgentBrief.ts";
 import * as AgentGoalFallback from "./agents/AgentGoalFallback.ts";
@@ -30,6 +43,8 @@ import * as DirectorDispatch from "./director/DirectorDispatch.ts";
 import * as DirectorKernel from "./director/DirectorKernel.ts";
 import * as DirectorAskPush from "./director/DirectorAskPush.ts";
 import * as DirectorHealthPush from "./director/DirectorHealthPush.ts";
+import * as DirectorOpsAlert from "./director/DirectorOpsAlert.ts";
+import * as OpsAlert from "./director/OpsAlert.ts";
 import * as DirectorTurnSpend from "./director/DirectorTurnSpend.ts";
 import * as OrgLoader from "./director/OrgLoader.ts";
 import * as AccountRebalance from "./director/AccountRebalance.ts";
@@ -46,6 +61,7 @@ import * as AgentSecrets from "./agents/AgentSecrets.ts";
 import * as ScheduledTaskRuns from "./scheduledTasks/ScheduledTaskRuns.ts";
 import * as AgentWorkspace from "./agents/AgentWorkspace.ts";
 import * as DevicePush from "./push/DevicePush.ts";
+import * as DirectorRing from "./push/DirectorRing.ts";
 import * as RunAttemptObservation from "./routing/RunAttemptObservation.ts";
 import type { RelayManagedEndpointRuntimeConfig } from "@t3tools/contracts/relay";
 import * as Clock from "effect/Clock";
@@ -96,6 +112,7 @@ import * as SqlitePersistence from "./persistence/Layers/Sqlite.ts";
 import * as PullRequestFilesViewed from "./persistence/PullRequestFilesViewed.ts";
 import * as ServerLifecycleEvents from "./serverLifecycleEvents.ts";
 import * as AnalyticsService from "./telemetry/AnalyticsService.ts";
+import * as EffectOutbox from "./orchestration-v2/EffectOutbox.ts";
 import * as ProviderEventIngestor from "./orchestration-v2/ProviderEventIngestor.ts";
 import * as ModelManifest from "./provider/ModelManifest.ts";
 import { modelShareProxyRouteLayer } from "./provider/ModelShareProxy.ts";
@@ -129,6 +146,7 @@ import * as MediaEdit from "./media/MediaEdit.ts";
 import * as MediaService from "./media/MediaService.ts";
 import { computerThreadTitle, signInHolds } from "./computers/ComputerHolds.ts";
 import * as ComputerService from "./computers/ComputerService.ts";
+import { computerClipboardRouteLayer } from "./computers/ComputerClipboardRoute.ts";
 import { computerLiveViewRouteLayer } from "./computers/ComputerLiveViewRoute.ts";
 import * as Podman from "./computers/Podman.ts";
 import * as ComputerActionLog from "./computers/ComputerActionLog.ts";
@@ -166,7 +184,10 @@ import * as VcsProvisioningService from "./vcs/VcsProvisioningService.ts";
 import * as VcsStatusBroadcaster from "./vcs/VcsStatusBroadcaster.ts";
 import * as ProjectCloneTracker from "./project/ProjectCloneTracker.ts";
 import * as GitWorkflowService from "./git/GitWorkflowService.ts";
+import { directorHttpApiLayer } from "./director/http.ts";
+import { reviewHttpApiLayer } from "./review/http.ts";
 import * as ReviewService from "./review/ReviewService.ts";
+import * as ThreadChanges from "./review/ThreadChanges.ts";
 import * as SourceControlProviderRegistry from "./sourceControl/SourceControlProviderRegistry.ts";
 import * as PullRequestReadCache from "./pullRequest/PullRequestReadCache.ts";
 import * as SourceControlRateLimit from "./sourceControl/SourceControlRateLimit.ts";
@@ -700,6 +721,7 @@ const AgentTasksLive = AgentTasks.layer.pipe(
 const DevicePushLive = DevicePush.layer.pipe(
   Layer.provide(PersistenceLayerLive),
   Layer.provide(AgentTasksLive),
+  Layer.provide(ServerSettingsLayerLive),
 );
 
 const RuntimeCoreDependenciesBaseLive = Layer.mergeAll(
@@ -726,13 +748,15 @@ const RuntimeCoreDependenciesBaseLive = Layer.mergeAll(
       // The scout's ledger, for `source_cleared` evidence.
       Layer.provide(PersistenceLayerLive),
     );
+    const DirectorDispatchLive = DirectorDispatch.layer.pipe(Layer.provide(PersistenceLayerLive));
     return Layer.mergeAll(
       Layer.effectDiscard(
         DirectorKernel.DirectorKernel.pipe(Effect.flatMap((kernel) => kernel.start)),
       ).pipe(
         Layer.provideMerge(DirectorKernel.layer),
-        Layer.provide(DirectorDispatch.layer),
-        Layer.provide(DirectorEvidenceLive),
+        Layer.provide(EffectOutbox.layer.pipe(Layer.provide(PersistenceLayerLive))),
+        Layer.provide(DirectorDispatchLive),
+        Layer.provideMerge(DirectorEvidenceLive),
         Layer.provideMerge(DirectorStoreLive),
       ),
       // The Director's scout: on the same heartbeat, turns what each switched-on source finds
@@ -743,7 +767,7 @@ const RuntimeCoreDependenciesBaseLive = Layer.mergeAll(
       ).pipe(
         Layer.provideMerge(DirectorScout.layer),
         Layer.provideMerge(DirectorSessions.layer),
-        Layer.provide(DirectorDispatch.layer),
+        Layer.provide(DirectorDispatchLive),
         Layer.provide(DirectorEvidenceLive),
         Layer.provide(AgentTasksLive),
         Layer.provide(ScoutWorld.layer.pipe(Layer.provide(ProcessRunner.layer))),
@@ -783,6 +807,26 @@ const RuntimeCoreDependenciesBaseLive = Layer.mergeAll(
     Layer.provide(DevicePushLive),
     Layer.provideMerge(DirectorStoreLive),
   ),
+  // Alerts the owner's phone once when work asked for on a Director call ends, and keeps the
+  // result for the next call. Does nothing until `director2.voiceDirectorReportsBack` is on.
+  Layer.effectDiscard(
+    VoiceWorkReports.VoiceWorkReports.pipe(Effect.flatMap((reports) => reports.start)),
+  ).pipe(
+    Layer.provideMerge(VoiceWorkReports.layer),
+    Layer.provide(PersistenceLayerLive),
+    Layer.provide(DevicePushLive),
+    Layer.provideMerge(DirectorStoreLive),
+  ),
+  // Alerts the owner's phone at the time they asked to be reminded on a Director call.
+  Layer.effectDiscard(
+    VoiceDirectorReminders.VoiceDirectorReminders.pipe(
+      Effect.flatMap((reminders) => reminders.start),
+    ),
+  ).pipe(
+    Layer.provideMerge(VoiceDirectorReminders.layer),
+    Layer.provide(PersistenceLayerLive),
+    Layer.provide(DevicePushLive),
+  ),
   // Alerts the owner's phone once when work stops silently: a goal paused or past its wake,
   // or a model provider signed out or failing.
   Layer.effectDiscard(
@@ -792,6 +836,16 @@ const RuntimeCoreDependenciesBaseLive = Layer.mergeAll(
     Layer.provide(ScoutWorld.layer.pipe(Layer.provide(ProcessRunner.layer))),
     Layer.provide(PersistenceLayerLive),
     Layer.provide(DevicePushLive),
+  ),
+  // Posts normal-severity Mission Control ops alerts (never phone pushes) when work stays parked
+  // for capacity over two hours or an account's sign-in is nearing expiry / unauthenticated, and
+  // sends one clear when each condition resolves.
+  Layer.effectDiscard(
+    DirectorOpsAlert.DirectorOpsAlert.pipe(Effect.flatMap((alerts) => alerts.start)),
+  ).pipe(
+    Layer.provideMerge(DirectorOpsAlert.layer),
+    Layer.provide(OpsAlert.layer.pipe(Layer.provide(ProcessRunner.layer))),
+    Layer.provideMerge(DirectorStoreLive),
   ),
   // Carries an agent's final message back to the agent that asked, once the run has settled.
   Layer.effectDiscard(
@@ -862,7 +916,7 @@ const RuntimeCoreDependenciesBaseLive = Layer.mergeAll(
       yield* service.start();
     }),
   ).pipe(
-    Layer.provideMerge(PullRequestSyncReactor.layer),
+    Layer.provideMerge(PullRequestSyncReactor.live),
     Layer.provide(PullRequestServiceLive),
     Layer.provide(ProjectionStoreV2.layer),
   ),
@@ -920,7 +974,12 @@ const RuntimeCoreDependenciesBaseLive = Layer.mergeAll(
   ),
   Layer.provideMerge(AgentWorkspace.layer.pipe(Layer.provide(PersistenceLayerLive))),
   Layer.provideMerge(ProviderRegistryLive),
-  Layer.provideMerge(ProviderQuotaStore.live.pipe(Layer.provide(PersistenceLayerLive))),
+  Layer.provideMerge(
+    ProviderQuotaStore.live.pipe(
+      Layer.provide(PersistenceLayerLive),
+      Layer.provide(ServerSettingsLayerLive),
+    ),
+  ),
   Layer.provideMerge(RoutingDecisionStore.layer.pipe(Layer.provide(PersistenceLayerLive))),
   // The instance registry is the new routing keystone — text generation,
   // adapter lookup, and runtime ingestion all resolve `ProviderInstanceId`
@@ -1004,6 +1063,9 @@ const commandReadinessLayer = HttpRouter.middleware(
   { global: true },
 );
 
+/** One list of the owner's names for both halves of a call. */
+const voiceOwnNamesLayer = VoiceOwnNames.layer.pipe(Layer.provide(VoiceBusinessFacts.layer));
+
 const makeRoutesLayer = Layer.mergeAll(
   Layer.mergeAll(
     HttpApiBuilder.layer(EnvironmentHttpApi).pipe(
@@ -1015,19 +1077,33 @@ const makeRoutesLayer = Layer.mergeAll(
       ),
       Layer.provide(orchestrationHttpApiLayer),
       Layer.provide(pullRequestHttpApiLayer),
+      Layer.provide(reviewHttpApiLayer.pipe(Layer.provide(ThreadChanges.layer))),
+      Layer.provide(directorHttpApiLayer),
       Layer.provide(projectHttpApiLayer),
       Layer.provide(serverEnvironmentHttpApiLayer),
       Layer.provide(modelSharesHttpApiLayer),
       Layer.provide(
-        voiceHttpApiLayer.pipe(
-          Layer.provide(VoiceConversation.layer),
+        Layer.merge(voiceHttpApiLayer, Layer.effectDiscard(VoiceSelfCheck.start)).pipe(
+          Layer.provide(VoiceTurnEnd.layer),
+          Layer.provide(DirectorRing.layer),
+          Layer.provide(VoiceDirectorStream.layer),
+          Layer.provide(VoiceComputer.layer.pipe(Layer.provide(ComputerPlannerSend.layer))),
+          Layer.provide(VoiceConversation.layer.pipe(Layer.provide(voiceOwnNamesLayer))),
+          Layer.provide(VoiceCallQuality.layer),
+          Layer.provide(VoiceLock.layer),
           Layer.provide(
             VoiceDirectorTools.layer.pipe(
-              Layer.provide(
-                VoiceDirectorLlm.VoiceDirectorLlm.layer.pipe(
-                  Layer.provide(DictationPolishCredentials.layer),
-                ),
-              ),
+              Layer.provide(VoiceBusinessFacts.layer),
+              Layer.provide(voiceOwnNamesLayer),
+              Layer.provide(VoiceDirectorApps.layer),
+              Layer.provide(VoiceCallQuality.layer),
+              Layer.provide(VoiceLock.layer),
+            ),
+          ),
+          Layer.provide(
+            VoiceDirectorLlm.VoiceDirectorLlm.layer.pipe(
+              Layer.provide(DictationPolishCredentials.layer),
+              Layer.provide(ModelSharesLive),
             ),
           ),
           Layer.provide(
@@ -1045,8 +1121,10 @@ const makeRoutesLayer = Layer.mergeAll(
     campaignMediaRouteLayer,
     attachmentUploadRouteLayer,
     deviceHubProxyRouteLayer,
+    computerClipboardRouteLayer,
     computerLiveViewRouteLayer,
     modelShareProxyRouteLayer,
+    openCallsRouteLayer.pipe(Layer.provide(VoiceCallQuality.layer)),
     staticAndDevRouteLayer,
     websocketRpcRouteLayer,
   ),

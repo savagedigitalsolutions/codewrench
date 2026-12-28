@@ -113,7 +113,7 @@ describe("resolveQuietMinutes", () => {
 
 describe("formatQuietLabel", () => {
   it("reads minutes then hours", () => {
-    expect(formatQuietLabel(12)).toBe("Quiet for 12m");
-    expect(formatQuietLabel(125)).toBe("Quiet for 2h 5m");
+    expect(formatQuietLabel(12)).toBe("No activity for 12m");
+    expect(formatQuietLabel(125)).toBe("No activity for 2h 5m");
   });
 });

@@ -25,6 +25,7 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import * as ProjectService from "../project/ProjectService.ts";
 import * as WorkspaceFileSystem from "../workspace/WorkspaceFileSystem.ts";
 import * as AgentToolAccess from "./AgentToolAccess.ts";
+import * as ThreadAccess from "./threadAccess.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as AgentGoalsMcpService from "./AgentGoalsMcpService.ts";
 import * as AgentApprovalsMcpService from "./AgentApprovalsMcpService.ts";
@@ -852,19 +853,27 @@ export const PreviewToolkitRegistrationLive = Layer.mergeAll(
   PreviewSnapshotRegistrationLive,
 );
 
+// One layer value, so both toolkits share the same memoized orchestrator instance.
+const OrchestratorServicesLive = Layer.merge(
+  OrchestratorMcpService.layer,
+  ThreadMetadataMcpService.layer,
+).pipe(Layer.provide(ThreadAccess.threadManagementLayer));
+
 export const OrchestratorToolkitRegistrationLive = McpServer.toolkit(OrchestratorToolkit).pipe(
   Layer.provide(OrchestratorToolkitHandlersLive),
   // Before the orchestrator layer so the team service shares its one instance.
-  Layer.provide(AgentTeamMcpService.layer),
-  Layer.provide(OrchestratorMcpService.layer),
-  Layer.provide(ThreadMetadataMcpService.layer),
+  Layer.provide(AgentTeamMcpService.layer.pipe(Layer.provide(ThreadAccess.threadManagementLayer))),
+  Layer.provide(OrchestratorServicesLive),
   Layer.provide(AgentGoalsMcpService.layer),
   Layer.provide(AgentSecretsMcpService.layer),
   Layer.provide(AgentApprovalsMcpService.layer),
 );
 
+// run_scheduled_task_now reads OrchestratorMcpService. Toolkit services come from the
+// registration layer, not the call, so it must be provided here.
 export const ThreadToolkitRegistrationLive = McpServer.toolkit(ThreadToolkit).pipe(
   Layer.provide(ThreadToolkitHandlersLive),
+  Layer.provide(OrchestratorServicesLive),
 );
 
 // The Director's board tools and the worker's evidence_submit.

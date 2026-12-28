@@ -149,3 +149,52 @@ export class ComputerError extends Schema.TaggedError<ComputerError>()("Computer
 export const computerLiveViewPath = (agentId: string) =>
   `/api/computers/${encodeURIComponent(agentId)}/rfb`;
 export const COMPUTER_LIVE_VIEW_ROUTE = "/api/computers/:agentId/rfb";
+/**
+ * The live view's socket closes with this when a viewer asked for the control they had before a
+ * dropped connection and it is no longer theirs. They can still watch, or take control anew.
+ */
+export const COMPUTER_CONTROL_NOT_RETURNED_CLOSE_CODE = 4409;
+
+export const COMPUTER_CLIPBOARD_MAX_TEXT_BYTES = 2 * 1024 * 1024;
+export const COMPUTER_CLIPBOARD_MAX_IMAGE_BYTES = 16 * 1024 * 1024;
+
+export const ComputerClipboardContent = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("empty"),
+    hash: Schema.String,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("text"),
+    text: Schema.String,
+    hash: Schema.String,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("image"),
+    mimeType: Schema.Literal("image/png"),
+    imagePngBase64: Schema.String,
+    hash: Schema.String,
+  }),
+]);
+export type ComputerClipboardContent = typeof ComputerClipboardContent.Type;
+
+export const ComputerClipboardWriteInput = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("text"),
+    text: Schema.String,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("image"),
+    imagePngBase64: Schema.String,
+  }),
+]);
+export type ComputerClipboardWriteInput = typeof ComputerClipboardWriteInput.Type;
+
+export const ComputerClipboardWriteResult = Schema.Struct({
+  hash: Schema.String,
+});
+export type ComputerClipboardWriteResult = typeof ComputerClipboardWriteResult.Type;
+
+/** Path of an agent computer's clipboard sync HTTP endpoint (GET / POST). */
+export const computerClipboardPath = (agentId: string) =>
+  `/api/computers/${encodeURIComponent(agentId)}/clipboard`;
+export const COMPUTER_CLIPBOARD_ROUTE = "/api/computers/:agentId/clipboard";

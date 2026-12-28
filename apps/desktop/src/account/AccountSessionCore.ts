@@ -20,6 +20,15 @@ export interface AccountState {
   readonly identity: AccountIdentity | null;
 }
 
+/**
+ * Why the signed-in account changed. Only `signed_out` is the owner's own choice to leave: a
+ * `refresh_rejected` sign-in merely ran out, and the same account may come back.
+ */
+export interface AccountIdentityChange {
+  readonly userId: string | null;
+  readonly reason: "signed_in" | "signed_out" | "refresh_rejected";
+}
+
 export interface AccountSignInResult {
   readonly status: "signed_in" | "cancelled" | "failed";
   readonly message?: string;
@@ -69,8 +78,17 @@ export function createAccountSessionCore(input: AccountSessionCoreInput) {
     identity: value ? readAccountIdentity(value) : null,
   });
 
-  const setTokens = async (next: AccountTokens | null) => {
+  const identityChanges = new Set<(change: AccountIdentityChange) => void>();
+  const setTokens = async (
+    next: AccountTokens | null,
+    reason: AccountIdentityChange["reason"] = next ? "signed_in" : "refresh_rejected",
+  ) => {
+    const previous = stateOf(tokens).identity?.userId;
     tokens = next;
+    const userId = stateOf(next).identity?.userId;
+    // Signing out counts even when an expired sign-in had already left nobody signed in.
+    if (previous !== userId || reason === "signed_out")
+      for (const notify of identityChanges) notify({ userId: userId ?? null, reason });
     // A failed write loses persistence, not the session: it lasts until the app quits.
     await input.saveTokens(next).catch(() => undefined);
     input.onChange(stateOf(next));
@@ -124,6 +142,16 @@ export function createAccountSessionCore(input: AccountSessionCoreInput) {
   };
 
   return {
+    activeLocalOwner: async () => {
+      await ensureLoaded();
+      return tokens && tokens.expiresAtEpochMs > input.now()
+        ? (stateOf(tokens).identity?.userId ?? null)
+        : null;
+    },
+    onIdentityChange: (notify: (change: AccountIdentityChange) => void) => {
+      identityChanges.add(notify);
+      return () => identityChanges.delete(notify);
+    },
     getState: async (): Promise<AccountState> => {
       await ensureLoaded();
       return stateOf(tokens);
@@ -193,7 +221,7 @@ export function createAccountSessionCore(input: AccountSessionCoreInput) {
       await ensureLoaded();
       signInAbort?.abort();
       const current = tokens;
-      await setTokens(null);
+      await setTokens(null, "signed_out");
       const config = input.config;
       if (!current?.refreshToken || !config) return;
       void input

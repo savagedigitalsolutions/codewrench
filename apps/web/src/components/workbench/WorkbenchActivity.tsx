@@ -440,9 +440,9 @@ export function SessionPurposePreview({
 }
 
 const SESSION_CHIP_TEXT =
-  "sr-only @[520px]/chat-header:not-sr-only @[520px]/chat-header:max-w-40 @[520px]/chat-header:truncate";
+  "sr-only @[720px]/chat-header:not-sr-only @[720px]/chat-header:max-w-40 @[720px]/chat-header:truncate";
 const SESSION_MODEL_CHIP_TEXT =
-  "sr-only @[520px]/chat-header:not-sr-only @[520px]/chat-header:max-w-52 @[520px]/chat-header:truncate";
+  "sr-only @[720px]/chat-header:not-sr-only @[720px]/chat-header:max-w-52 @[720px]/chat-header:truncate";
 
 /**
  * Which machine a conversation lives on and which account, model, and effort are selected for it
@@ -628,7 +628,7 @@ function ConversationIdentity({
         />
       )}
       <Badge
-        className="max-w-full"
+        className="min-w-5 max-w-full shrink"
         size="sm"
         title={where.title}
         variant={
@@ -636,7 +636,7 @@ function ConversationIdentity({
         }
       >
         {where.tone === "remote" ? <Server aria-hidden /> : <Monitor aria-hidden />}
-        {/* Below ~520px the header shows icons only; the text stays for screen readers. */}
+        {/* Below ~720px the header shows icons only; the text stays for screen readers. */}
         <span className={SESSION_CHIP_TEXT}>{where.text}</span>
       </Badge>
       {showModelBadge && (
@@ -644,7 +644,7 @@ function ConversationIdentity({
           <TooltipTrigger
             render={
               <Badge
-                className="max-w-full"
+                className="min-w-5 max-w-full shrink"
                 size="sm"
                 title={model.title}
                 variant={model.mismatch ? "warning" : "secondary"}
@@ -653,7 +653,7 @@ function ConversationIdentity({
           >
             <Cpu aria-hidden />
             <span
-              className="max-w-28 truncate @[520px]/chat-header:hidden"
+              className="max-w-28 truncate @max-[400px]/chat-header:hidden @[720px]/chat-header:hidden"
               data-wb-session-model-compact=""
             >
               {compactModelText}
@@ -683,7 +683,7 @@ export function WorkbenchSessionIdentity({
   const hasDraft = useComposerDraftStore((s) => s.getDraftThreadByRef(scopedRef) !== null);
   if (!started && !hasDraft && !agent) return null;
   return (
-    <div data-wb-session-bar="">
+    <div data-wb-session-bar="identity">
       {agent && (
         <Tooltip>
           <TooltipTrigger

@@ -58,6 +58,10 @@ const agents = [
   makeAgent("n", "Newbie", null),
   makeAgent("t1", "Twin", "thread-t1"),
   makeAgent("t2", "twin", "thread-t2"),
+  makeAgent("org:finance-admin", "Private Records", null, {
+    threadIds: ["local-secondary"],
+    goals: [{ id: "hidden", title: "Local details", status: "active" }],
+  }),
   makeAgent("z", "Retired", "thread-z", { archivedAt: "2026-10-01T00:00:00.000Z" }),
 ];
 
@@ -524,4 +528,53 @@ it.effect("counts an automatic reply at the depth of the ask it answers, not as 
     assert.include(refused.message, "3 agent messages deep");
     assert.deepEqual(yield* Ref.get(atCap.requested), []);
   }),
+);
+
+it.effect(
+  "omits private agents outside the local owner and refuses assignment before provisioning",
+  () =>
+    Effect.gen(function* () {
+      const { service, sent, prepared, records } = yield* harness();
+      const local = {
+        ...scopeFor("local-secondary"),
+        providerInstanceId: ProviderInstanceId.make("local"),
+      };
+      for (const scope of [
+        scopeFor("thread-a"),
+        scopeFor("local-secondary"),
+        { ...local, threadId: ThreadId.make("thread-a") },
+      ]) {
+        const listed = yield* service.list(scope);
+        assert.notInclude(
+          listed.agents.map((agent) => agent.currentGoal),
+          "Local details",
+        );
+        assert.notInclude(
+          listed.agents.map((agent) => agent.agentId),
+          "org:finance-admin",
+        );
+      }
+      const own = yield* service.list(local);
+      assert.equal(own.agents.find((agent) => agent.isYou)?.currentGoal, "Local details");
+      for (const agent of ["org:finance-admin", "Private Records", "Private Record"]) {
+        const denied = yield* Effect.flip(
+          service.send(scopeFor("thread-a"), { agent, message: "fixture" }),
+        );
+        if (agent !== "org:finance-admin") assert.notInclude(denied.message, "org:finance-admin");
+        assert.equal(denied.code, "invalid_request");
+      }
+      yield* Effect.flip(service.send(local, { agent: "Alpha", message: "private" }));
+      yield* Effect.flip(
+        service.create(local, {
+          name: "Outside",
+          description: "fixture",
+          instructions: "fixture",
+          message: "fixture",
+          clientRequestId: "blocked",
+        }),
+      );
+      assert.equal((yield* Ref.get(records)).length, agents.length);
+      assert.isEmpty(yield* Ref.get(prepared));
+      assert.isEmpty(yield* Ref.get(sent));
+    }),
 );

@@ -36,6 +36,8 @@ export const updatePreferences = (
 
 export const loadOrCreateAgentAwarenessDeviceId = () =>
   runStorage((storage) => storage.loadOrCreateAgentAwarenessDeviceId);
+export const loadOrCreateDirectorPhoneKey = () =>
+  runStorage((storage) => storage.loadOrCreateDirectorPhoneKey);
 export const loadAgentAwarenessDeviceId = () =>
   runStorage((storage) => storage.loadAgentAwarenessDeviceId);
 export const loadAgentAwarenessRegistrationRecord = () =>

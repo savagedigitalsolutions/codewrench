@@ -6,6 +6,8 @@ import { afterEach, expect, it, vi } from "vite-plus/test";
 import { CalmBoardRow } from "./CalmBoardRow";
 
 vi.mock("react-native", () => ({
+  KeyboardAvoidingView: "div",
+  Platform: { OS: "ios" },
   View: "div",
   Modal: "section",
   Text: "span",

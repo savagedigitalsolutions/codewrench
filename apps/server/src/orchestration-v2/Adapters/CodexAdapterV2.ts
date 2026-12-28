@@ -33,7 +33,11 @@ import {
 import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 import { HostProcessEnvironment } from "@t3tools/shared/hostProcess";
 import { dynamicToolTitle } from "@t3tools/shared/toolActivity";
-import { getModelSelectionStringOptionValue, modelSelectionsEqual } from "@t3tools/shared/model";
+import {
+  codexModelFamily,
+  getModelSelectionStringOptionValue,
+  modelSelectionsEqual,
+} from "@t3tools/shared/model";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import type {
   ChatAttachment,
@@ -70,6 +74,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -724,6 +729,9 @@ export function buildCodexTurnStartParams(input: {
     );
     const effort =
       selectedEffort === undefined ? undefined : yield* decodeTurnReasoningEffort(selectedEffort);
+    const fallbackEffort =
+      codexModelFamily(input.modelSelection.model) === "gpt-6.3-astra" ? "high" : "medium";
+    const resolvedEffort = effort ?? fallbackEffort;
     const serviceTier =
       input.omitServiceTier === true
         ? undefined
@@ -735,11 +743,12 @@ export function buildCodexTurnStartParams(input: {
     const additionalContext =
       input.hasT3Mcp === true
         ? buildCodexAdditionalContext(
-            { model: input.modelSelection.model, reasoningEffort: effort ?? "medium" },
+            { model: input.modelSelection.model, reasoningEffort: resolvedEffort },
             {
               browser: input.browserToolsAvailable ?? true,
               device: input.deviceToolsAvailable ?? false,
             },
+            { subscriptionSharing: input.omitServiceTier === true },
           )
         : undefined;
     const collaborationMode: CodexSchema.ClientRequest__CollaborationMode | undefined =
@@ -749,7 +758,7 @@ export function buildCodexTurnStartParams(input: {
             mode: input.runtimePolicy.interactionMode === "plan" ? "plan" : "default",
             settings: {
               model: input.modelSelection.model,
-              reasoning_effort: effort ?? "medium",
+              reasoning_effort: resolvedEffort,
               ...(developerInstructions === undefined
                 ? {}
                 : { developer_instructions: developerInstructions }),
@@ -1015,6 +1024,26 @@ function codexErrorInfoCode(value: unknown): string | null {
     return null;
   }
   return Object.keys(value)[0] ?? null;
+}
+
+const CODEX_TOKEN_EXPIRED_PATTERN =
+  /\bauth\s+error\s+code:\s*token_expired\b|provided\s+authentication\s+token\s+is\s+expired/i;
+
+export function isCodexTokenExpiredError(
+  error:
+    | {
+        readonly message?: string | null;
+        readonly additionalDetails?: string | null;
+      }
+    | null
+    | undefined,
+): boolean {
+  if (!error) return false;
+  return (
+    (typeof error.message === "string" && CODEX_TOKEN_EXPIRED_PATTERN.test(error.message)) ||
+    (typeof error.additionalDetails === "string" &&
+      CODEX_TOKEN_EXPIRED_PATTERN.test(error.additionalDetails))
+  );
 }
 
 interface ActiveCodexTurnContext {
@@ -1478,7 +1507,7 @@ export type CodexAdapterV2DriverEnv =
 
 export const createCodexAdapterV2 = (
   { instanceId, environment, enabled, config }: ProviderAdapterDriverCreateInput<CodexSettings>,
-  hooks: Pick<CodexAdapterV2Options, "onUsageLimits" | "resolveRuntime"> & {
+  hooks: Pick<CodexAdapterV2Options, "onUsageLimits" | "resolveRuntime" | "onAuthTokenExpired"> & {
     /** True while the user's skills should stay out of a shadow home. */
     readonly hideSkillListing?: Effect.Effect<boolean>;
   } = {},
@@ -1580,6 +1609,12 @@ export interface CodexAdapterV2Options {
   readonly clientFactory: CodexAppServerClientFactoryShape;
   readonly onUsageLimits?: ServerProviderShape["applyUsageLimits"];
   /**
+   * Called when Codex reports an expired/revoked bearer token (for example a 401
+   * `token_expired` after a subscription tier upgrade) so managed auth can renew
+   * the token file immediately instead of waiting for the cached JWT expiry.
+   */
+  readonly onAuthTokenExpired?: () => Effect.Effect<void>;
+  /**
    * Resolves launch settings when each session opens, replacing `settings` and
    * `environment`. Managed ChatGPT sign-in uses it to launch the T3-installed
    * Codex with a current access token.
@@ -1662,22 +1697,108 @@ export function makeCodexAdapterV2(adapterOptions: CodexAdapterV2Options): Provi
               }),
             ),
           );
-        const initialized = yield* Ref.make(false);
-        const ensureInitialized = Effect.gen(function* () {
-          const alreadyInitialized = yield* Ref.get(initialized);
-          if (alreadyInitialized) {
-            return;
-          }
+        type CodexInitializeState =
+          | { readonly _tag: "NotStarted" }
+          | {
+              readonly _tag: "Starting";
+              readonly deferred: Deferred.Deferred<void, CodexErrors.CodexAppServerError>;
+            }
+          | { readonly _tag: "Started" };
+        type CodexInitializeAction =
+          | { readonly _tag: "done" }
+          | {
+              readonly _tag: "await";
+              readonly deferred: Deferred.Deferred<void, CodexErrors.CodexAppServerError>;
+            }
+          | {
+              readonly _tag: "start";
+              readonly deferred: Deferred.Deferred<void, CodexErrors.CodexAppServerError>;
+            };
 
-          yield* client.request("initialize", {
-            // Codex uses the client name as the request originator, so sessions
-            // identify themselves exactly like the provider probe.
-            clientInfo: buildCodexInitializeParams().clientInfo,
-            capabilities: CODEX_CLIENT_CAPABILITIES,
-          });
+        const initializeState = yield* Ref.make<CodexInitializeState>({ _tag: "NotStarted" });
+        let initializeRequestAccepted = false;
+        const runInitialize = Effect.gen(function* () {
+          if (!initializeRequestAccepted) {
+            yield* client.request("initialize", {
+              // Codex uses the client name as the request originator, so sessions
+              // identify themselves exactly like the provider probe.
+              clientInfo: buildCodexInitializeParams().clientInfo,
+              capabilities: CODEX_CLIENT_CAPABILITIES,
+            });
+            initializeRequestAccepted = true;
+          }
           yield* client.notify("initialized", undefined);
-          yield* Ref.set(initialized, true);
         });
+        const ensureInitialized: Effect.Effect<void, CodexErrors.CodexAppServerError> = Effect.gen(
+          function* () {
+            const current = yield* Ref.get(initializeState);
+            if (current._tag === "Started") {
+              return;
+            }
+
+            const deferred = yield* Effect.uninterruptible(
+              Effect.gen(function* () {
+                const candidate = Deferred.makeUnsafe<void, CodexErrors.CodexAppServerError>();
+                const action = yield* Ref.modify(
+                  initializeState,
+                  (state): readonly [CodexInitializeAction, CodexInitializeState] => {
+                    switch (state._tag) {
+                      case "Started":
+                        return [{ _tag: "done" }, state];
+                      case "Starting":
+                        return [{ _tag: "await", deferred: state.deferred }, state];
+                      case "NotStarted":
+                        return [
+                          { _tag: "start", deferred: candidate },
+                          { _tag: "Starting", deferred: candidate },
+                        ];
+                    }
+                  },
+                );
+                if (action._tag === "done") {
+                  return undefined;
+                }
+                if (action._tag === "await") {
+                  return action.deferred;
+                }
+
+                const settle = (exit: Exit.Exit<void, CodexErrors.CodexAppServerError>) =>
+                  (Exit.isSuccess(exit)
+                    ? Ref.set(initializeState, { _tag: "Started" })
+                    : Ref.update(initializeState, (state): CodexInitializeState =>
+                        state._tag === "Starting" && state.deferred === action.deferred
+                          ? { _tag: "NotStarted" }
+                          : state,
+                      )
+                  ).pipe(Effect.andThen(Deferred.done(action.deferred, exit)));
+
+                // Fork the handshake into the session scope so interrupting one
+                // caller cannot abort an in-flight initialize RPC and cause a
+                // follow-up caller to send a duplicate initialize request.
+                const fiber = yield* Effect.interruptible(runInitialize).pipe(
+                  Effect.onExit(settle),
+                  Effect.ignoreCause,
+                  Effect.forkIn(scope, { startImmediately: true }),
+                );
+                // If the session scope was already closed before the fiber
+                // started, its internal onExit will not run; settle immediately
+                // so waiters never hang on an unresolved Deferred.
+                const immediateExit = fiber.pollUnsafe();
+                if (immediateExit !== undefined && Exit.isFailure(immediateExit)) {
+                  yield* settle(immediateExit);
+                }
+                return action.deferred;
+              }),
+            );
+
+            if (deferred === undefined) {
+              return;
+            }
+            // Waiting stays interruptible while the session-scoped handshake
+            // finishes for all concurrent and subsequent callers.
+            return yield* Deferred.await(deferred);
+          },
+        );
         const now = yield* DateTime.now;
         const session = providerSession({
           providerSessionId: input.providerSessionId,
@@ -4011,8 +4132,33 @@ export function makeCodexAdapterV2(adapterOptions: CodexAdapterV2Options): Provi
           }).pipe(Effect.orDie, turnTerminalizationPermit.withPermits(1)),
         );
 
+        const lastAuthTokenRefreshAtMs = yield* Ref.make(0);
+        const maybeTriggerAuthTokenRefresh = (
+          error:
+            | {
+                readonly message?: string | null;
+                readonly additionalDetails?: string | null;
+              }
+            | null
+            | undefined,
+        ) =>
+          Effect.gen(function* () {
+            if (!adapterOptions.onAuthTokenExpired || !isCodexTokenExpiredError(error)) {
+              return;
+            }
+            const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+            const shouldRefresh = yield* Ref.modify(lastAuthTokenRefreshAtMs, (previous) =>
+              nowMs - previous >= 10_000 ? [true, nowMs] : [false, previous],
+            );
+            if (!shouldRefresh) return;
+            yield* adapterOptions
+              .onAuthTokenExpired()
+              .pipe(Effect.ignoreCause, Effect.forkIn(scope, { startImmediately: true }));
+          });
+
         yield* client.handleServerNotification("error", (payload) =>
           Effect.gen(function* () {
+            yield* maybeTriggerAuthTokenRefresh(payload.error);
             const context = yield* awaitActiveTurn(payload.turnId);
             if (context === undefined) {
               return;
@@ -5440,6 +5586,7 @@ export function makeCodexAdapterV2(adapterOptions: CodexAdapterV2Options): Provi
 
         yield* client.handleServerNotification("turn/completed", (payload) =>
           Effect.gen(function* () {
+            yield* maybeTriggerAuthTokenRefresh(payload.turn.error);
             const context = (yield* Ref.get(activeTurns)).get(payload.turn.id);
             if (context === undefined) {
               return;

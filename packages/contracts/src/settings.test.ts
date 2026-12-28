@@ -1319,6 +1319,35 @@ describe("runs that recover", () => {
     expect(() => decodeServerSettings({ maxConcurrentRuns: 0 })).toThrow();
     expect(() => decodeServerSettingsPatch({ maxConcurrentRuns: 1.5 })).toThrow();
   });
+
+  it("validates optional per-provider maxConcurrentRuns on providerInstances", () => {
+    const decoded = decodeServerSettings({
+      providerInstances: {
+        local: {
+          driver: "claudeAgent",
+          maxConcurrentRuns: 6,
+        },
+        uncapped: {
+          driver: "claudeAgent",
+          maxConcurrentRuns: null,
+        },
+      },
+    });
+    expect(decoded.providerInstances[ProviderInstanceId.make("local")]?.maxConcurrentRuns).toBe(6);
+    expect(
+      decoded.providerInstances[ProviderInstanceId.make("uncapped")]?.maxConcurrentRuns,
+    ).toBeNull();
+    expect(() =>
+      decodeServerSettings({
+        providerInstances: {
+          local: {
+            driver: "claudeAgent",
+            maxConcurrentRuns: 0,
+          },
+        },
+      }),
+    ).toThrow();
+  });
 });
 
 describe("shared sidebar thread sort", () => {
@@ -1360,6 +1389,28 @@ describe("ServerSettings shared sidebar Hide automation and project sort order",
     expect(() => decodeServerSettingsPatch({ sidebarHideAutomation: "no" })).toThrow();
     expect(() =>
       decodeServerSettingsPatch({ sharedSidebarProjectSortOrder: "alphabetical" }),
+    ).toThrow();
+  });
+});
+
+describe("ServerSettings sharedSidebarProjectGroupingMode", () => {
+  it("leaves sharedSidebarProjectGroupingMode absent in older settings snapshots", () => {
+    const settings = decodeServerSettings({});
+    expect(settings.sharedSidebarProjectGroupingMode).toBeUndefined();
+  });
+
+  it.each(["repository", "repository_path", "separate"] as const)(
+    "round-trips %s and rejects invalid values",
+    (mode) => {
+      const input = { sharedSidebarProjectGroupingMode: mode };
+      expect(encodeServerSettings(decodeServerSettings(input))).toMatchObject(input);
+      expect(decodeServerSettingsPatch(input)).toEqual(input);
+    },
+  );
+
+  it("rejects invalid sharedSidebarProjectGroupingMode values", () => {
+    expect(() =>
+      decodeServerSettingsPatch({ sharedSidebarProjectGroupingMode: "grouped" }),
     ).toThrow();
   });
 });

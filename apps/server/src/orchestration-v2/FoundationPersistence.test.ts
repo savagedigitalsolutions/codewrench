@@ -5,12 +5,14 @@ import {
   CheckpointRef,
   CheckpointScopeId,
   CommandId,
+  ContextHandoffId,
   ContextTransferId,
   EventId,
   MessageId,
   type ModelSelection,
   NodeId,
   type OrchestrationV2AppThread,
+  type OrchestrationV2ContextHandoff,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2Run,
   type OrchestrationV2ThreadProjection,
@@ -41,11 +43,18 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as Statement from "effect/unstable/sql/Statement";
 
 import { LIVE_STREAM_MAX_ITEMS, LiveStreamBufferError } from "./LiveStreamBudget.ts";
+
+const encodeUnknownJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
+import {
+  MAX_COMMAND_EXECUTION_OUTPUT_BYTES,
+  MAX_CONTEXT_HANDOFF_OMITTED_ITEM_IDS,
+  MAX_DYNAMIC_TOOL_OUTPUT_BYTES,
+} from "./EventPayloadBounds.ts";
 import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
 import * as IdAllocator from "./IdAllocator.ts";
@@ -423,14 +432,313 @@ it.layer(TestLayer)("orchestration V2 foundation persistence", (it) => {
         if (fullEvent.type !== "turn-item.updated") return;
         assert.equal(fullEvent.payload.type, "dynamic_tool");
         if (fullEvent.payload.type !== "dynamic_tool") return;
-        assert.deepEqual(fullEvent.payload.output, output);
+        const persistedOutput = fullEvent.payload.output as Record<string, unknown>;
+        assert.equal(persistedOutput.truncated, true);
+        assert.equal(persistedOutput.maxBytes, MAX_DYNAMIC_TOOL_OUTPUT_BYTES);
+        assert.isAbove(persistedOutput.originalBytes as number, 9 * 1024 * 1024);
+        assert.include(persistedOutput.preview as string, "first line");
+        assert.isAtMost(
+          Buffer.byteLength(encodeUnknownJson(persistedOutput), "utf8"),
+          MAX_DYNAMIC_TOOL_OUTPUT_BYTES,
+        );
         const detail = (yield* projections.getThreadProjection(thread.id)).turnItems.find(
           (item) => item.id === tool.id,
         )!;
         assert.equal(detail.type, "dynamic_tool");
-        if (detail.type === "dynamic_tool") assert.deepEqual(detail.output, output);
+        if (detail.type === "dynamic_tool")
+          assert.deepEqual(detail.output, fullEvent.payload.output);
       }),
     ),
+  );
+
+  it.effect(
+    "bounds oversized command_execution outputs in orchestration_events and projection tables while preserving outputIndicatesFailure",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const sink = yield* EventSink.EventSinkV2;
+          const store = yield* EventStore.EventStoreV2;
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          const now = yield* DateTime.now;
+          const thread = makeThread(ThreadId.make("thread:large-command-output"), now);
+          const rawOutput = `${'"\\'.repeat(10_000)}\ncat: missing-file: No such file or directory\n${"x".repeat(500_000)}`;
+          const originalBytes = Buffer.byteLength(rawOutput, "utf8");
+          const commandItem: OrchestrationV2TurnItem = {
+            id: TurnItemId.make("cmd:large-output"),
+            type: "command_execution",
+            threadId: thread.id,
+            runId: null,
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            status: "completed",
+            title: "Run shell command",
+            input: "cat missing-file",
+            output: rawOutput,
+            exitCode: 0,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+          };
+          const [created, written] = yield* sink.write({
+            events: [
+              threadCreatedEvent({ id: "event:large-command-output:created", thread, now }),
+              {
+                id: EventId.make("event:large-command-output:updated"),
+                type: "turn-item.updated",
+                threadId: thread.id,
+                occurredAt: now,
+                payload: commandItem,
+              },
+            ],
+          });
+          // Wire stream omits output while preserving outputIndicatesFailure.
+          const pull = yield* Stream.toPull(
+            sink.stream({
+              threadId: thread.id,
+              afterSequence: created!.sequence,
+              bounded: true,
+            }),
+          );
+          const replayed = yield* pull;
+          assert.lengthOf(replayed, 1);
+          const wireEvent = replayed[0]!.event;
+          assert.equal(wireEvent.type, "turn-item.updated");
+          if (
+            wireEvent.type === "turn-item.updated" &&
+            wireEvent.payload.type === "command_execution"
+          ) {
+            assert.notProperty(wireEvent.payload, "output");
+            assert.equal(wireEvent.payload.outputIndicatesFailure, true);
+          }
+
+          // Persisted event store row is bounded to <= MAX_COMMAND_EXECUTION_OUTPUT_BYTES.
+          const persisted = yield* store.read({ threadId: thread.id }).pipe(Stream.runCollect);
+          const fullEvent = persisted.find(
+            (stored) => stored.sequence === written!.sequence,
+          )!.event;
+          assert.equal(fullEvent.type, "turn-item.updated");
+          if (fullEvent.type !== "turn-item.updated") return;
+          assert.equal(fullEvent.payload.type, "command_execution");
+          if (fullEvent.payload.type !== "command_execution") return;
+          assert.isString(fullEvent.payload.output);
+          assert.isAtMost(
+            Buffer.byteLength(encodeUnknownJson(fullEvent.payload.output), "utf8"),
+            MAX_COMMAND_EXECUTION_OUTPUT_BYTES,
+          );
+          assert.include(
+            fullEvent.payload.output!,
+            `[output truncated: ${originalBytes} bytes total; persisted max ${MAX_COMMAND_EXECUTION_OUTPUT_BYTES} bytes]`,
+          );
+          assert.equal(fullEvent.payload.outputIndicatesFailure, true);
+
+          // Projection table mirrors the exact bounded payload and failure signal.
+          const projected = (yield* projections.getThreadProjection(thread.id)).turnItems.find(
+            (item) => item.id === commandItem.id,
+          )!;
+          assert.equal(projected.type, "command_execution");
+          if (projected.type === "command_execution") {
+            assert.equal(projected.output, fullEvent.payload.output);
+            assert.equal(projected.outputIndicatesFailure, true);
+          }
+        }),
+      ),
+  );
+
+  it.effect(
+    "bounds and deduplicates back-to-back context-handoff.updated events while preserving full projections across rebuild",
+    () =>
+      Effect.gen(function* () {
+        const sink = yield* EventSink.EventSinkV2;
+        const store = yield* EventStore.EventStoreV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+        const now = yield* DateTime.now;
+        const thread = makeThread(ThreadId.make("thread:handoff-dedup"), now);
+        const manyOmittedIds = Array.from({ length: 2_498 }, (_, index) =>
+          TurnItemId.make(`turn-item:${"x".repeat(120)}:${index}`),
+        );
+        const keptItemId = TurnItemId.make("turn-item:kept");
+        const initialHandoff: OrchestrationV2ContextHandoff = {
+          id: ContextHandoffId.make("handoff:dedup-1"),
+          transferId: null,
+          threadId: thread.id,
+          targetRunId: RunId.make("run:2"),
+          fromProviderThreadIds: [ProviderThreadId.make("provider-thread:1")],
+          toProviderThreadId: ProviderThreadId.make("provider-thread:2"),
+          coveredRunOrdinals: { from: 1, to: 1 },
+          strategy: "delta_since_target_last_seen",
+          status: "ready",
+          summaryMessageId: null,
+          summaryText: `Provider context handoff summary
+${"context-line ".repeat(900)}`,
+          history: {
+            messages: [
+              {
+                threadId: thread.id,
+                providerThreadId: ProviderThreadId.make("provider-thread:1"),
+                itemId: keptItemId,
+                runId: RunId.make("run:1"),
+                status: "completed",
+                kind: "user_message",
+                role: "user",
+                text: `Important history payload ${"h".repeat(8_000)}`,
+              },
+            ],
+            coverage: "Provider context handoff. Covered app runs: 1-1.",
+            omittedItems: 2_498,
+            omittedItemIds: manyOmittedIds,
+          },
+          createdByProviderInstanceId: null,
+          createdAt: now,
+          updatedAt: now,
+        };
+
+        // 1. Initial creation event.
+        yield* sink.write({
+          events: [
+            threadCreatedEvent({ id: "event:handoff-dedup:created", thread, now }),
+            {
+              id: EventId.make("event:handoff-dedup:ready"),
+              type: "context-handoff.updated",
+              threadId: thread.id,
+              occurredAt: now,
+              payload: initialHandoff,
+            },
+          ],
+        });
+
+        // 2. Back-to-back delivery pending -> inline -> superseded transitions.
+        const pendingAt = DateTime.add(now, { seconds: 1 });
+        const pendingHandoff: OrchestrationV2ContextHandoff = {
+          ...initialHandoff,
+          delivery: {
+            nativeThreadId: "native-thread-1",
+            status: "pending",
+            itemIds: [keptItemId],
+            omittedItemIds: manyOmittedIds,
+          },
+          updatedAt: pendingAt,
+        };
+        const [pendingStored] = yield* sink.write({
+          events: [
+            {
+              id: EventId.make("event:handoff-dedup:pending"),
+              type: "context-handoff.updated",
+              threadId: thread.id,
+              occurredAt: pendingAt,
+              payload: pendingHandoff,
+            },
+          ],
+        });
+
+        const inlineAt = DateTime.add(now, { seconds: 2 });
+        const inlineHandoff: OrchestrationV2ContextHandoff = {
+          ...pendingHandoff,
+          delivery: {
+            ...pendingHandoff.delivery!,
+            status: "inline",
+          },
+          updatedAt: inlineAt,
+        };
+        const [inlineStored] = yield* sink.write({
+          events: [
+            {
+              id: EventId.make("event:handoff-dedup:inline"),
+              type: "context-handoff.updated",
+              threadId: thread.id,
+              occurredAt: inlineAt,
+              payload: inlineHandoff,
+            },
+          ],
+        });
+
+        const persisted = yield* store.read({ threadId: thread.id }).pipe(Stream.runCollect);
+        const handoffEvents = persisted.filter(
+          (stored) => stored.event.type === "context-handoff.updated",
+        );
+        assert.lengthOf(handoffEvents, 3);
+
+        const readyEvent = handoffEvents[0]!.event;
+        const pendingEvent = handoffEvents.find(
+          (stored) => stored.sequence === pendingStored!.sequence,
+        )!.event;
+        const inlineEvent = handoffEvents.find(
+          (stored) => stored.sequence === inlineStored!.sequence,
+        )!.event;
+
+        assert.equal(readyEvent.type, "context-handoff.updated");
+        assert.equal(pendingEvent.type, "context-handoff.updated");
+        assert.equal(inlineEvent.type, "context-handoff.updated");
+        if (
+          readyEvent.type !== "context-handoff.updated" ||
+          pendingEvent.type !== "context-handoff.updated" ||
+          inlineEvent.type !== "context-handoff.updated"
+        ) {
+          return;
+        }
+
+        // Initial event caps omittedItemIds while retaining full omittedItems count.
+        assert.equal(readyEvent.payload.history?.omittedItems, 2_498);
+        assert.lengthOf(
+          readyEvent.payload.history?.omittedItemIds ?? [],
+          MAX_CONTEXT_HANDOFF_OMITTED_ITEM_IDS,
+        );
+
+        // Follow-up events elide repeated summaryText/history (and repeated delivery.omittedItemIds).
+        assert.deepEqual(pendingEvent.payload.preservedFromPrior, ["summaryText", "history"]);
+        assert.equal(pendingEvent.payload.summaryText, "");
+        assert.isUndefined(pendingEvent.payload.history);
+        assert.lengthOf(
+          pendingEvent.payload.delivery?.omittedItemIds ?? [],
+          MAX_CONTEXT_HANDOFF_OMITTED_ITEM_IDS,
+        );
+
+        assert.deepEqual(inlineEvent.payload.preservedFromPrior, [
+          "summaryText",
+          "history",
+          "deliveryOmittedItemIds",
+        ]);
+        assert.equal(inlineEvent.payload.summaryText, "");
+        assert.isUndefined(inlineEvent.payload.history);
+        assert.isUndefined(inlineEvent.payload.delivery?.omittedItemIds);
+        assert.isBelow(Buffer.byteLength(yield* encodeJson(inlineEvent.payload), "utf8"), 2_000);
+
+        // Live projection contains the fully hydrated handoff without preservedFromPrior.
+        const liveProjection = yield* projections.getThreadProjection(thread.id);
+        const liveHandoff = liveProjection.contextHandoffs[0]!;
+        assert.isUndefined(liveHandoff.preservedFromPrior);
+        assert.equal(liveHandoff.summaryText, initialHandoff.summaryText);
+        assert.equal(liveHandoff.history?.omittedItems, 2_498);
+        assert.lengthOf(
+          liveHandoff.history?.omittedItemIds ?? [],
+          MAX_CONTEXT_HANDOFF_OMITTED_ITEM_IDS,
+        );
+        assert.equal(liveHandoff.history?.messages[0]?.itemId, keptItemId);
+        assert.equal(liveHandoff.delivery?.status, "inline");
+        assert.deepEqual(
+          liveHandoff.delivery?.omittedItemIds,
+          manyOmittedIds.slice(-MAX_CONTEXT_HANDOFF_OMITTED_ITEM_IDS),
+        );
+
+        // Full SQLite projection rebuild from orchestration_events reconstructs the identical handoff.
+        yield* maintenance.rebuild;
+        const rebuiltProjection = yield* projections.getThreadProjection(thread.id);
+        assert.deepEqual(rebuiltProjection.contextHandoffs, liveProjection.contextHandoffs);
+
+        // In-memory replay via ProjectionStore.applyToProjection also reconstructs the identical handoff.
+        const firstEvent = persisted[0]!.event;
+        assert.equal(firstEvent.type, "thread.created");
+        if (firstEvent.type !== "thread.created") return;
+        let replayed: OrchestrationV2ThreadProjection = ProjectionStore.emptyProjection(firstEvent);
+        for (const stored of persisted.slice(1)) {
+          replayed = ProjectionStore.applyToProjection(replayed, stored.event);
+        }
+        assert.deepEqual(replayed.contextHandoffs, liveProjection.contextHandoffs);
+      }),
   );
 
   it.effect.each(["high-water", "replay"] as const)(
@@ -2041,6 +2349,109 @@ it.layer(TestLayer)("orchestration V2 foundation persistence", (it) => {
         yield* outbox.succeed({ effectId: claimedByB.value.id, workerId: "worker-b" });
       }
     }),
+  );
+
+  it.effect(
+    "keeps dispatch capacity for ordinary starts and checkpoints during a delegated burst",
+    () =>
+      Effect.gen(function* () {
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const commandId = CommandId.make("command:dispatch-reserve");
+        const start = (id: string, threadId: string) => ({
+          id,
+          commandId,
+          threadId: ThreadId.make(threadId),
+          request: { type: "provider-turn.start" as const, runId: RunId.make("run:" + id) },
+        });
+        const workerId = "reserve-worker";
+        const claim = outbox.claimNext({ workerId, leaseDurationMs: 30_000 });
+        const finish = (effectId: string) => outbox.succeed({ effectId, workerId });
+        const third = start("c", "thread:delegated-task:c");
+        yield* outbox.enqueue([
+          start("a", "thread:delegated-task:a"),
+          start("b", "thread:delegated-task:b"),
+          third,
+          { id: "d", commandId, threadId: third.threadId, request: { type: "terminal.cleanup" } },
+        ]);
+
+        const claims = yield* Effect.all([claim, claim, claim, claim], {
+          concurrency: "unbounded",
+        });
+        assert.deepEqual(
+          claims
+            .filter(Option.isSome)
+            .map((row) => row.value.id)
+            .sort(),
+          ["a", "b"],
+        );
+        assert.isTrue(Option.isNone(yield* outbox.nextClaimableAt));
+        assert.equal(Option.getOrThrow(yield* outbox.get("c")).attemptCount, 0);
+
+        yield* outbox.enqueue([
+          start("e", "thread:interactive"),
+          start("f", "director-worker:normal"),
+          {
+            id: "g",
+            commandId,
+            threadId: ThreadId.make("thread:delegated-task:finished"),
+            request: {
+              type: "checkpoint.capture",
+              runId: RunId.make("run:finished"),
+              scopeId: CheckpointScopeId.make("scope:finished"),
+            },
+          },
+        ]);
+        assert.equal(Option.getOrThrow(yield* claim).id, "e");
+        assert.equal(Option.getOrThrow(yield* claim).id, "g");
+        assert.isTrue(Option.isNone(yield* claim));
+        assert.isTrue(Option.isNone(yield* outbox.nextClaimableAt));
+        yield* finish("g");
+        yield* finish("a");
+        assert.isTrue(Option.isSome(yield* outbox.nextClaimableAt));
+        const resumed = Option.getOrThrow(yield* claim);
+        assert.equal(resumed.id, "c");
+        assert.equal(resumed.attemptCount, 1);
+        assert.isTrue(Option.isNone(yield* claim));
+        yield* finish("c");
+        assert.equal(Option.getOrThrow(yield* claim).id, "d");
+        assert.equal(Option.getOrThrow(yield* claim).id, "f");
+        for (const id of ["b", "d", "e", "f"]) yield* finish(id);
+      }).pipe(Effect.provide(Layer.fresh(effectOutboxProvided))),
+  );
+
+  it.effect("a small pool can start a child and cancellation frees the next child", () =>
+    Effect.gen(function* () {
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const commandId = CommandId.make("command:small-dispatch");
+      const start = (id: string) => ({
+        id,
+        commandId,
+        threadId: ThreadId.make("thread:delegated-task:" + id),
+        request: { type: "provider-turn.start" as const, runId: RunId.make("run:" + id) },
+      });
+      const first = start("first");
+      yield* outbox.enqueue([first, start("second")]);
+      const workerId = "small-pool";
+      const claim = outbox.claimNext({ workerId, leaseDurationMs: 30_000 });
+      assert.equal(Option.getOrThrow(yield* claim).id, first.id);
+      assert.isTrue(Option.isNone(yield* claim));
+      const cancelled = yield* outbox.cancelUnsettled({
+        threadId: first.threadId,
+        effectTypes: ["provider-turn.start"],
+        reason: "Cancelled before acknowledgement.",
+      });
+      yield* outbox.signalCancellations(cancelled);
+      assert.isTrue(Option.isSome(yield* outbox.nextClaimableAt));
+      const next = Option.getOrThrow(
+        yield* claim.pipe(Effect.provideService(EffectOutbox.DispatchConcurrency, 1)),
+      );
+      assert.equal(next.id, "second");
+      assert.equal(next.attemptCount, 1);
+      yield* outbox.succeed({ effectId: next.id, workerId });
+    }).pipe(
+      Effect.provideService(EffectOutbox.DispatchConcurrency, 2),
+      Effect.provide(Layer.fresh(effectOutboxProvided)),
+    ),
   );
 
   it.effect("does not count a start held for a free slot as an attempt", () =>

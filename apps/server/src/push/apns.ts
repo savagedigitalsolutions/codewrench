@@ -35,16 +35,20 @@ export function makeApnsProviderToken(
 }
 
 /**
- * Sends one alert notification. APNs only speaks HTTP/2, which `fetch` does not
+ * Sends one notification: an alert, or a `voip` one that iOS answers by ringing. APNs only speaks HTTP/2, which `fetch` does not
  * negotiate in Node, so this opens a session for the request and closes it.
  * A rejected device token resolves with `ok: false`; only transport failures reject.
  */
-export function sendApnsAlert(input: {
+export function sendApnsPush(input: {
   readonly environment: keyof typeof APNS_HOSTS;
   readonly deviceToken: string;
   readonly topic: string;
   readonly providerToken: string;
-  readonly collapseId: string;
+  readonly pushType: "alert" | "voip";
+  /** A newer alert with the same id replaces the older one. Calls have none. */
+  readonly collapseId?: string;
+  /** Unix seconds after which Apple stops trying. Without it Apple keeps the alert for a while. */
+  readonly expiresAt?: number;
   readonly payload: unknown;
 }): Promise<ApnsSendResult> {
   return new Promise((resolve, reject) => {
@@ -59,9 +63,12 @@ export function sendApnsAlert(input: {
       ":path": `/3/device/${input.deviceToken}`,
       authorization: `bearer ${input.providerToken}`,
       "apns-topic": input.topic,
-      "apns-push-type": "alert",
+      "apns-push-type": input.pushType,
       "apns-priority": "10",
-      "apns-collapse-id": input.collapseId.slice(0, 64),
+      ...(input.collapseId === undefined
+        ? {}
+        : { "apns-collapse-id": input.collapseId.slice(0, 64) }),
+      ...(input.expiresAt === undefined ? {} : { "apns-expiration": String(input.expiresAt) }),
       "content-type": "application/json",
     });
     request.setTimeout(APNS_REQUEST_TIMEOUT_MS, () => fail(new Error("APNs request timed out.")));

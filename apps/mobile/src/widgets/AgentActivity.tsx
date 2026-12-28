@@ -352,11 +352,13 @@ export function AgentActivity(
     compactLeading: renderLogo(14, tint),
     compactTrailing: (
       <Text modifiers={[font({ weight: "semibold", size: 11 }), foregroundStyle(tint)]}>
-        {attentionRow
-          ? attentionRow.phase === "waiting_for_approval"
-            ? "Approval"
-            : "Input"
-          : activeLabel}
+        {attentionRows.length > 1
+          ? String(attentionRows.length) + " Waiting"
+          : attentionRow
+            ? attentionRow.phase === "waiting_for_approval"
+              ? "Approval"
+              : "Input"
+            : activeLabel}
       </Text>
     ),
     // The shared/minimal form is a ~22pt circle — a single signal reads there,

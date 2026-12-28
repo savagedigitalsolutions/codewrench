@@ -235,7 +235,7 @@ export function SnapShotCoordinator() {
       handleNewThread,
     });
     if (!projectRef) return null;
-    const created = await handleNewThread(projectRef);
+    const created = await handleNewThread(projectRef, { keepsView: true });
     if (!created) return null;
     lastTargetRef.current = created.draftId;
     return created.draftId;

@@ -1,11 +1,18 @@
-import type {
-  AgentApproval,
-  DirectorBoard,
-  DirectorItem,
-  DirectorItemId,
-  VoiceDirectorAgendaItem,
-  VoiceDirectorScreenAction,
+import {
+  type AgentApproval,
+  type DirectorBoard,
+  type DirectorItem,
+  type DirectorItemId,
+  SHARED_BROWSER_AGENT_ID,
+  ThreadId,
+  type VoiceDirectorAgendaItem,
+  type VoiceDirectorScreenAction,
+  type VoiceDirectorTriageState,
 } from "@t3tools/contracts";
+import { clientQuestionTitle } from "@t3tools/shared/clientQuestions";
+
+import { cardDetail, cardTitle } from "./directorFocus.ts";
+import { leftover } from "./voiceWholeSentence.ts";
 
 const PROVIDER_AUTH_PATTERN =
   /\b(codex|openai|claude|anthropic|gemini|google|cursor|copilot|model provider|provider account)\b/i;
@@ -14,12 +21,83 @@ const SIGN_IN_PATTERN =
 const URL_PATTERN = /https?:\/\/[^\s<>()[\]"']+/i;
 
 const OPEN_SCREEN_PREFIX =
-  /^(?:please\s+)?(?:can you\s+|could you\s+|go ahead and\s+|let'?s\s+)?(?:open|show(?:\s+me)?|pull\s+up|bring\s+up|take\s+me\s+to|launch|go\s+to|display|view|inspect|sign\s+(?:in|into))\b/i;
+  /^(?:please\s+)?(?:can you\s+|could you\s+|go ahead and\s+|let'?s\s+)?(?:open|show(?:\s+me)?|(?:pull|bring)\s+(?:(?:it|that|this)\s+)?up|take\s+me\s+to|launch|go\s+to|display|view|inspect|sign\s+(?:in|into))\b/i;
+/** What people say before asking to see something. Anything else first is not a plain request. */
+const SHOW_LEAD_IN =
+  "^(?:(?:ok(?:ay)?|yes|yeah|sure|so|and|now|hey|hi|please|just|also|director|go ahead and|let'?s|let me|(?:can|could|would|will) you|(?:can|could|may) (?:i|we)|are you able to|is it possible to|i want to|i wanna|i(?:'d| would) like to|i need to)[,.]?\\s+)*";
+const SHOW_VERB =
+  "(?:open|show|see|view|watch|look at|display|launch|start|inspect|pull up|bring up|go to|take me to)(?:\\s+(?:up|me|us))*";
+/** "Open the shared browser", but never "have an agent open a page in the shared browser". */
+const SHARED_BROWSER_REQUEST = new RegExp(
+  `${SHOW_LEAD_IN}${SHOW_VERB}\\s+(?:what(?:'?s| is) (?:(?:happening|going on|open) )?(?:in|on) )?(?:(?:the|a|an|your|our|my|that|this)\\s+)?(?:live\\s+)?shared?\\s+browser\\b(.*)$`,
+  "i",
+);
+const PLAIN_BROWSER_REQUEST = new RegExp(
+  `${SHOW_LEAD_IN}${SHOW_VERB}\\s+(?:(?:the|a|your|our)\\s+)?(?:live\\s+)?browser\\b(.*)$`,
+  "i",
+);
+/** What may follow the request without asking for anything more. */
+const NOTHING_MORE =
+  /^(?:\s*,?\s*(?:up|now|again|please|for me|for us|too|as well|right now|real quick|director|window|screen|view|on (?:my|the|this) (?:screen|phone|iphone|computer|mac|laptop)|so (?:i|we) can (?:see|watch|look)(?: (?:it|this|that))?))*\s*[.!?]*$/i;
+/** "Open it on my phone": every screen of the call shows it, so where adds nothing. */
+const ON_THIS_SCREEN =
+  /[,\s]+on\s+(?:my|the|this|our)\s+(?:screen|phone|iphone|computer|mac|macbook|laptop|ipad|tablet|desktop|pc|monitor)(?:[,\s]+(?:please|now|right now|for me|too|as well|again))*\s*[.!?]*$/i;
 const WALKTHROUGH_PATTERN =
-  /\b(walk\s+me\s+through|what(?:'s|\s+is)\s+(?:open|waiting|on\s+my\s+plate|left)|what\s+needs\s+(?:me|my\s+attention|owner)|what\s+do\s+(?:we|i)\s+need\s+to\s+(?:do|tackle|handle)|show\s+(?:me\s+)?(?:today|my\s+queue|the\s+issues|what'?s\s+open))\b/i;
+  /\b(start\s+triage|triage(?:\s+mode|\s+my\s+queue)?|walk\s+me\s+through|go\s+through\s+(?:what'?s\s+open|the\s+list|everything)|what(?:'s|\s+is)\s+(?:open|waiting|on\s+my\s+plate|left)|what\s+needs\s+(?:me|my\s+attention)|what\s+do\s+(?:we|i)\s+need\s+to\s+(?:do|tackle|handle)|show\s+(?:me\s+)?(?:today|my\s+queue|the\s+issues|what'?s\s+open))\b/i;
+/**
+ * "What needs Sam?" from Sam means "What needs me?". Only for reading the question: the words
+ * themselves may go on to somebody for whom that is not the same thing.
+ */
+export const askedAsMe = (text: string, owner: string | null | undefined): string => {
+  const first = owner?.trim().split(/\s+/)[0];
+  if (!first) return text;
+  const name = first.replace(/[$()*+./?[\\\]^{|}]/g, "\\$&");
+  return text.replace(
+    new RegExp(`\\b(need(?:s|ing)?)\\s+${name}(['’]s)?(?![\\p{L}\\p{M}\\p{N}'’])`, "giu"),
+    (_, need: string, whose?: string) => `${need} ${whose ? "my" : "me"}`,
+  );
+};
+/** What may stand around those words. "What do I need to do for the wedding" asks something else. */
+const WALKTHROUGH_WORDS =
+  /^(?:tell|show|give|see|what|what's|which|is|are|do|open|waiting|left|needs?|attention|my|our|on|in|with|today|today's|tonight|tomorrow|morning|afternoon|day|week|first|next|still|all|everything|anything|pending|approvals?|approve|it|that|that's|them|this|list|board|agenda|queue|items?|issues?|decisions?|mode|triage|start|by|one|before|call)$/;
+const asksForWalkthrough = (text: string): boolean => {
+  const found = WALKTHROUGH_PATTERN.exec(text);
+  return (
+    found !== null &&
+    leftover(text.slice(0, found.index), WALKTHROUGH_WORDS).length === 0 &&
+    leftover(text.slice(found.index + found[0].length), WALKTHROUGH_WORDS).length === 0
+  );
+};
+const TRIAGE_NEXT_PATTERN =
+  /^(?:please\s+)?(?:next(?:\s+(?:item|one|please))?|skip(?:\s+(?:this|it|to\s+next))?|move\s+on|what'?s\s+next|keep\s+going|continue(?:\s+triage)?)[.!?]*$/i;
+const TRIAGE_PREV_PATTERN =
+  /^(?:please\s+)?(?:previous(?:\s+(?:item|one))?|go\s+back|back(?:\s+one)?|last\s+one)[.!?]*$/i;
+const TRIAGE_STOP_PATTERN =
+  /^(?:please\s+)?(?:stop\s+triage|exit\s+triage|finish\s+triage|end\s+triage|done\s+with\s+triage|that'?s\s+enough)[.!?]*$/i;
 const VISUAL_WORDS = /\b(visual|preview|screenshot|browser|website|page|site|mockup|design|ui)\b/i;
 const THREAD_WORDS = /\b(thread|conversation|transcript|chat|logs?)\b/i;
 const PR_WORDS = /\b(pr|pull\s+request|diff|github)\b/i;
+/** The words each kind of "open that" is made of. Any other word names something else to look for. */
+const SHOWING =
+  "open|show|see|view|display|inspect|pull|bring|take|launch|start|look|at|screen|window|live|full";
+const POINTING = "it|its|it's|that|that's|this|these|those|one";
+const SIGN_IN_WORDS = new RegExp(
+  `^(?:${SHOWING}|${POINTING}|do|sign|signin|in|into|log|login|auth|model|provider|providers|accounts?|page|codex|claude|gemini|openai|anthropic|my|your|our|with)$`,
+);
+const SEEING_WORDS = new RegExp(
+  `^(?:${SHOWING}|${POINTING}|visual|visuals|preview|screenshots?|browser|website|page|site|mockups?|designs?|ui|agent's|agent|of)$`,
+);
+const READING_WORDS = new RegExp(
+  `^(?:${SHOWING}|${POINTING}|thread|conversation|transcript|chat|logs?|director's|your|my|our|of)$`,
+);
+const ENTRY_WORDS = new RegExp(
+  `^(?:${SHOWING}|${POINTING}|sign|in|into|log|login|pr|pull|request|diff|github|my|our|on|item|card)$`,
+);
+/** Whether every word beyond `known` is in what is about to open. */
+const allNamed = (text: string, known: RegExp, title: string | null | undefined): boolean => {
+  const names = leftover(title ?? "", /^$/);
+  return leftover(text, known).every((word) => names.includes(word.replace(/'s$/, "")));
+};
 
 function firstUrl(text: string | null | undefined): string | null {
   if (!text) return null;
@@ -165,6 +243,8 @@ export function buildDirectorAgenda(
   names: ReadonlyMap<string, string>,
   approvals: ReadonlyArray<AgentApproval>,
   nowMs: number,
+  /** What the call was opened about comes first, as long as it is still on the list. */
+  topicId: string | null = null,
 ): ReadonlyArray<VoiceDirectorAgendaItem> {
   const agenda: VoiceDirectorAgendaItem[] = [];
   const seenIds = new Set<string>();
@@ -194,8 +274,8 @@ export function buildDirectorAgenda(
     });
   }
 
-  // 2. Board items waiting on Owner (provider sign-ins first, then urgent, then others)
-  const needsOwner = board.items
+  // 2. Board items waiting on the owner (provider sign-ins first, then urgent, then others)
+  const needsYou = board.items
     .filter((item) => item.state === "needs_owner")
     .sort((a, b) => {
       const aSignIn = isProviderSignInItem(a) || isWebSignInItem(a) ? 0 : 1;
@@ -207,7 +287,7 @@ export function buildDirectorAgenda(
       return b.updatedAt.localeCompare(a.updatedAt);
     });
 
-  for (const item of needsOwner) {
+  for (const item of needsYou) {
     if (seenIds.has(item.id)) continue;
     seenIds.add(item.id);
     const itemActions = actionsForItem(item, approvals);
@@ -231,7 +311,7 @@ export function buildDirectorAgenda(
     });
   }
 
-  // 3. Team Inbox client questions
+  // 3. Client questions
   for (const q of board.waitingOnYou?.externalQuestions ?? []) {
     const id = `externalInbox:${q.id}`;
     if (seenIds.has(id)) continue;
@@ -239,7 +319,7 @@ export function buildDirectorAgenda(
     agenda.push({
       id,
       kind: "externalInbox",
-      title: q.clientName ? `Team Inbox: ${q.clientName}` : "Team Inbox client question",
+      title: clientQuestionTitle(q),
       detail: q.question.slice(0, 180),
       urgent: q.urgent,
       action: {
@@ -296,38 +376,315 @@ export function buildDirectorAgenda(
     });
   }
 
-  return agenda.slice(0, 12);
+  // Keep the source order inside each tier. A long queue of routine
+  // decisions must not hide an urgent client question beyond the card limit.
+  return agenda
+    .sort(
+      (a, b) =>
+        Number(b.id === topicId) - Number(a.id === topicId) || Number(b.urgent) - Number(a.urgent),
+    )
+    .slice(0, 12);
+}
+
+/** Work asked for on earlier calls that has ended, as sentences, and how many are left out. */
+export interface CallResults {
+  readonly sentences: ReadonlyArray<string>;
+  readonly more: number;
+}
+
+export function moreResultsSentence(more: number): string {
+  if (more <= 0) return "";
+  return more === 1
+    ? "One more thing you asked for has news. Ask me what else finished."
+    : `${more} more things you asked for have news. Ask me what else finished.`;
+}
+
+export const UPDATE_OFFER = "Want an update on what's running?";
+
+/** What waited for the owner when the last call opened, so this one can lead with what is new. */
+export type LastCallAgenda = ReadonlySet<string>;
+const headlineKey = (entry: VoiceDirectorAgendaItem) => `${entry.kind}:${entry.id}`;
+export const agendaOfCall = (agenda: ReadonlyArray<VoiceDirectorAgendaItem>): LastCallAgenda =>
+  new Set(agenda.map(headlineKey));
+
+/** The agenda with what a call should open on first. What the call was opened about stays first. */
+export function newestFirst(
+  agenda: ReadonlyArray<VoiceDirectorAgendaItem>,
+  topicId: string | null,
+  last: LastCallAgenda | null,
+): ReadonlyArray<VoiceDirectorAgendaItem> {
+  if (!last || !agenda[0] || agenda[0].id === topicId) return agenda;
+  const fresh = agenda.find((entry) => entry.kind !== "stopped" && !last.has(headlineKey(entry)));
+  return fresh ? [fresh, ...agenda.filter((entry) => entry !== fresh)] : agenda;
 }
 
 export function buildCallStartGreeting(
   directorName: string,
   board: DirectorBoard,
   agenda: ReadonlyArray<VoiceDirectorAgendaItem>,
+  topicId: string | null = null,
+  results: CallResults = { sentences: [], more: 0 },
+  last: LastCallAgenda | null = null,
 ): string {
-  const runningCount = board.items.filter(
+  const running = board.items.filter(
     (item) => item.state === "running" || item.state === "verifying",
-  ).length;
-  const openItems = agenda.filter((entry) => entry.kind !== "stopped");
-  if (openItems.length === 0) {
-    return runningCount > 0
-      ? `Hey, ${directorName} here. Nothing needs your decision right now — ${runningCount} ${runningCount === 1 ? "task is" : "tasks are"} running. What would you like to work on or check?`
-      : `Hey, ${directorName} here. Your queue is clear right now. What do you want to tackle?`;
+  );
+  const top =
+    agenda[0]?.id === topicId && agenda[0]?.kind === "stopped"
+      ? undefined
+      : agenda.find((entry) => entry.kind !== "stopped");
+  const hello = [
+    `Hey, ${directorName} here.`,
+    ...results.sentences,
+    moreResultsSentence(results.more),
+  ]
+    .filter(Boolean)
+    .join(" ");
+  if (!top) {
+    if (agenda[0])
+      return `${hello} ${cardTitle(agenda[0])} stopped before finishing. Want me to open it?`;
+    if (board.paused) return hello + " Work is paused. What would you like to check?";
+    if (running.length) return `${hello} Nothing needs your decision. ${UPDATE_OFFER}`;
+    return hello + " How can I help you today?";
   }
-  const top = openItems[0]!;
-  if (openItems.length === 1) {
-    const prompt =
-      top.kind === "sign_in"
-        ? "Want me to open the sign-in on your screen now?"
-        : "I've put it on your screen — want to open it or talk through it?";
-    return `Hey, ${directorName} here. One thing needs you: ${top.title}. ${prompt}`;
+  const named = (entry: VoiceDirectorAgendaItem) =>
+    cardTitle(entry)
+      .trim()
+      .replace(/[.!?]+$/, "");
+  const subject = named(top);
+  const known = (entry: VoiceDirectorAgendaItem) =>
+    entry.id !== topicId && last?.has(headlineKey(entry)) === true;
+  const waiting = agenda.filter((entry) => entry.kind !== "stopped");
+  const older = known(top) ? undefined : waiting.find((entry) => entry.urgent && known(entry));
+  const lead = known(top)
+    ? `Nothing new since we last spoke. ${
+        waiting.length > 1
+          ? `${waiting.length} things still wait for you, starting with ${subject}.`
+          : `${subject} is still waiting for you.`
+      }`
+    : older
+      ? `${named(older)} is still waiting. New since we last spoke: ${subject}.`
+      : top.urgent
+        ? "I'd start with " + subject + "."
+        : "First up, " + subject + ".";
+  const detail = cardDetail(top).trim();
+  const screenOnly =
+    top.kind === "approval" ||
+    (top.kind === "question" &&
+      board.items.some((item) => item.id === top.id && item.questionKind === "allow"));
+  const context = screenOnly
+    ? "You'll need to review it on screen."
+    : known(top)
+      ? ""
+      : (top.kind === "question" || top.kind === "externalInbox") &&
+          detail &&
+          detail.length <= 110 &&
+          !detail.includes("://") &&
+          detail.toLowerCase() !== subject.toLowerCase()
+        ? detail.replace(/([^.!?])$/, "$1.")
+        : top.urgent
+          ? "It's urgent."
+          : "";
+  const prompt = top.kind === "sign_in" ? "Want me to pull up the sign-in?" : "Want me to open it?";
+  return [hello, lead, context, prompt].filter(Boolean).join(" ");
+}
+
+export type TriageNavigation = "start" | "next" | "previous" | "stop";
+
+export function parseTriageCommand(text: string, triageActive: boolean): TriageNavigation | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  if (
+    /^(?:what(?:'s| is) on (?:my |our |the )?agenda(?: today| for today)?|what needs to be resolved|start (?:my |the )?briefing)[.!?]*$/i.test(
+      trimmed,
+    )
+  )
+    return "start";
+  if (TRIAGE_STOP_PATTERN.test(trimmed)) return "stop";
+  if (triageActive) {
+    if (TRIAGE_NEXT_PATTERN.test(trimmed)) return "next";
+    if (TRIAGE_PREV_PATTERN.test(trimmed)) return "previous";
   }
-  const second = openItems[1]!;
-  const extra = openItems.length > 2 ? `, plus ${openItems.length - 2} more` : "";
+  if (asksForWalkthrough(trimmed)) return "start";
+  return null;
+}
+
+export interface TriageStepResult {
+  readonly speech: string;
+  readonly tool: string;
+  readonly actions: ReadonlyArray<VoiceDirectorScreenAction>;
+  readonly triage: VoiceDirectorTriageState | null;
+  readonly nextIndex: number | null;
+  readonly referencedItemId?: DirectorItemId;
+}
+
+export function buildTriageStep(input: {
+  readonly board: DirectorBoard;
+  readonly agenda: ReadonlyArray<VoiceDirectorAgendaItem>;
+  readonly targetIndex: number;
+}): TriageStepResult {
+  const open = input.agenda.filter((entry) => entry.kind !== "stopped");
+  if (open.length === 0) {
+    return {
+      tool: "screen_walkthrough",
+      speech:
+        "You're all caught up — nothing is waiting on your decision right now. Want me to open Today or check what's running?",
+      actions: [{ kind: "open_today", label: "Open Today", detail: "View full Today board" }],
+      triage: null,
+      nextIndex: null,
+    };
+  }
+  if (input.targetIndex >= open.length) {
+    return {
+      tool: "triage_complete",
+      speech: `That's all ${open.length} open ${open.length === 1 ? "item" : "items"}. Want to revisit any of them, or check board status?`,
+      actions: [{ kind: "open_today", label: "Open Today", detail: "View full Today board" }],
+      triage: null,
+      nextIndex: null,
+    };
+  }
+  const safeIndex = Math.max(0, Math.min(input.targetIndex, open.length - 1));
+  const item = open[safeIndex]!;
+  const stepNum = safeIndex + 1;
+  const total = open.length;
+  const boardItem = input.board.items.find((entry) => entry.id === item.id);
+  const title = cardTitle(item);
+  const detail = cardDetail(item);
+  const detailSnippet =
+    detail && detail.toLowerCase() !== title.toLowerCase()
+      ? " " + detail.slice(0, 120).replace(/([^.!?])$/, "$1.")
+      : "";
   const prompt =
-    top.kind === "sign_in"
-      ? `Want me to open ${top.title} on your screen first, or walk through the list?`
-      : "I've put them on your screen — tell me which one you want to open or walk through.";
-  return `Hey, ${directorName} here. ${openItems.length} things need you: ${top.title} and ${second.title}${extra}. ${prompt}`;
+    item.kind === "sign_in"
+      ? "Want me to pull up the sign-in, or skip to the next one?"
+      : item.kind === "pr"
+        ? "Want to open the PR on screen, or move to the next one?"
+        : item.kind === "externalInbox"
+          ? "Want to open the client reply, or skip for now?"
+          : "Want to open it or move on?";
+  const speech =
+    total === 1
+      ? `Only one open item: ${title}.${detailSnippet} ${prompt}`
+      : `Item ${stepNum} of ${total}: ${title}.${detailSnippet} ${prompt}`;
+  return {
+    tool: safeIndex === 0 ? "screen_walkthrough" : "triage_step",
+    speech,
+    actions: [item.action],
+    triage: { index: stepNum, total, item },
+    nextIndex: safeIndex,
+    ...(boardItem ? { referencedItemId: boardItem.id } : {}),
+  };
+}
+
+function shortPromptLabel(action: VoiceDirectorScreenAction): string {
+  const label = action.label.trim();
+  if (label.length <= 28) return label;
+  return `${label.slice(0, 26).trimEnd()}…`;
+}
+
+export function buildContextualSuggestions(input: {
+  readonly pending: boolean;
+  readonly triage: VoiceDirectorTriageState | null;
+  readonly agenda: ReadonlyArray<VoiceDirectorAgendaItem>;
+  readonly actions?: ReadonlyArray<VoiceDirectorScreenAction> | undefined;
+  readonly llmSuggestions?: ReadonlyArray<string> | undefined;
+}): ReadonlyArray<string> {
+  const out: string[] = [];
+  const push = (value: string) => {
+    const clean = value.trim();
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (out.some((existing) => existing.toLowerCase() === key)) return;
+    if (out.length < 4) out.push(clean);
+  };
+
+  if (input.pending) {
+    push("Yes, Do It");
+    push("No, Cancel");
+    push("Tell Me More");
+    return out;
+  }
+
+  if (input.triage) {
+    const { item, index, total } = input.triage;
+    push("Show Me That One");
+    if (item.kind === "question") {
+      push("What Do You Recommend?");
+    }
+    if (index < total) {
+      push("Next Item");
+    } else {
+      push("Finish Triage");
+    }
+    if (index > 1) {
+      push("Previous Item");
+    } else {
+      push("Board Status");
+    }
+    return out;
+  }
+
+  if (input.llmSuggestions && input.llmSuggestions.length > 0) {
+    for (const suggestion of input.llmSuggestions) {
+      push(suggestion);
+    }
+  }
+
+  const openItems = input.agenda.filter((entry) => entry.kind !== "stopped");
+  if (openItems.length > 0) {
+    push(
+      openItems.length === 1 ? "Walk Me Through What's Open" : `Start Triage (${openItems.length})`,
+    );
+    push("Show Me That One");
+  } else if (input.actions && input.actions.length > 0) {
+    push(shortPromptLabel(input.actions[0]!));
+  }
+
+  push("Board Status");
+  push(openItems.length > 0 ? "What's Running?" : "Open Today");
+  return out;
+}
+
+export function buildReturnCheckIn(input: {
+  readonly previousOpenIds: ReadonlyArray<string>;
+  readonly currentAgenda: ReadonlyArray<VoiceDirectorAgendaItem>;
+}): {
+  readonly speech: string;
+  readonly actions: ReadonlyArray<VoiceDirectorScreenAction>;
+} | null {
+  const open = input.currentAgenda.filter((entry) => entry.kind !== "stopped");
+  const currentIds = new Set(open.map((entry) => entry.id));
+  const previousIds = new Set(input.previousOpenIds);
+
+  const resolvedCount = input.previousOpenIds.filter((id) => !currentIds.has(id)).length;
+  const newlyUrgent = open.find((entry) => entry.urgent && !previousIds.has(entry.id));
+
+  if (resolvedCount > 0) {
+    const next = open[0];
+    if (!next) {
+      return {
+        speech:
+          resolvedCount === 1
+            ? "Welcome back — looks like that wrapped up. Your queue is clear now."
+            : `Welcome back — ${resolvedCount} items wrapped up, and your queue is clear now.`,
+        actions: [],
+      };
+    }
+    return {
+      speech: `Welcome back. Next up, ${cardTitle(next)}. Want me to open it?`,
+      actions: [next.action],
+    };
+  }
+
+  const incoming = newlyUrgent ?? (previousIds.size === 0 ? open[0] : undefined);
+  if (incoming) {
+    return {
+      speech: `While you were away, ${cardTitle(incoming)} came up. Want me to open it?`,
+      actions: [incoming.action],
+    };
+  }
+
+  return null;
 }
 
 export interface ScreenOpenResolution {
@@ -362,55 +719,90 @@ function matchBestAgendaEntry(
     );
     if (bySignIn) return bySignIn;
   }
-  if (PR_WORDS.test(lower)) {
+  if (PR_WORDS.test(lower) && /(?:the |a )?(?:pr|pull request|diff|github)[.!?]*$/.test(lower)) {
     const byPr = agenda.find((entry) => entry.kind === "pr");
-    if (byPr) return byPr;
+    if (byPr && agenda.filter((entry) => entry.kind === "pr").length === 1) return byPr;
   }
-  if (lastReferencedItemId) {
-    const byLast = agenda.find((entry) => entry.id === lastReferencedItemId);
-    if (byLast) return byLast;
+  if (lastReferencedItemId && /\b(?:it|that|this)(?: one)?(?: up)?[.!?]*$/.test(lower)) {
+    return agenda.find((entry) => entry.id === lastReferencedItemId) ?? null;
   }
-  const words = lower
-    .split(/[^a-z0-9]+/)
-    .filter(
-      (word) =>
-        word.length >= 3 &&
-        ![
-          "open",
-          "show",
-          "pull",
-          "bring",
-          "sign",
-          "into",
-          "the",
-          "that",
-          "this",
-          "item",
-          "visual",
-          "preview",
-          "thread",
-          "screen",
-        ].includes(word),
-    );
-  if (words.length > 0) {
-    let best: { entry: VoiceDirectorAgendaItem; score: number } | null = null;
-    for (const entry of agenda) {
-      const hay = `${entry.title} ${entry.detail}`.toLowerCase();
-      const score = words.reduce((acc, word) => acc + (hay.includes(word) ? 1 : 0), 0);
-      if (score > 0 && (!best || score > best.score)) best = { entry, score };
-    }
-    if (best) return best.entry;
-  }
-  return agenda[0] ?? null;
+  return null;
 }
 
 /**
- * Deterministic fast path for natural screen-driving requests like:
+ * Deterministic fast path for natural screen-driving requests, taken only when it accounts for every
+ * word of them. Null leaves the rest ("open our website") to a lookup or the model. Requests like:
  * - "open the Codex sign-in" / "sign into Claude" / "open accounts"
  * - "open the visual" / "pull up the preview" / "show me the browser"
  * - "walk me through what's open" / "show me what needs my attention"
  * - "open that thread" / "open the PR"
  */
+const sharedBrowserAction = (directorThreadId: string | null): VoiceDirectorScreenAction => ({
+  kind: "open_visual",
+  label: "Open Shared Browser",
+  detail: "Live shared browser",
+  autoOpen: true,
+  computerId: SHARED_BROWSER_AGENT_ID,
+  // An app from before `computerId` opens this thread's browser instead, as it always has.
+  ...(directorThreadId ? { threadId: ThreadId.make(directorThreadId) } : {}),
+});
+
+/**
+ * The shared browser's live screen. "The browser" on its own means this one too, unless the item
+ * being talked about has a page or an agent of its own to show.
+ */
+function openSharedBrowser(input: {
+  readonly text: string;
+  readonly board: DirectorBoard;
+  readonly agenda: ReadonlyArray<VoiceDirectorAgendaItem>;
+  readonly lastReferencedItemId: DirectorItemId | null;
+  readonly directorThreadId: string | null;
+  readonly sharedBrowserEnabled: boolean;
+}): ScreenOpenResolution | null {
+  const text = input.text.trim().replaceAll("’", "'");
+  const named = SHARED_BROWSER_REQUEST.exec(text);
+  if (!named) {
+    const plain = PLAIN_BROWSER_REQUEST.exec(text);
+    if (!plain || !input.sharedBrowserEnabled || !NOTHING_MORE.test(plain[1] ?? "")) return null;
+    const item = input.board.items.find((entry) => entry.id === input.lastReferencedItemId);
+    if (item && (item.threadId || firstUrl(`${item.title} ${item.question ?? ""} ${item.spec}`)))
+      return null;
+  }
+  if (!input.sharedBrowserEnabled) {
+    return {
+      tool: "open_screen_action",
+      speech: "The shared browser is switched off, so there is nothing to show yet.",
+      actions: [],
+      agenda: input.agenda,
+    };
+  }
+  const more = named !== null && !NOTHING_MORE.test(named[1] ?? "");
+  return {
+    tool: "open_screen_action",
+    speech: more
+      ? "Opening the shared browser on your screen now. I've only opened it, I haven't done the rest."
+      : "Opening the shared browser on your screen now.",
+    actions: [sharedBrowserAction(input.directorThreadId)],
+    agenda: input.agenda,
+  };
+}
+
+/** The model names the shared browser in words only. An action with nothing of its own to open gets the screen. */
+export function withSharedBrowser(
+  action: VoiceDirectorScreenAction,
+  sharedBrowserEnabled: boolean,
+  directorThreadId: string | null,
+): VoiceDirectorScreenAction {
+  return sharedBrowserEnabled &&
+    action.kind === "open_visual" &&
+    !action.url &&
+    !action.threadId &&
+    !action.itemId &&
+    /\bshared browser\b/i.test(action.label)
+    ? { ...sharedBrowserAction(directorThreadId), autoOpen: action.autoOpen ?? false }
+    : action;
+}
+
 export function parseScreenOpenIntent(input: {
   readonly text: string;
   readonly board: DirectorBoard;
@@ -418,13 +810,17 @@ export function parseScreenOpenIntent(input: {
   readonly agenda: ReadonlyArray<VoiceDirectorAgendaItem>;
   readonly lastReferencedItemId: DirectorItemId | null;
   readonly directorThreadId: string | null;
+  readonly sharedBrowserEnabled: boolean;
 }): ScreenOpenResolution | null {
-  const trimmed = input.text.trim();
+  const trimmed = input.text.trim().replace(ON_THIS_SCREEN, "");
   if (!trimmed) return null;
   const lower = trimmed.toLowerCase();
 
+  const sharedBrowser = openSharedBrowser(input);
+  if (sharedBrowser) return sharedBrowser;
+
   // 1. "Walk me through what's open" / "show me what needs me"
-  if (WALKTHROUGH_PATTERN.test(lower)) {
+  if (asksForWalkthrough(lower)) {
     const open = input.agenda.filter((entry) => entry.kind !== "stopped");
     if (open.length === 0) {
       return {
@@ -460,7 +856,12 @@ export function parseScreenOpenIntent(input: {
       (entry) =>
         entry._tag === "sign_in" && (!provider || entry.host.toLowerCase().includes(provider)),
     );
-    if (matchingSignInApproval && matchingSignInApproval._tag === "sign_in" && !provider) {
+    if (
+      matchingSignInApproval &&
+      matchingSignInApproval._tag === "sign_in" &&
+      !provider &&
+      allNamed(trimmed, SIGN_IN_WORDS, matchingSignInApproval.host.replaceAll(".", " "))
+    ) {
       const action = actionForApproval(matchingSignInApproval, true);
       return {
         tool: "open_screen_action",
@@ -470,7 +871,12 @@ export function parseScreenOpenIntent(input: {
       };
     }
     const matched = matchBestAgendaEntry(trimmed, input.agenda, input.lastReferencedItemId);
-    if (matched && matched.action.kind === "open_sign_in" && !provider) {
+    if (
+      matched &&
+      matched.action.kind === "open_sign_in" &&
+      !provider &&
+      allNamed(trimmed, SIGN_IN_WORDS, matched.title)
+    ) {
       return {
         tool: "open_screen_action",
         speech: `Opening ${matched.title} on your screen now. I'll stay right here while you sign in.`,
@@ -478,6 +884,7 @@ export function parseScreenOpenIntent(input: {
         agenda: input.agenda,
       };
     }
+    if (leftover(trimmed, SIGN_IN_WORDS).length > 0) return null;
     const providerLabel = provider
       ? `${provider[0]!.toUpperCase()}${provider.slice(1)}`
       : "Provider Accounts";
@@ -506,16 +913,10 @@ export function parseScreenOpenIntent(input: {
       : null;
     const visualUrl =
       firstUrl(refItem ? `${refItem.title} ${refItem.question ?? ""} ${refItem.spec}` : null) ??
-      input.approvals.find((a) => a._tag === "sign_in")?.url ??
-      input.board.waitingOnYou?.pullRequests?.[0]?.url ??
       null;
-    const visualThreadId =
-      refItem?.threadId ??
-      input.board.items.find((entry) => entry.state === "running" && entry.threadId)?.threadId ??
-      input.board.items.find((entry) => entry.state === "needs_owner" && entry.threadId)
-        ?.threadId ??
-      input.directorThreadId;
-    if (visualUrl) {
+    const visualThreadId = refItem?.threadId ?? input.directorThreadId;
+    const seen = allNamed(trimmed, SEEING_WORDS, refItem?.title);
+    if (seen && visualUrl) {
       return {
         tool: "open_screen_action",
         speech:
@@ -535,7 +936,12 @@ export function parseScreenOpenIntent(input: {
         ...(refItem ? { referencedItemId: refItem.id } : {}),
       };
     }
-    if (visualThreadId) {
+    // With nothing being talked about, "the website" could be any of them.
+    if (
+      seen &&
+      visualThreadId &&
+      (refItem || !/\b(?:website|page|site|mockups?|designs?|ui)\b/.test(lower))
+    ) {
       return {
         tool: "open_screen_action",
         speech: "Opening the live browser preview for that agent on your screen now.",
@@ -561,7 +967,7 @@ export function parseScreenOpenIntent(input: {
       ? input.board.items.find((entry) => entry.id === input.lastReferencedItemId)
       : null;
     const threadId = refItem?.threadId ?? input.directorThreadId;
-    if (threadId) {
+    if (threadId && allNamed(trimmed, READING_WORDS, refItem?.title)) {
       return {
         tool: "open_screen_action",
         speech: refItem
@@ -583,9 +989,9 @@ export function parseScreenOpenIntent(input: {
     }
   }
 
-  // 4. Open a specific PR, agenda item, or board item
+  // A missing target is never permission to choose an unrelated card.
   const matched = matchBestAgendaEntry(trimmed, input.agenda, input.lastReferencedItemId);
-  if (matched) {
+  if (matched && allNamed(trimmed, ENTRY_WORDS, matched.title)) {
     const boardItem = input.board.items.find((entry) => entry.id === matched.id);
     return {
       tool: "open_screen_action",
@@ -596,5 +1002,16 @@ export function parseScreenOpenIntent(input: {
     };
   }
 
+  if (
+    /^(?:(?:can|could) you )?(?:open|pull up|bring up|take me to|show me) (?:the )?today(?: board)?[.!?]*$/i.test(
+      trimmed,
+    )
+  ) {
+    return {
+      tool: "open_screen_action",
+      speech: "Opening Today.",
+      actions: [{ kind: "open_today", label: "Open Today", autoOpen: true }],
+    };
+  }
   return null;
 }

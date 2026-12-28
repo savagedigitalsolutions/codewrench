@@ -415,7 +415,9 @@ export function useThreadActions() {
 
       if (shouldNavigateToDraft) {
         const navigationResult = await settlePromise(() =>
-          handleNewThreadRef.current(scopeProjectRef(thread.environmentId, thread.projectId)),
+          handleNewThreadRef.current(scopeProjectRef(thread.environmentId, thread.projectId), {
+            keepsView: true,
+          }),
         );
         if (navigationResult._tag === "Failure") {
           return navigationResult;

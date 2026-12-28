@@ -161,6 +161,60 @@ it("prefers GPT-6.2 Astra over Codex's own default and older Astra", () => {
   );
 });
 
+it("prefers GPT-6.3 Astra over GPT-6.2 Astra and gives it high reasoning", () => {
+  const models = applyPreferredCodexDefaultModel([
+    { slug: "gpt-6.2-sol", name: "GPT-6.2-Sol", isCustom: false, capabilities: null },
+    { slug: "gpt-6.2-astra", name: "GPT-6.2-Astra", isCustom: false, capabilities: null },
+    { slug: "gpt-6.3-astra", name: "GPT-6.3-Astra", isCustom: false, capabilities: null },
+  ]);
+
+  assert.deepStrictEqual(
+    models.filter((model) => model.isDefault).map((model) => model.slug),
+    ["gpt-6.3-astra"],
+  );
+
+  const capabilities = mapCodexModelCapabilities({
+    additionalSpeedTiers: [],
+    defaultReasoningEffort: "low",
+    description: "GPT-6.3 Astra",
+    displayName: "GPT-6.3-Astra",
+    hidden: false,
+    id: "gpt-6.3-astra",
+    isDefault: true,
+    model: "gpt-6.3-astra",
+    supportedReasoningEfforts: [
+      { description: "Low", reasoningEffort: "low" },
+      { description: "Medium", reasoningEffort: "medium" },
+      { description: "High", reasoningEffort: "high" },
+      { description: "Persistent", reasoningEffort: "persistent" },
+    ],
+  });
+  const reasoning = capabilities.optionDescriptors?.find(
+    (descriptor) => descriptor.id === "reasoningEffort",
+  );
+  assert.strictEqual(reasoning?.currentValue, "high");
+
+  const fallbackCapabilities = mapCodexModelCapabilities({
+    additionalSpeedTiers: [],
+    defaultReasoningEffort: "low",
+    description: "GPT-6.3 Astra",
+    displayName: "GPT-6.3-Astra",
+    hidden: false,
+    id: "gpt-6.3-astra",
+    isDefault: true,
+    model: "gpt-6.3-astra",
+    supportedReasoningEfforts: [
+      { description: "Low", reasoningEffort: "low" },
+      { description: "Medium", reasoningEffort: "medium" },
+      { description: "Persistent", reasoningEffort: "persistent" },
+    ],
+  });
+  const fallbackReasoning = fallbackCapabilities.optionDescriptors?.find(
+    (descriptor) => descriptor.id === "reasoningEffort",
+  );
+  assert.strictEqual(fallbackReasoning?.currentValue, "medium");
+});
+
 it("ranks qualified Codex models while preserving their wire ids", () => {
   const models = applyPreferredCodexDefaultModel([
     {

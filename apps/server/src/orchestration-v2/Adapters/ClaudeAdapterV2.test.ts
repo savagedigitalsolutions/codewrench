@@ -39,10 +39,12 @@ import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import * as TestClock from "effect/testing/TestClock";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { Tool } from "effect/unstable/ai";
@@ -2283,10 +2285,12 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     });
 
   const makeWakeHarnessWithOptions = (options?: {
+    readonly threadId?: ThreadId;
     readonly close?: (sdkMessages: Queue.Queue<SDKMessage>) => Effect.Effect<void>;
     readonly onOffer?: Effect.Effect<void>;
     readonly interrupt?: Effect.Effect<void>;
     readonly environment?: NodeJS.ProcessEnv;
+    readonly apiRetryMaxElapsedMs?: number;
   }) =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -2313,6 +2317,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
         settings: DEFAULT_CLAUDE_SETTINGS,
         environment: options?.environment ?? {},
+        ...(options?.apiRetryMaxElapsedMs === undefined
+          ? {}
+          : { apiRetryMaxElapsedMs: options.apiRetryMaxElapsedMs }),
         attachmentsDir,
         fileSystem,
         path: yield* Path.Path,
@@ -2360,7 +2367,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           assertComplete: Effect.void,
         },
       });
-      const threadId = ThreadId.make("thread-claude-wake");
+      const threadId = options?.threadId ?? ThreadId.make("thread-claude-wake");
       const runtime = yield* adapter.openSession({
         threadId,
         providerSessionId: ProviderSessionId.make("provider-session-claude-wake"),
@@ -2413,6 +2420,173 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       };
     });
   const makeWakeHarness = makeWakeHarnessWithOptions();
+
+  // Sanitized provider frames, keyed by source line. No live logs or evidence files.
+  const submit = "mcp__t3-code__evidence_submit";
+  const reviewFrame = (
+    stage: "start" | "use" | "result",
+    id: string,
+    name = submit,
+    parent: string | null = null,
+  ) => {
+    const common = {
+      uuid: `${stage}-${id}`,
+      session_id: WAKE_NATIVE_SESSION,
+      parent_tool_use_id: parent,
+    };
+    const block = { type: "tool_use", id, name, input: { content: "private input" } };
+    if (stage === "start")
+      return claudeSdkFrame({
+        ...common,
+        type: "stream_event",
+        event: { type: "content_block_start", index: 0, content_block: block },
+      });
+    if (stage === "use")
+      return claudeSdkFrame({
+        ...common,
+        type: "assistant",
+        message: { id: `msg-${id}`, role: "assistant", content: [block] },
+      });
+    return claudeSdkFrame({
+      ...common,
+      type: "user",
+      message: {
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: id, content: "private result" }],
+      },
+    });
+  };
+
+  it.effect("isolates review tool streams by attempt without creating progress or reports", () => {
+    const observations: unknown[] = [];
+    const logger = Logger.make(({ message }) => {
+      if (Array.isArray(message) && message[0] === "director.review-tool")
+        observations.push(message[1]);
+    });
+    return Effect.gen(function* () {
+      const harness = yield* makeWakeHarnessWithOptions({
+        threadId: ThreadId.make("director-worker:item:item_test"),
+      });
+      const start = Effect.fnUntraced(function* (attempt: string) {
+        yield* harness.runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make(attempt),
+            text: "private prompt",
+            attachments: [],
+          }),
+        );
+      });
+      const end = (id: string) =>
+        harness.offerAndWait(
+          makeResultFrame({
+            uuid: id,
+            result: "",
+            terminalReason: "aborted_streaming",
+          }),
+        );
+      const row = (
+        attemptId: string,
+        toolUseId: string | null,
+        stage: string,
+        toolName = submit,
+      ) => ({
+        runId: `run-${attemptId}`,
+        attemptId,
+        toolUseId,
+        toolName,
+        stage,
+      });
+
+      // Interrupt 26459, line 5912. Duplicate starts and a late result cannot close it.
+      yield* start("26459");
+      yield* harness.offerAndWait(reviewFrame("start", "5912"));
+      yield* harness.offerAndWait(reviewFrame("start", "5912"));
+      yield* end("interrupt-1");
+      yield* Queue.take(harness.terminalReceipts);
+      assert.isFalse(
+        harness.events.some(
+          (event) =>
+            event.type === "turn_item.updated" && event.turnItem.nativeItemRef?.nativeId === "5912",
+        ),
+      );
+      yield* harness.offerAndWait(reviewFrame("result", "5912"));
+      // Interrupt 26466. Replay the previous ID across attempts and a child frame.
+      yield* start("26466");
+      yield* harness.offerAndWait(reviewFrame("result", "5912"));
+      yield* harness.offerAndWait(reviewFrame("start", "11012", "Write"));
+      yield* harness.offerAndWait(reviewFrame("start", "11034", "Write"));
+      yield* harness.offerAndWait(reviewFrame("use", "11012", "Write", "child"));
+      yield* end("interrupt-2");
+      assert.deepEqual(observations.splice(0), [
+        row("26459", "5912", "stream_start"),
+        row("26459", "5912", "unmatched"),
+        row("26466", "11012", "stream_start", "Write"),
+        row("26466", "11034", "stream_start", "Write"),
+        row("26466", "11012", "unmatched", "Write"),
+        row("26466", "11034", "unmatched", "Write"),
+      ]);
+      yield* Queue.take(harness.terminalReceipts);
+      const starts = new Set(["11012", "11034"]);
+      assert.isFalse(
+        harness.events.some(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            starts.has(event.turnItem.nativeItemRef?.nativeId ?? ""),
+        ),
+      );
+
+      // Control 3751–3754. Only DirectorStore can observe report 26366 between use and result.
+      // The same provider sequence with a missing report must never synthesize one.
+      yield* start("control");
+      for (const phase of ["start", "use", "use", "result", "result"] as const) {
+        yield* harness.offerAndWait(reviewFrame(phase, "3751"));
+      }
+      yield* harness.offerAndWait(makeResultFrame({ uuid: "control-end", result: "" }));
+      assert.deepEqual(observations.splice(0), [
+        row("control", "3751", "stream_start"),
+        row("control", "3751", "tool_use"),
+        row("control", "3751", "tool_result"),
+      ]);
+
+      // A conflicting tool name cannot supply a result for the original start.
+      yield* start("conflict");
+      yield* harness.offerAndWait(reviewFrame("start", "shared"));
+      yield* harness.offerAndWait(reviewFrame("use", "shared", "Write"));
+      yield* harness.offerAndWait(reviewFrame("result", "shared"));
+      yield* end("conflict-end");
+      assert.deepEqual(observations.splice(0), [
+        row("conflict", "shared", "stream_start"),
+        row("conflict", "shared", "unmatched"),
+      ]);
+
+      yield* start("limit");
+      yield* harness.offerAndWait(reviewFrame("start", "private path/file"));
+      yield* harness.offerAndWait(reviewFrame("start", "x".repeat(129)));
+      yield* harness.offerAndWait(reviewFrame("start", "other", "Read"));
+      for (let index = 0; index < 66; index++) {
+        yield* harness.offerAndWait(reviewFrame("start", String(index), "Write"));
+      }
+      for (const phase of ["start", "use", "result"] as const) {
+        yield* harness.offerAndWait(reviewFrame(phase, "last"));
+      }
+      yield* end("limit-end");
+      const ids = Array.from({ length: 64 }, (_, index) => String(index));
+      assert.deepEqual(observations, [
+        ...ids.map((id) => row("limit", id, "stream_start", "Write")),
+        row("limit", null, "truncated", "Write"),
+        row("limit", "last", "stream_start"),
+        row("limit", "last", "tool_use"),
+        row("limit", "last", "tool_result"),
+        ...ids.map((id) => row("limit", id, "unmatched", "Write")),
+      ]);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(Layer.mergeAll(NodeServices.layer, IdAllocator.layer, Logger.layer([logger]))),
+    );
+  });
 
   it.effect.each([
     { mode: "stream", separator: "\n\n" },
@@ -3231,6 +3405,141 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, NodeServices.layer))),
   );
 
+  it.effect(
+    "classifies LiteLLM 429 deployment cooldown as retryable provider_error with bounded resetAt",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-12-10T19:32:52.000Z"));
+        const harness = yield* makeWakeHarness;
+        yield* harness.runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-litellm-cooldown-429"),
+            text: "Continue.",
+            attachments: [],
+          }),
+        );
+        const litellmDetail =
+          'API Error: 429 {"error":{"message":"No deployments available for selected model, Try again in 60 seconds. All deployments for selected model are in cooldown."}}';
+        yield* Queue.offer(
+          harness.sdkMessages,
+          makeAssistantErrorFrame({
+            uuid: "00000000-0000-4000-8000-000000000652",
+            error: "rate_limit",
+            text: litellmDetail,
+          }),
+        );
+        yield* Queue.offer(
+          harness.sdkMessages,
+          makeResultFrame({
+            uuid: "00000000-0000-4000-8000-000000000653",
+            result: litellmDetail,
+            terminalReason: "api_error",
+            isError: true,
+            apiErrorStatus: 429,
+          }),
+        );
+        const terminal = yield* Queue.take(harness.terminalReceipts);
+        assert.equal(terminal.status, "failed");
+        if (terminal.status !== "failed") return;
+        assert.equal(terminal.failure.class, "provider_error");
+        assert.equal(terminal.failure.retryable, true);
+        assert.equal(terminal.failure.resetAt, "2026-12-10T19:33:52.000Z");
+        assert.include(
+          terminal.failure.message,
+          "All deployments for selected model are in cooldown",
+        );
+      }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, NodeServices.layer))),
+  );
+
+  it.effect(
+    "classifies router deployment cooldown 429 without retry duration as retryable provider_error",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarness;
+        yield* harness.runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-litellm-cooldown-no-duration"),
+            text: "Continue.",
+            attachments: [],
+          }),
+        );
+        const detail = "All deployments for selected model are in cooldown.";
+        yield* Queue.offer(
+          harness.sdkMessages,
+          makeAssistantErrorFrame({
+            uuid: "00000000-0000-4000-8000-000000000654",
+            error: "rate_limit",
+            text: detail,
+          }),
+        );
+        yield* Queue.offer(
+          harness.sdkMessages,
+          makeResultFrame({
+            uuid: "00000000-0000-4000-8000-000000000655",
+            result: detail,
+            terminalReason: "api_error",
+            isError: true,
+            apiErrorStatus: 429,
+          }),
+        );
+        const terminal = yield* Queue.take(harness.terminalReceipts);
+        assert.equal(terminal.status, "failed");
+        if (terminal.status !== "failed") return;
+        assert.equal(terminal.failure.class, "provider_error");
+        assert.equal(terminal.failure.retryable, true);
+        assert.isUndefined(terminal.failure.resetAt);
+      }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, NodeServices.layer))),
+  );
+
+  it.effect(
+    "parses bounded resetAt on generic 429 rate-limit messages naming a relative retry duration",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-12-10T19:32:52.000Z"));
+        const harness = yield* makeWakeHarness;
+        yield* harness.runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-generic-429-retry-after"),
+            text: "Continue.",
+            attachments: [],
+          }),
+        );
+        yield* Queue.offer(
+          harness.sdkMessages,
+          makeAssistantErrorFrame({
+            uuid: "00000000-0000-4000-8000-000000000656",
+            error: "rate_limit",
+            text: "Rate limit exceeded. Try again in 45 seconds.",
+          }),
+        );
+        yield* Queue.offer(
+          harness.sdkMessages,
+          makeResultFrame({
+            uuid: "00000000-0000-4000-8000-000000000657",
+            result: "Rate limit exceeded. Try again in 45 seconds.",
+            terminalReason: "api_error",
+            isError: true,
+            apiErrorStatus: 429,
+          }),
+        );
+        const terminal = yield* Queue.take(harness.terminalReceipts);
+        assert.equal(terminal.status, "failed");
+        if (terminal.status !== "failed") return;
+        assert.equal(terminal.failure.class, "usage_limit");
+        assert.equal(terminal.failure.retryable, true);
+        assert.equal(terminal.failure.resetAt, "2026-12-10T19:33:37.000Z");
+      }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, NodeServices.layer))),
+  );
+
   it.effect("surfaces a Claude safety model fallback without failing the turn", () =>
     Effect.gen(function* () {
       const harness = yield* makeWakeHarness;
@@ -3948,6 +4257,642 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           }),
         );
         yield* awaitUntil(() => harness.terminalEvents().length === 1, "recovered Claude turn");
+      }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, NodeServices.layer))),
+    ),
+  );
+
+  it.effect("fails a turn cleanly when stuck in prolonged consecutive API retries", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarness;
+        const now = yield* DateTime.now;
+        yield* harness.runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now,
+            attemptId: RunAttemptId.make("attempt-claude-api-retry-timeout"),
+            text: "Run a local turn.",
+            attachments: [],
+          }),
+        );
+
+        yield* Queue.offer(
+          harness.sdkMessages,
+          claudeSdkFrame({
+            type: "system",
+            subtype: "api_retry",
+            attempt: 1,
+            max_retries: 10,
+            retry_delay_ms: 5_000,
+            error_status: null,
+            error: "unknown",
+            uuid: "00000000-0000-4000-8000-000000000211",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+        yield* awaitUntil(
+          () =>
+            harness.events.some(
+              (event) =>
+                event.type === "turn_item.updated" &&
+                event.turnItem.type === "error" &&
+                event.turnItem.retry?.attempt === 1,
+            ),
+          "first API retry item",
+        );
+
+        // Advance past DEFAULT_CLAUDE_API_RETRY_MAX_ELAPSED_MS (10m) with no assistant output.
+        yield* TestClock.adjust("11 minutes");
+        yield* Queue.offer(
+          harness.sdkMessages,
+          claudeSdkFrame({
+            type: "system",
+            subtype: "api_retry",
+            attempt: 2,
+            max_retries: 10,
+            retry_delay_ms: 10_000,
+            error_status: 429,
+            error: "rate_limit",
+            uuid: "00000000-0000-4000-8000-000000000212",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+
+        yield* awaitUntil(
+          () => harness.terminalEvents().length === 1,
+          "failed terminal turn after prolonged API retries",
+        );
+        const terminal = harness.terminalEvents()[0];
+        assert.equal(terminal?.status, "failed");
+        assert.equal(terminal?.failure?.code, "api_retry_timeout");
+        assert.equal(terminal?.failure?.retryable, true);
+        assert.include(terminal?.failure?.message ?? "", "Stopped retrying after 11m");
+      }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, NodeServices.layer))),
+    ),
+  );
+
+  it("scales the API retry elapsed ceiling from timeout env vars while preserving defaults and upper cap", () => {
+    // Standard cloud Claude runs (unset or low timeouts) keep the 10m default.
+    assert.equal(ClaudeAdapterV2.claudeApiRetryMaxElapsedMsFromEnv({}), 10 * 60_000);
+    assert.equal(
+      ClaudeAdapterV2.claudeApiRetryMaxElapsedMsFromEnv({ API_TIMEOUT_MS: "" }),
+      10 * 60_000,
+    );
+    assert.equal(
+      ClaudeAdapterV2.claudeApiRetryMaxElapsedMsFromEnv({ API_TIMEOUT_MS: "not-a-number" }),
+      10 * 60_000,
+    );
+    assert.equal(
+      ClaudeAdapterV2.claudeApiRetryMaxElapsedMsFromEnv({ API_TIMEOUT_MS: "-5000" }),
+      10 * 60_000,
+    );
+    assert.equal(
+      ClaudeAdapterV2.claudeApiRetryMaxElapsedMsFromEnv({ API_TIMEOUT_MS: "60000" }),
+      10 * 60_000,
+    );
+    assert.equal(
+      ClaudeAdapterV2.claudeApiRetryMaxElapsedMsFromEnv({ API_TIMEOUT_MS: "300000" }),
+      10 * 60_000,
+    );
+    // High local gateway timeouts scale to 2x configured request timeout.
+    assert.equal(
+      ClaudeAdapterV2.claudeApiRetryMaxElapsedMsFromEnv({ API_TIMEOUT_MS: "960000" }),
+      32 * 60_000,
+    );
+    assert.equal(
+      ClaudeAdapterV2.claudeApiRetryMaxElapsedMsFromEnv({
+        CLAUDE_STREAM_FIRST_BYTE_TIMEOUT_MS: "960000",
+      }),
+      32 * 60_000,
+    );
+    // Extreme values stay bounded at the 45m cap so dead endpoints still fail.
+    assert.equal(
+      ClaudeAdapterV2.claudeApiRetryMaxElapsedMsFromEnv({ API_TIMEOUT_MS: "999999999" }),
+      45 * 60_000,
+    );
+  });
+
+  it.effect(
+    "scales the per-turn API retry ceiling from CLAUDE_CONFIG_DIR settings.json and still fails dead endpoints past the scaled cap",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const configDir = yield* fileSystem.makeTempDirectoryScoped({
+            prefix: "t3-claude-local-retry-cfg-",
+          });
+          yield* fileSystem.writeFileString(
+            path.join(configDir, "settings.json"),
+            '{"env":{"API_TIMEOUT_MS":"960000","CLAUDE_STREAM_FIRST_BYTE_TIMEOUT_MS":"960000"}}',
+          );
+          const harness = yield* makeWakeHarnessWithOptions({
+            environment: { CLAUDE_CONFIG_DIR: configDir },
+          });
+          const now = yield* DateTime.now;
+          yield* harness.runtime.startTurn(
+            makeClaudeTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now,
+              attemptId: RunAttemptId.make("attempt-claude-local-scaled-retry"),
+              text: "Run a local model turn.",
+              attachments: [],
+            }),
+          );
+
+          yield* harness.offerAndWait(
+            claudeSdkFrame({
+              type: "system",
+              subtype: "api_retry",
+              attempt: 1,
+              max_retries: 10,
+              retry_delay_ms: 5_000,
+              error_status: 408,
+              error: "request_timeout",
+              uuid: "00000000-0000-4000-8000-000000000221",
+              session_id: WAKE_NATIVE_SESSION,
+            }),
+          );
+
+          // 16m exceeds the 10m cloud default, but stays inside the 32m local ceiling.
+          yield* TestClock.adjust("16 minutes");
+          yield* harness.offerAndWait(
+            claudeSdkFrame({
+              type: "system",
+              subtype: "api_retry",
+              attempt: 2,
+              max_retries: 10,
+              retry_delay_ms: 10_000,
+              error_status: 408,
+              error: "request_timeout",
+              uuid: "00000000-0000-4000-8000-000000000222",
+              session_id: WAKE_NATIVE_SESSION,
+            }),
+          );
+          yield* awaitUntil(
+            () =>
+              harness.events.some(
+                (event) =>
+                  event.type === "turn_item.updated" &&
+                  event.turnItem.type === "error" &&
+                  event.turnItem.status === "running" &&
+                  event.turnItem.retry?.attempt === 2,
+              ),
+            "second API retry item within scaled ceiling",
+          );
+          assert.equal(harness.terminalEvents().length, 0);
+
+          // Advancing to 33m exceeds the 32m scaled ceiling so truly dead endpoints still fail.
+          yield* TestClock.adjust("17 minutes");
+          yield* harness.offerAndWait(
+            claudeSdkFrame({
+              type: "system",
+              subtype: "api_retry",
+              attempt: 3,
+              max_retries: 10,
+              retry_delay_ms: 20_000,
+              error_status: 408,
+              error: "request_timeout",
+              uuid: "00000000-0000-4000-8000-000000000223",
+              session_id: WAKE_NATIVE_SESSION,
+            }),
+          );
+          yield* awaitUntil(
+            () => harness.terminalEvents().length === 1,
+            "failed terminal turn after exceeding scaled local retry ceiling",
+          );
+          const terminal = harness.terminalEvents()[0];
+          assert.equal(terminal?.status, "failed");
+          assert.equal(terminal?.failure?.code, "api_retry_timeout");
+          assert.include(terminal?.failure?.message ?? "", "Stopped retrying after 33m");
+        }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, NodeServices.layer))),
+      ),
+  );
+
+  it.effect("caps extreme API_TIMEOUT_MS values so a dead endpoint still aborts", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarnessWithOptions({
+          environment: { API_TIMEOUT_MS: "36000000" },
+        });
+        const now = yield* DateTime.now;
+        yield* harness.runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now,
+            attemptId: RunAttemptId.make("attempt-claude-capped-retry"),
+            text: "Run a turn with extreme timeout.",
+            attachments: [],
+          }),
+        );
+
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "system",
+            subtype: "api_retry",
+            attempt: 1,
+            max_retries: 10,
+            retry_delay_ms: 5_000,
+            error_status: null,
+            error: "unknown",
+            uuid: "00000000-0000-4000-8000-000000000224",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+        yield* TestClock.adjust("46 minutes");
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "system",
+            subtype: "api_retry",
+            attempt: 2,
+            max_retries: 10,
+            retry_delay_ms: 5_000,
+            error_status: null,
+            error: "unknown",
+            uuid: "00000000-0000-4000-8000-000000000225",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+
+        yield* awaitUntil(
+          () => harness.terminalEvents().length === 1,
+          "failed terminal turn after exceeding capped retry ceiling",
+        );
+        const terminal = harness.terminalEvents()[0];
+        assert.equal(terminal?.status, "failed");
+        assert.equal(terminal?.failure?.code, "api_retry_timeout");
+        assert.include(terminal?.failure?.message ?? "", "Stopped retrying after 46m");
+      }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, NodeServices.layer))),
+    ),
+  );
+
+  it.effect("respects an explicit apiRetryMaxElapsedMs override over API_TIMEOUT_MS", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarnessWithOptions({
+          environment: { API_TIMEOUT_MS: "960000" },
+          apiRetryMaxElapsedMs: 2 * 60_000,
+        });
+        const now = yield* DateTime.now;
+        yield* harness.runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now,
+            attemptId: RunAttemptId.make("attempt-claude-explicit-retry-override"),
+            text: "Run a turn with explicit retry budget.",
+            attachments: [],
+          }),
+        );
+
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "system",
+            subtype: "api_retry",
+            attempt: 1,
+            max_retries: 10,
+            retry_delay_ms: 5_000,
+            error_status: null,
+            error: "unknown",
+            uuid: "00000000-0000-4000-8000-000000000226",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+        yield* TestClock.adjust("3 minutes");
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "system",
+            subtype: "api_retry",
+            attempt: 2,
+            max_retries: 10,
+            retry_delay_ms: 5_000,
+            error_status: null,
+            error: "unknown",
+            uuid: "00000000-0000-4000-8000-000000000227",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+
+        yield* awaitUntil(
+          () => harness.terminalEvents().length === 1,
+          "failed terminal turn after exceeding explicit retry override",
+        );
+        const terminal = harness.terminalEvents()[0];
+        assert.equal(terminal?.status, "failed");
+        assert.equal(terminal?.failure?.code, "api_retry_timeout");
+        assert.include(terminal?.failure?.message ?? "", "Stopped retrying after 3m");
+      }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, NodeServices.layer))),
+    ),
+  );
+
+  it.effect(
+    "resets retry state on streamed thinking/content progress so a later retry starts a fresh window",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const harness = yield* makeWakeHarness;
+          const now = yield* DateTime.now;
+          yield* harness.runtime.startTurn(
+            makeClaudeTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now,
+              attemptId: RunAttemptId.make("attempt-claude-stream-progress-retry-reset"),
+              text: "Reason deeply before answering.",
+              attachments: [],
+            }),
+          );
+
+          // Initial transient retry at t=0.
+          yield* harness.offerAndWait(
+            claudeSdkFrame({
+              type: "system",
+              subtype: "api_retry",
+              attempt: 1,
+              max_retries: 10,
+              retry_delay_ms: 5_000,
+              error_status: null,
+              error: "unknown",
+              uuid: "00000000-0000-4000-8000-000000000231",
+              session_id: WAKE_NATIVE_SESSION,
+            }),
+          );
+
+          // Keepalive pings during long prefill must not mark the retry recovered.
+          yield* TestClock.adjust("12 minutes");
+          yield* harness.offerAndWait(
+            claudeSdkFrame({
+              type: "stream_event",
+              event: { type: "ping" },
+              parent_tool_use_id: null,
+              uuid: "00000000-0000-4000-8000-000000000232",
+              session_id: WAKE_NATIVE_SESSION,
+            } as unknown as SDKMessage),
+          );
+          assert.isFalse(
+            harness.events.some(
+              (event) =>
+                event.type === "turn_item.updated" &&
+                event.turnItem.type === "error" &&
+                event.turnItem.status === "completed",
+            ),
+          );
+
+          // Genuine streamed reasoning progress proves the retry recovered.
+          yield* harness.offerAndWait(
+            claudeSdkFrame({
+              type: "stream_event",
+              event: {
+                type: "content_block_start",
+                index: 0,
+                content_block: { type: "thinking", thinking: "" },
+              },
+              parent_tool_use_id: null,
+              uuid: "00000000-0000-4000-8000-000000000233",
+              session_id: WAKE_NATIVE_SESSION,
+            }),
+          );
+          yield* harness.offerAndWait(
+            claudeSdkFrame({
+              type: "stream_event",
+              event: {
+                type: "content_block_delta",
+                index: 0,
+                delta: { type: "thinking_delta", thinking: "Inspecting the codebase..." },
+              },
+              parent_tool_use_id: null,
+              uuid: "00000000-0000-4000-8000-000000000234",
+              session_id: WAKE_NATIVE_SESSION,
+            }),
+          );
+          yield* awaitUntil(
+            () =>
+              harness.events.some(
+                (event) =>
+                  event.type === "turn_item.updated" &&
+                  event.turnItem.type === "error" &&
+                  event.turnItem.status === "completed" &&
+                  event.turnItem.title === "Provider recovered",
+              ),
+            "completed retry item after streamed thinking progress",
+          );
+
+          // 6 minutes later (18m after the first retry!), a mid-stream error triggers a
+          // brand-new retry attempt 1; it must NOT abort using the stale 18m timestamp.
+          yield* TestClock.adjust("6 minutes");
+          yield* harness.offerAndWait(
+            claudeSdkFrame({
+              type: "stream_event",
+              event: { type: "message_stop" },
+              parent_tool_use_id: null,
+              uuid: "00000000-0000-4000-8000-000000000235",
+              session_id: WAKE_NATIVE_SESSION,
+            }),
+          );
+          yield* harness.offerAndWait(
+            claudeSdkFrame({
+              type: "system",
+              subtype: "api_retry",
+              attempt: 1,
+              max_retries: 2,
+              retry_delay_ms: 500,
+              error_status: null,
+              error: "unknown",
+              uuid: "00000000-0000-4000-8000-000000000236",
+              session_id: WAKE_NATIVE_SESSION,
+            }),
+          );
+          assert.equal(harness.terminalEvents().length, 0);
+
+          // Subsequent assistant reply + result completes the turn cleanly.
+          yield* harness.offerAndWait(
+            makeAssistantTextFrame({
+              uuid: "00000000-0000-4000-8000-000000000237",
+              text: "Done.",
+            }),
+          );
+          yield* harness.offerAndWait(
+            makeResultFrame({
+              uuid: "00000000-0000-4000-8000-000000000238",
+              result: "Done.",
+            }),
+          );
+          yield* awaitUntil(() => harness.terminalEvents().length === 1, "completed Claude turn");
+          assert.equal(harness.terminalEvents()[0]?.status, "completed");
+        }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, NodeServices.layer))),
+      ),
+  );
+
+  it.effect(
+    "does not reset retry state on keepalive ping or lifecycle frames without streamed content",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const harness = yield* makeWakeHarness;
+          const now = yield* DateTime.now;
+          yield* harness.runtime.startTurn(
+            makeClaudeTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now,
+              attemptId: RunAttemptId.make("attempt-claude-ping-does-not-reset-retry"),
+              text: "Run a turn against a stalled stream.",
+              attachments: [],
+            }),
+          );
+
+          yield* harness.offerAndWait(
+            claudeSdkFrame({
+              type: "system",
+              subtype: "api_retry",
+              attempt: 1,
+              max_retries: 10,
+              retry_delay_ms: 5_000,
+              error_status: null,
+              error: "unknown",
+              uuid: "00000000-0000-4000-8000-000000000241",
+              session_id: WAKE_NATIVE_SESSION,
+            }),
+          );
+
+          yield* TestClock.adjust("5 minutes");
+          yield* harness.offerAndWait(
+            claudeSdkFrame({
+              type: "stream_event",
+              event: { type: "ping" },
+              parent_tool_use_id: null,
+              uuid: "00000000-0000-4000-8000-000000000242",
+              session_id: WAKE_NATIVE_SESSION,
+            } as unknown as SDKMessage),
+          );
+          yield* harness.offerAndWait(
+            claudeSdkFrame({
+              type: "stream_event",
+              event: {
+                type: "message_start",
+                message: {
+                  id: "msg_empty_retry",
+                  type: "message",
+                  role: "assistant",
+                  model: "claude-opus-4-6",
+                  content: [],
+                  stop_reason: null,
+                  stop_sequence: null,
+                  usage: { input_tokens: 10, output_tokens: 0 },
+                },
+              },
+              parent_tool_use_id: null,
+              uuid: "00000000-0000-4000-8000-000000000243",
+              session_id: WAKE_NATIVE_SESSION,
+            } as unknown as SDKMessage),
+          );
+          yield* harness.offerAndWait(
+            claudeSdkFrame({
+              type: "stream_event",
+              event: { type: "message_stop" },
+              parent_tool_use_id: null,
+              uuid: "00000000-0000-4000-8000-000000000244",
+              session_id: WAKE_NATIVE_SESSION,
+            }),
+          );
+
+          yield* TestClock.adjust("6 minutes");
+          yield* harness.offerAndWait(
+            claudeSdkFrame({
+              type: "system",
+              subtype: "api_retry",
+              attempt: 2,
+              max_retries: 10,
+              retry_delay_ms: 10_000,
+              error_status: 408,
+              error: "request_timeout",
+              uuid: "00000000-0000-4000-8000-000000000245",
+              session_id: WAKE_NATIVE_SESSION,
+            }),
+          );
+
+          yield* awaitUntil(
+            () => harness.terminalEvents().length === 1,
+            "failed terminal turn when only pings and lifecycle frames arrived",
+          );
+          const terminal = harness.terminalEvents()[0];
+          assert.equal(terminal?.status, "failed");
+          assert.equal(terminal?.failure?.code, "api_retry_timeout");
+          assert.include(terminal?.failure?.message ?? "", "Stopped retrying after 11m");
+        }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, NodeServices.layer))),
+      ),
+  );
+
+  it.effect("resets retry state when positive system thinking_tokens progress arrives", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarness;
+        const now = yield* DateTime.now;
+        yield* harness.runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now,
+            attemptId: RunAttemptId.make("attempt-claude-thinking-tokens-retry-reset"),
+            text: "Think through the architecture.",
+            attachments: [],
+          }),
+        );
+
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "system",
+            subtype: "api_retry",
+            attempt: 1,
+            max_retries: 10,
+            retry_delay_ms: 5_000,
+            error_status: null,
+            error: "unknown",
+            uuid: "00000000-0000-4000-8000-000000000251",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+
+        yield* TestClock.adjust("5 minutes");
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "system",
+            subtype: "thinking_tokens",
+            estimated_tokens: 256,
+            uuid: "00000000-0000-4000-8000-000000000252",
+            session_id: WAKE_NATIVE_SESSION,
+          } as unknown as SDKMessage),
+        );
+        yield* awaitUntil(
+          () =>
+            harness.events.some(
+              (event) =>
+                event.type === "turn_item.updated" &&
+                event.turnItem.type === "error" &&
+                event.turnItem.status === "completed" &&
+                event.turnItem.title === "Provider recovered",
+            ),
+          "completed retry item after streamed thinking progress",
+        );
+
+        yield* TestClock.adjust("8 minutes");
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "system",
+            subtype: "api_retry",
+            attempt: 1,
+            max_retries: 2,
+            retry_delay_ms: 500,
+            error_status: null,
+            error: "unknown",
+            uuid: "00000000-0000-4000-8000-000000000253",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+        assert.equal(harness.terminalEvents().length, 0);
       }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, NodeServices.layer))),
     ),
   );

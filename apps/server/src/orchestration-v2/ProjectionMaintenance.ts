@@ -206,6 +206,9 @@ export const layer: Layer.Layer<
     // newest per thread can influence a replay or an afterSequence catch-up.
     // thread.created stays out — verify derives the expected thread set from
     // it, and it anchors replay ordering.
+    // Never include context-handoff.updated here: rows are delta-encoded via
+    // preservedFromPrior, so superseding older events would break replay
+    // hydration of summaryText, history, and delivery.omittedItemIds.
     const SUPERSEDABLE_THREAD_EVENT_TYPES = [
       "thread.archived",
       "thread.unarchived",

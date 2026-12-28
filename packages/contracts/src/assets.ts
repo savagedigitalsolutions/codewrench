@@ -8,6 +8,7 @@ import {
 } from "./chatAttachment.ts";
 import { ProjectFaviconPath } from "./project.ts";
 import { ToolActivityNativeAppReference } from "./providerRuntime.ts";
+import { ReviewDiffPreviewSourceKind } from "./review.ts";
 
 const ASSET_PATH_MAX_LENGTH = 1024;
 
@@ -59,6 +60,17 @@ export const AssetResource = Schema.Union([
   Schema.TaggedStruct("github-media", {
     cwd: TrimmedNonEmptyString.check(Schema.isMaxLength(ASSET_PATH_MAX_LENGTH)),
     url: TrimmedNonEmptyString.check(Schema.isMaxLength(2048)),
+  }),
+  // One side of a changed image in a Git diff, named the way the diff names it: the same
+  // checkout, source and refs, and a path from the repository root. Needs the permission the
+  // diff itself needs.
+  Schema.TaggedStruct("review-image", {
+    cwd: TrimmedNonEmptyString.check(Schema.isMaxLength(ASSET_PATH_MAX_LENGTH)),
+    sourceKind: ReviewDiffPreviewSourceKind,
+    baseRef: Schema.NullOr(TrimmedNonEmptyString.check(Schema.isMaxLength(ASSET_PATH_MAX_LENGTH))),
+    headRef: Schema.NullOr(TrimmedNonEmptyString.check(Schema.isMaxLength(ASSET_PATH_MAX_LENGTH))),
+    side: Schema.Literals(["before", "after"]),
+    path: TrimmedNonEmptyString.check(Schema.isMaxLength(ASSET_PATH_MAX_LENGTH)),
   }),
 ]);
 export type AssetResource = typeof AssetResource.Type;
@@ -310,6 +322,25 @@ export class AssetGitHubMediaUrlValidationError extends Schema.TaggedError<Asset
   }
 }
 
+export class AssetReviewImageError extends Schema.TaggedError<AssetReviewImageError>()(
+  "AssetReviewImageError",
+  {
+    reason: Schema.Literals(["unsupported-type", "not-found", "too-large"]),
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {
+  override get message(): string {
+    switch (this.reason) {
+      case "unsupported-type":
+        return "Only PNG, JPEG, GIF, WebP, and AVIF images can be compared.";
+      case "too-large":
+        return "This version of the image is too large to show.";
+      case "not-found":
+        return "This version of the image could not be read from Git.";
+    }
+  }
+}
+
 export const AssetAccessError = Schema.Union([
   AssetWorkspaceContextNotFoundError,
   AssetWorkspaceContextResolutionError,
@@ -324,6 +355,7 @@ export const AssetAccessError = Schema.Union([
   AssetProjectFaviconInspectionError,
   AssetProjectFaviconNotFoundError,
   AssetGitHubMediaUrlValidationError,
+  AssetReviewImageError,
   AssetSigningKeyLoadError,
 ]);
 export type AssetAccessError = typeof AssetAccessError.Type;

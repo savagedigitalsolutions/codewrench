@@ -386,7 +386,7 @@ describe("McpGuardrails", () => {
         expect(
           McpGuardrails.guardPreviewSend({
             action: { kind: "click", selector: 'button[type="submit"]' },
-            url: "https://portal.candidstudiNodeOS.net/messages/portal-msg-42",
+            url: "https://portal.example.test/messages/portal-msg-42",
             policy,
           }).allowed,
         ).toBe(false);

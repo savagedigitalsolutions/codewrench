@@ -59,6 +59,9 @@ export type ComputerScreenshot = typeof ComputerScreenshot.Type;
  * banking, terminals unless allowed). `session_required`: control of the owner's PC needs an
  * approved session. `denied`: the owner declined that approval. `busy`: another agent is using
  * this computer or device. `not_available`: the computer or device is not running or connected.
+ * `stale_element`: the named element is gone or its snapshot is old, so list the elements again.
+ * `not_found`: nothing has that name or id. `text_changed`: the field holds something else than
+ * expected, and nothing was written. `secure_field`: a password field, never read or filled.
  */
 export const ComputerActionRefusal = Schema.Literals([
   "human_in_control",
@@ -69,6 +72,10 @@ export const ComputerActionRefusal = Schema.Literals([
   "busy",
   "not_available",
   "invalid_action",
+  "stale_element",
+  "not_found",
+  "text_changed",
+  "secure_field",
 ]);
 export type ComputerActionRefusal = typeof ComputerActionRefusal.Type;
 
@@ -84,6 +91,10 @@ export const ComputerActionResult = Schema.Union([
   Schema.TaggedStruct("refused", {
     reason: ComputerActionRefusal,
     message: Schema.String.check(Schema.isMaxLength(2_000)),
+    /** With `not_available`: nothing was touched. Missing means it may have been. */
+    nothingDone: Schema.optionalKey(Schema.Literal(true)),
+    /** With `human_in_control`: it had begun, so it may have partly happened. Never repeat it. */
+    uncertain: Schema.optionalKey(Schema.Literal(true)),
   }),
 ]);
 export type ComputerActionResult = typeof ComputerActionResult.Type;

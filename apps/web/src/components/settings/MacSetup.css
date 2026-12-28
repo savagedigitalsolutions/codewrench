@@ -1,0 +1,98 @@
+[data-mac-sky] {
+  container-type: inline-size;
+  padding: 10% 7%;
+  background:
+    radial-gradient(ellipse 80% 50% at 85% 115%, #ffe0ab 8%, #e19783 39%, transparent 77%),
+    radial-gradient(ellipse at 15% 120%, #ae87b8, transparent 66%),
+    linear-gradient(165deg, #080e32 5%, #293369 54%, #8064a0);
+}
+[data-mac-board] {
+  display: grid;
+  gap: 0.58cqw;
+  padding: 1.15cqw;
+  border-radius: 3.4cqw;
+  background: linear-gradient(125deg, #e9ebf2, #999faf 48%, #c5c8d2);
+  box-shadow:
+    inset 0 0.3cqw 0.3cqw #fff9,
+    0 0.55cqw #888c9c,
+    0 2cqw 4cqw #100c324d;
+}
+[data-mac-row],
+[data-mac-arrows] {
+  display: flex;
+  gap: 0.58cqw;
+  height: 5.92cqw;
+}
+[data-mac-arrows] {
+  flex: 1;
+  flex-direction: column;
+}
+[data-mac-cap] {
+  display: grid;
+  place-items: center;
+  flex-basis: 0;
+  min-width: 0;
+  min-height: 0;
+  border-radius: 0.88cqw;
+  background: linear-gradient(#fff, #e9ebf1);
+  box-shadow:
+    0 0.23cqw 0.22cqw #24253875,
+    inset 0 0 0 0.14cqw #fff;
+  font: 500 2.25cqw/1 system-ui;
+  color: #4c5262;
+}
+[data-mac-row]:first-child [data-mac-cap] {
+  font-size: 1.52cqw;
+}
+[data-mac-row]:nth-child(2) :last-child,
+[data-mac-row]:nth-child(3) :first-child,
+[data-mac-row]:nth-child(4) :is(:first-child, :last-child) {
+  font-size: 1.58cqw;
+}
+[data-mac-cap][data-lit="true"] {
+  color: #063c99;
+  background: #c5e2ff;
+  box-shadow:
+    inset 0 0 0 0.4cqw #126af3,
+    0 0 2cqw #489bff;
+}
+[data-mac-handoff] {
+  border-style: dashed;
+  border-color: var(--primary);
+  background: var(--muted);
+}
+@media (prefers-reduced-motion: no-preference) {
+  [data-mac-handoff] > div {
+    animation: mac-lift 260ms ease-out;
+  }
+  [data-mac-cap][data-lit="true"] {
+    animation: mac-press 250ms ease-out;
+  }
+}
+@keyframes mac-lift {
+  45% {
+    transform: translate(14px, -9px) scale(1.015);
+    background: var(--popover);
+    box-shadow: 0 8px 20px #0003;
+  }
+}
+@keyframes mac-press {
+  45% {
+    transform: translateY(0.36cqw) scale(0.94);
+  }
+}
+
+[data-mac-setup] button {
+  min-height: 44px;
+  min-width: 44px;
+}
+[data-mac-setup] [data-slot="dialog-description"],
+[data-mac-detail] {
+  color: color-mix(in srgb, var(--foreground) 78%, var(--background));
+}
+
+[data-mac-row]:last-child > [data-mac-cap][data-lit="true"],
+[data-mac-row]:nth-child(5) > [data-mac-cap][data-lit="true"] {
+  font-size: clamp(12px, 3.8cqw, 16px);
+  font-weight: 600;
+}

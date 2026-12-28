@@ -269,7 +269,12 @@ const config: ExpoConfig = {
       },
       NSLocalNetworkUsageDescription:
         "Allow CodeWrench to connect to CodeWrench servers on your local network or tailnet.",
+      NSSpeechRecognitionUsageDescription:
+        "Allow CodeWrench to transcribe your voice on this device so you can speak to Director and interrupt replies.",
       ITSAppUsesNonExemptEncryption: false,
+      // A Director call is a CallKit call that goes on behind the lock screen. "voip" lets it start
+      // and lets a VoIP push ring the phone; T3DirectorPhone.swift reports every one to CallKit.
+      UIBackgroundModes: ["audio", "voip"],
       // The App Store screenshot harness rotates the iPad interface from
       // inside the app (CI denies osascript the Accessibility access that
       // Simulator menu scripting needs), and iPadOS ignores programmatic
@@ -386,7 +391,14 @@ const config: ExpoConfig = {
         recordAudioAndroid: false,
       },
     ],
-    ["expo-image-picker", { photosPermission: false, microphonePermission: false }],
+    [
+      "expo-image-picker",
+      {
+        photosPermission:
+          "Allow CodeWrench to access photos and videos you choose to attach to a message or use as an agent’s profile picture.",
+        microphonePermission: false,
+      },
+    ],
     [
       "expo-splash-screen",
       {
@@ -428,6 +440,8 @@ const config: ExpoConfig = {
       },
     ],
     "./plugins/withIosCocoaPodsUuidCache.cjs",
+    "./plugins/withIosDirectorCallIntent.cjs",
+    "./plugins/withIosDirectorColdStart.cjs",
     // Must be listed BEFORE expo-widgets: same-type mods run last-registered-
     // first, so registering earlier makes this plugin's mods run AFTER
     // expo-widgets' — its dangerous mod wipes ios/ExpoWidgetsTarget/ (which

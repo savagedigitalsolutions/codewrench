@@ -1351,3 +1351,226 @@ it.effect(
     }).pipe(Effect.provide(layer));
   },
 );
+
+it.effect(
+  "cancels lower-ordinal stranded queued runs superseded by a newer fresh run on startup",
+  () => {
+    const threadId = ThreadId.make("director-planner:team:abc:codex");
+    const run158Id = RunId.make("run:planner:158");
+    const run159Id = RunId.make("run:planner:159");
+    const run160Id = RunId.make("run:planner:160");
+    const run161Id = RunId.make("run:planner:161");
+    const run162Id = RunId.make("run:planner:162");
+    const attempt159Id = RunAttemptId.make("attempt:planner:159");
+    const node159Id = NodeId.make("node:planner:159");
+    const attempt161Id = RunAttemptId.make("attempt:planner:161");
+    const node161Id = NodeId.make("node:planner:161");
+    let committedInput: Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0] | null =
+      null;
+    const projection = {
+      thread: { id: threadId },
+      runtimeRequests: [],
+      providerSessions: [],
+      providerThreads: [],
+      providerTurns: [],
+      runs: [
+        {
+          id: run158Id,
+          ordinal: 158,
+          status: "failed",
+          userMessageId: MessageId.make("director-planner:scout-goal:g0:1"),
+          providerInstanceId: ProviderInstanceId.make("codex"),
+        },
+        {
+          id: run159Id,
+          ordinal: 159,
+          status: "queued",
+          queuePosition: 1,
+          queueHeld: true,
+          userMessageId: MessageId.make("director-planner:scout-goal:g1:1"),
+          rootNodeId: node159Id,
+          activeAttemptId: attempt159Id,
+          providerInstanceId: ProviderInstanceId.make("codex"),
+        },
+        {
+          id: run160Id,
+          ordinal: 160,
+          status: "failed",
+          userMessageId: MessageId.make("director-planner:scout-goal:g2:1"),
+          providerInstanceId: ProviderInstanceId.make("codex"),
+        },
+        {
+          id: run161Id,
+          ordinal: 161,
+          status: "queued",
+          queuePosition: 1,
+          queueHeld: true,
+          userMessageId: MessageId.make("director-planner:scout-goal:g3:1"),
+          rootNodeId: node161Id,
+          activeAttemptId: attempt161Id,
+          providerInstanceId: ProviderInstanceId.make("codex"),
+        },
+        {
+          id: run162Id,
+          ordinal: 162,
+          status: "failed",
+          userMessageId: MessageId.make("director-planner:scout-goal:g4:1"),
+          providerInstanceId: ProviderInstanceId.make("codex"),
+        },
+      ],
+      attempts: [
+        { id: attempt159Id, runId: run159Id, rootNodeId: node159Id, status: "pending" },
+        { id: attempt161Id, runId: run161Id, rootNodeId: node161Id, status: "pending" },
+      ],
+      nodes: [
+        { id: node159Id, runId: run159Id, status: "pending" },
+        { id: node161Id, runId: run161Id, status: "pending" },
+      ],
+      subagents: [],
+      messages: [],
+      turnItems: [],
+    } as unknown as OrchestrationV2ThreadProjection;
+    const layer = ProviderRuntimeRecovery.layer.pipe(
+      Layer.provide(ServerSettings.layerTest()),
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getRecoveryThreadIds: () => Effect.succeed([threadId]),
+            getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+          }),
+          Layer.mock(EventSink.EventSinkV2)({
+            commitCommand: (input) => {
+              committedInput = input;
+              return Effect.succeed({ committed: true, cancelledEffectCount: 0 } as never);
+            },
+          }),
+          IdAllocator.layer,
+          Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({
+            runRecoveryOnce: Effect.succeed(false),
+          }),
+          Layer.mock(EffectOutbox.EffectOutboxV2)({
+            reconcileAfterProcessLoss: () => Effect.succeed({ requeued: 0, cancelled: 0 }),
+            cancelUnsettled: () => Effect.succeed([]),
+            signalCancellations: () => Effect.void,
+          }),
+        ),
+      ),
+    );
+
+    return Effect.gen(function* () {
+      const summary =
+        yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).reconcile("startup");
+      assert.equal(summary.terminalizedRuns, 2);
+      const events = committedInput?.events ?? [];
+      const cancelledRuns = events.flatMap((event) =>
+        event.type === "run.updated" && event.payload.status === "cancelled" ? [event.payload] : [],
+      );
+      assert.deepEqual(
+        cancelledRuns.map((run) => ({
+          id: run.id,
+          queuePosition: run.queuePosition,
+          queueHeld: run.queueHeld,
+        })),
+        [
+          { id: run159Id, queuePosition: null, queueHeld: false },
+          { id: run161Id, queuePosition: null, queueHeld: false },
+        ],
+      );
+      assert.equal(
+        events.filter(
+          (event) => event.type === "run-attempt.updated" && event.payload.status === "cancelled",
+        ).length,
+        2,
+      );
+      assert.equal(
+        events.filter(
+          (event) => event.type === "node.updated" && event.payload.status === "cancelled",
+        ).length,
+        2,
+      );
+    }).pipe(Effect.provide(layer));
+  },
+);
+
+it.effect(
+  "preserves held queued runs on startup when a higher-ordinal run only continues an older ordinal",
+  () => {
+    const threadId = ThreadId.make("thread_held_queue_continuation");
+    const run1Id = RunId.make("run:cont:1");
+    const run2Id = RunId.make("run:cont:2");
+    const run3Id = RunId.make("run:cont:3");
+    let committedInput: Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0] | null =
+      null;
+    const projection = {
+      thread: { id: threadId },
+      runtimeRequests: [],
+      providerSessions: [],
+      providerThreads: [],
+      providerTurns: [],
+      runs: [
+        {
+          id: run1Id,
+          ordinal: 1,
+          status: "failed",
+          userMessageId: MessageId.make("msg-1"),
+          providerInstanceId: ProviderInstanceId.make("codex"),
+        },
+        {
+          id: run2Id,
+          ordinal: 2,
+          status: "queued",
+          queuePosition: 1,
+          queueHeld: true,
+          userMessageId: MessageId.make("msg-2"),
+          providerInstanceId: ProviderInstanceId.make("codex"),
+        },
+        {
+          id: run3Id,
+          ordinal: 3,
+          status: "completed",
+          continuationOfRunId: run1Id,
+          userMessageId: MessageId.make(`limit-resume:${threadId}:${run1Id}`),
+          providerInstanceId: ProviderInstanceId.make("codex"),
+        },
+      ],
+      attempts: [],
+      nodes: [],
+      subagents: [],
+      messages: [],
+      turnItems: [],
+    } as unknown as OrchestrationV2ThreadProjection;
+    const layer = ProviderRuntimeRecovery.layer.pipe(
+      Layer.provide(ServerSettings.layerTest()),
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getRecoveryThreadIds: () => Effect.succeed([threadId]),
+            getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+          }),
+          Layer.mock(EventSink.EventSinkV2)({
+            commitCommand: (input) => {
+              committedInput = input;
+              return Effect.succeed({ committed: true, cancelledEffectCount: 0 } as never);
+            },
+          }),
+          IdAllocator.layer,
+          Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({
+            runRecoveryOnce: Effect.succeed(false),
+          }),
+          Layer.mock(EffectOutbox.EffectOutboxV2)({
+            reconcileAfterProcessLoss: () => Effect.succeed({ requeued: 0, cancelled: 0 }),
+            cancelUnsettled: () => Effect.succeed([]),
+            signalCancellations: () => Effect.void,
+          }),
+        ),
+      ),
+    );
+
+    return Effect.gen(function* () {
+      const summary =
+        yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).reconcile("startup");
+      assert.equal(summary.terminalizedRuns, 0);
+      assert.isNull(committedInput);
+    }).pipe(Effect.provide(layer));
+  },
+);

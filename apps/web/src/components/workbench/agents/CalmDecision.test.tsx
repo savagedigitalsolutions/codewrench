@@ -386,7 +386,7 @@ it("settles the folded check-in when its board item is answered", async () => {
     agentId: null,
     ownerLabel: null,
     need: "check-in",
-    detail: "Board item item_741d524f tracks the renewal.",
+    detail: "Board item item_5945912a tracks the renewal.",
     startedAt: null,
     updatedAt: "2026-12-01T10:00:00Z",
     threadId: null,

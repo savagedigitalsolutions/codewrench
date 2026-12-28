@@ -1,4 +1,4 @@
-import { assert, describe, it } from "@effect/vitest";
+import { assert, describe, expect, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { HostProcessEnvironment, HostProcessPlatform } from "@t3tools/shared/hostProcess";
 import * as FileSystem from "effect/FileSystem";
@@ -35,6 +35,8 @@ import {
   pickProjectFavicon,
   probeRemoteEditors,
   revealLocalPath,
+  readElectronClipboard,
+  writeElectronClipboard,
 } from "./window.ts";
 
 const readyWslConfig: DesktopBackendManager.DesktopBackendStartConfig = {
@@ -378,4 +380,70 @@ describe("thread window IPC", () => {
       }).pipe(Effect.provide(Layer.mock(DesktopWindow.DesktopWindow)({ openThreadWindow: open })));
     }),
   );
+});
+
+describe("desktop clipboard helpers", () => {
+  const TINY_PNG = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=",
+    "base64",
+  );
+
+  it("reads text when clipboard contains non-empty text", async () => {
+    const result = await readElectronClipboard({
+      readText: async () => "copied from mac",
+      read: async () => [],
+    });
+    expect(result).toEqual({ kind: "text", text: "copied from mac" });
+  });
+
+  it("reads PNG images when clipboard text is empty (screenshots / copied images)", async () => {
+    const result = await readElectronClipboard({
+      readText: async () => "",
+      read: async () => [
+        {
+          types: ["image/png"],
+          getType: async () => new Blob([Uint8Array.from(TINY_PNG)], { type: "image/png" }),
+        } as unknown as Electron.ClipboardItem,
+      ],
+    });
+    expect(result).toEqual({
+      kind: "image",
+      mimeType: "image/png",
+      imagePngBase64: TINY_PNG.toString("base64"),
+    });
+  });
+
+  it("writes text and PNG images to Electron clipboard", async () => {
+    const writtenTexts: string[] = [];
+    const writtenItems: Array<Record<string, Blob | string>> = [];
+
+    await writeElectronClipboard(
+      { kind: "text", text: "from shared browser" },
+      {
+        clipboardApi: {
+          writeText: async (text) => {
+            writtenTexts.push(text);
+          },
+          write: async () => {},
+        },
+      },
+    );
+    expect(writtenTexts).toEqual(["from shared browser"]);
+
+    await writeElectronClipboard(
+      { kind: "image", imagePngBase64: TINY_PNG.toString("base64") },
+      {
+        clipboardApi: {
+          writeText: async () => {},
+          write: async (items) => {
+            writtenItems.push(...(items as unknown as Array<Record<string, Blob | string>>));
+          },
+        },
+        createImageFromBuffer: () => ({ isEmpty: () => false, toPNG: () => TINY_PNG }),
+        createClipboardItem: (record) => record as unknown as Electron.ClipboardItem,
+      },
+    );
+    expect(writtenItems).toHaveLength(1);
+    expect(writtenItems[0]?.["image/png"]).toBeInstanceOf(Blob);
+  });
 });

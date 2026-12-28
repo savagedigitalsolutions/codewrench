@@ -1,8 +1,10 @@
-import type {
-  EnvironmentId,
-  ProjectId,
-  ScheduledTask,
-  ScheduledTaskUpsertInput,
+import {
+  describeScheduledTaskRunNow,
+  isScheduledTaskWaitingForCapacity,
+  type EnvironmentId,
+  type ProjectId,
+  type ScheduledTask,
+  type ScheduledTaskUpsertInput,
 } from "@t3tools/contracts";
 import { resolveEnvironmentMachineKind } from "@t3tools/contracts";
 import {
@@ -741,12 +743,26 @@ function EnvironmentTasks({
   };
 
   const act = async (task: ScheduledTask, action: "run" | "toggle" | "delete") => {
+    if (action === "run") {
+      const result = await runNow({ environmentId, input: { id: task.id } });
+      if (result._tag === "Success") {
+        const waiting =
+          result.value.waitingForCapacity ?? isScheduledTaskWaitingForCapacity(result.value.task);
+        if (waiting) {
+          Alert.alert(
+            "Waiting for capacity",
+            result.value.message ?? describeScheduledTaskRunNow(result.value.task).message,
+          );
+        }
+      } else {
+        failure("Could not run task", result);
+      }
+      return;
+    }
     const result =
-      action === "run"
-        ? await runNow({ environmentId, input: { id: task.id } })
-        : action === "toggle"
-          ? await setEnabled({ environmentId, input: { id: task.id, enabled: !task.enabled } })
-          : await remove({ environmentId, input: { id: task.id } });
+      action === "toggle"
+        ? await setEnabled({ environmentId, input: { id: task.id, enabled: !task.enabled } })
+        : await remove({ environmentId, input: { id: task.id } });
     failure(`Could not ${action === "toggle" ? "update" : action} task`, result);
   };
 

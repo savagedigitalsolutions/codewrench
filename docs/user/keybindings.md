@@ -26,6 +26,9 @@ workspace, and `mod+shift+g` for the Git branch. The workspace menu includes the
 current checkout, a new worktree, and the previous worktree when available.
 Use `mod+shift+l` to reuse the previous worktree directly.
 
+In the message box, Shift+Tab changes Plan mode. To move back to the conversation with the
+keyboard, press Escape first, then Shift+Tab. An open menu or reply suggestion closes first.
+
 In the model picker, press Left in an empty search field or Shift+Tab to reach
 the provider list. Use Up/Down to move and Enter to choose. Right returns to
 model search. `mod+shift+up` and `mod+shift+down` switch providers directly and clear the

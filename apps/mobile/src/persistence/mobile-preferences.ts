@@ -80,6 +80,7 @@ export interface Preferences {
   readonly codeFontSize?: number | null;
   readonly codeWordBreak?: boolean;
   readonly connectOnboardingOptOutAccounts?: ReadonlyArray<string>;
+  readonly dismissedCloudEnvironmentsByAccount?: Readonly<Record<string, ReadonlyArray<string>>>;
   readonly collapsedProjectGroups?: readonly string[];
   /** What the Return key does in the composer on a hardware keyboard. iOS only. */
   readonly composerEnterBehavior?: ComposerEnterBehavior;
@@ -110,6 +111,8 @@ export interface Preferences {
   /** Fresh keys reset both shelves to collapsed when users update. */
   readonly threadListSettledShelfExpanded?: boolean;
   readonly threadListSnoozedShelfExpanded?: boolean;
+  readonly homeNeedsYouExpanded?: boolean;
+  readonly threadSortOrder?: "attention" | "manual" | "recent";
   /**
    * Where put-aside suggestions and done voice asks lived before they moved to the server
    * (`inboxPending`). Read once to move them, then left empty.
@@ -180,6 +183,7 @@ function sanitizePreferences(parsed: Preferences): Preferences {
     codeFontSize?: number | null;
     codeWordBreak?: boolean;
     connectOnboardingOptOutAccounts?: ReadonlyArray<string>;
+    dismissedCloudEnvironmentsByAccount?: Readonly<Record<string, ReadonlyArray<string>>>;
     collapsedProjectGroups?: readonly string[];
     composerEnterBehavior?: ComposerEnterBehavior;
     followUpBehavior?: FollowUpBehavior;
@@ -194,6 +198,8 @@ function sanitizePreferences(parsed: Preferences): Preferences {
     homeProjectKey?: string | null;
     threadListSettledShelfExpanded?: boolean;
     threadListSnoozedShelfExpanded?: boolean;
+    homeNeedsYouExpanded?: boolean;
+    threadSortOrder?: "attention" | "manual" | "recent";
     directorSuggestionsAside?: ReadonlyArray<string>;
     directorCompany?: DirectorCompany;
     directorVoiceAsksDone?: ReadonlyArray<number>;
@@ -314,6 +320,24 @@ function sanitizePreferences(parsed: Preferences): Preferences {
       (account): account is string => typeof account === "string",
     );
   }
+  if (
+    typeof parsed.dismissedCloudEnvironmentsByAccount === "object" &&
+    parsed.dismissedCloudEnvironmentsByAccount !== null &&
+    !Array.isArray(parsed.dismissedCloudEnvironmentsByAccount)
+  ) {
+    const byAccount: Record<string, ReadonlyArray<string>> = {};
+    for (const [accountId, envIds] of Object.entries(
+      parsed.dismissedCloudEnvironmentsByAccount as Record<string, unknown>,
+    )) {
+      if (Array.isArray(envIds)) {
+        const cleanIds = envIds.filter((id): id is string => typeof id === "string");
+        if (cleanIds.length > 0) {
+          byAccount[accountId] = cleanIds;
+        }
+      }
+    }
+    preferences.dismissedCloudEnvironmentsByAccount = byAccount;
+  }
   if (Array.isArray(parsed.collapsedProjectGroups)) {
     preferences.collapsedProjectGroups = parsed.collapsedProjectGroups.filter(
       (key): key is string => typeof key === "string",
@@ -354,6 +378,16 @@ function sanitizePreferences(parsed: Preferences): Preferences {
   }
   if (typeof parsed.threadListSnoozedShelfExpanded === "boolean") {
     preferences.threadListSnoozedShelfExpanded = parsed.threadListSnoozedShelfExpanded;
+  }
+  if (typeof parsed.homeNeedsYouExpanded === "boolean") {
+    preferences.homeNeedsYouExpanded = parsed.homeNeedsYouExpanded;
+  }
+  if (
+    parsed.threadSortOrder === "attention" ||
+    parsed.threadSortOrder === "manual" ||
+    parsed.threadSortOrder === "recent"
+  ) {
+    preferences.threadSortOrder = parsed.threadSortOrder;
   }
   return preferences;
 }

@@ -12,6 +12,9 @@
 import {
   ComputerAction,
   ComputerActionResult,
+  ComputerClipboardContent,
+  ComputerClipboardWriteInput,
+  ComputerClipboardWriteResult,
   type ComputerCommand,
   ComputerError,
   type ComputerListResult,
@@ -43,7 +46,11 @@ import {
   SHARED_BROWSER_POLICY,
   CONTAINER_LABEL,
   containerNameFor,
+  createdMemory,
+  createdMemorySwap,
   createdPidsLimit,
+  memoryFor,
+  memorySwapFor,
   pidsLimitFor,
   podmanRunArgs,
 } from "./computerLayout.ts";
@@ -51,11 +58,21 @@ import * as ComputerSocketProxy from "./ComputerSocketProxy.ts";
 import { parseContainers, Podman, PODMAN_SETUP_HINT, type PodmanContainer } from "./Podman.ts";
 import { staleContainers } from "./staleContainers.ts";
 
-const MAX_RUNNING = 6;
-const IDLE_STOP_AFTER = Duration.minutes(30);
+const MAX_RUNNING = 4;
+const IDLE_STOP_AFTER = Duration.minutes(20);
 const HEALTH_TIMEOUT = Duration.seconds(2);
 const START_TIMEOUT = Duration.seconds(60);
 const STREAM_OPEN_TIMEOUT = Duration.seconds(10);
+const CLIPBOARD_TIMEOUT = Duration.seconds(8);
+const decodeClipboardContent = Schema.decodeUnknownOption(
+  Schema.fromJsonString(ComputerClipboardContent),
+);
+const decodeClipboardWriteResult = Schema.decodeUnknownOption(
+  Schema.fromJsonString(ComputerClipboardWriteResult),
+);
+const encodeClipboardWriteInput = Schema.encodeSync(
+  Schema.fromJsonString(ComputerClipboardWriteInput),
+);
 const REAP_EVERY = Duration.minutes(1);
 const FIRST_CLEANUP_AFTER = Duration.minutes(2);
 const CLEANUP_EVERY = Duration.minutes(20);
@@ -98,7 +115,20 @@ export class ComputerService extends Context.Service<
     readonly takeControl: (agentId: string, viewerId: string) => Effect.Effect<void>;
     readonly releaseControl: (agentId: string, viewerId: string) => Effect.Effect<void>;
     readonly hasControl: (agentId: string, viewerId: string) => boolean;
+    /** Take control back after it was released for not being used. False when someone else has it. */
+    readonly resumeControl: (agentId: string, viewerId: string) => boolean;
+    /**
+     * Give control back to a view whose connection dropped (see `computerViewerId`). False when
+     * two minutes have passed, someone else took it, the agent has acted since, or the computer
+     * or this server restarted.
+     */
+    readonly returnControl: (agentId: string, viewerId: string) => Effect.Effect<boolean>;
     readonly humanInControl: (agentId: string) => boolean;
+    /**
+     * Asked before anything the agent does on the screen. False while someone has control. A yes
+     * also ends the claim of a viewer who dropped off, because the agent is now carrying on.
+     */
+    readonly agentMayAct: (agentId: string) => boolean;
     /**
      * One screen action by the agent, starting the computer if needed. Refused with
      * `human_in_control` while someone holds control in the live view.
@@ -114,6 +144,19 @@ export class ComputerService extends Context.Service<
       bytes: Uint8Array,
     ) => Effect.Effect<void, ComputerError>;
     readonly getFile: (agentId: string, path: string) => Effect.Effect<Uint8Array, ComputerError>;
+    /**
+     * Reads the running computer's X11 clipboard (UTF-8 text or PNG image). Returns `null` when
+     * `knownHash` matches the current clipboard so callers can skip unchanged payloads.
+     */
+    readonly readClipboard: (
+      agentId: string,
+      options?: { readonly knownHash?: string },
+    ) => Effect.Effect<ComputerClipboardContent | null, ComputerError>;
+    /** Writes UTF-8 text or a PNG image to the running computer's X11 clipboard. */
+    readonly writeClipboard: (
+      agentId: string,
+      input: ComputerClipboardWriteInput,
+    ) => Effect.Effect<ComputerClipboardWriteResult, ComputerError>;
     /** Stops computers idle past the limit. Runs every minute on its own. */
     readonly checkIdle: Effect.Effect<void, ComputerError>;
     /**
@@ -129,7 +172,19 @@ interface Entry {
   lastActiveAt: number | null;
   viewers: number;
   controller: string | null;
+  /** Who last let go of control, and when. Null once the agent or another viewer moved on. */
+  left: { readonly viewerId: string; readonly at: number } | null;
 }
+
+const CONTROL_RETURN_WITHIN_MS = Duration.toMillis(Duration.minutes(2));
+
+/**
+ * One connection of one view. The view's own part stays the same when it reconnects, so the
+ * server can tell the person who dropped off from their other windows and devices.
+ */
+export const computerViewerId = (sessionId: string, view: string, connection: number) =>
+  `${sessionId}:${view}:${connection}`;
+const viewOf = (viewerId: string) => viewerId.slice(0, viewerId.lastIndexOf(":"));
 
 const fail = (reason: ComputerError["reason"], message: string) =>
   new ComputerError({ reason, message });
@@ -163,7 +218,7 @@ export const make = Effect.fn("ComputerService.make")(function* (options: Comput
     const computerId = computerIdFor(agentId);
     let entry = entries.get(computerId);
     if (entry === undefined) {
-      entry = { agentId, lastActiveAt: null, viewers: 0, controller: null };
+      entry = { agentId, lastActiveAt: null, viewers: 0, controller: null, left: null };
       entries.set(computerId, entry);
     }
     return entry;
@@ -441,15 +496,17 @@ export const make = Effect.fn("ComputerService.make")(function* (options: Comput
                     ),
                   );
               }
-              // A stopped computer on an older image or an older pids limit is replaced; its home
-              // is on the host and stays.
+              // A stopped computer on an older image or older resource limits is replaced; its
+              // home is on the host and stays.
               const imageId = yield* currentImageId;
               // podman may print a short id in one place and the full one in another.
               const reuse =
                 existing?.ImageID !== undefined &&
                 existing.ImageID.length >= 12 &&
                 (imageId.startsWith(existing.ImageID) || existing.ImageID.startsWith(imageId)) &&
-                createdPidsLimit(existing.Labels) === pidsLimitFor(layout, agentId);
+                createdPidsLimit(existing.Labels) === pidsLimitFor(layout, agentId) &&
+                createdMemory(existing.Labels) === memoryFor(layout, agentId) &&
+                createdMemorySwap(existing.Labels) === memorySwapFor(layout, agentId);
               if (existing !== undefined && !reuse) {
                 yield* podman.run(["rm", "--force", containerNameFor(computerId)]);
               }
@@ -497,7 +554,10 @@ export const make = Effect.fn("ComputerService.make")(function* (options: Comput
       Effect.gen(function* () {
         yield* stopContainer(computerId);
         const entry = entries.get(computerId);
-        if (entry !== undefined) entry.controller = null;
+        if (entry !== undefined) {
+          entry.controller = null;
+          entry.left = null;
+        }
         return yield* describe(agentId, computerId, yield* findContainer(computerId));
       }),
     );
@@ -584,7 +644,7 @@ export const make = Effect.fn("ComputerService.make")(function* (options: Comput
     });
 
   const act = Effect.fn("ComputerService.act")(function* (agentId: string, action: ComputerAction) {
-    if (humanInControl(agentId)) {
+    if (!agentMayAct(agentId)) {
       return {
         _tag: "refused",
         reason: "human_in_control",
@@ -651,17 +711,48 @@ export const make = Effect.fn("ComputerService.make")(function* (options: Comput
 
   const takeControl = (agentId: string, viewerId: string) =>
     Effect.sync(() => {
-      entryFor(agentId).controller = viewerId;
+      const entry = entryFor(agentId);
+      entry.controller = viewerId;
+      entry.left = null;
     });
 
   const releaseControl = (agentId: string, viewerId: string) =>
-    Effect.sync(() => {
+    Effect.map(Clock.currentTimeMillis, (at) => {
       const entry = entries.get(computerIdFor(agentId));
-      if (entry?.controller === viewerId) entry.controller = null;
+      if (entry?.controller !== viewerId) return;
+      entry.controller = null;
+      entry.left = { viewerId, at };
     });
 
   const hasControl = (agentId: string, viewerId: string) =>
     entries.get(computerIdFor(agentId))?.controller === viewerId;
+
+  const resumeControl = (agentId: string, viewerId: string) => {
+    const entry = entryFor(agentId);
+    entry.controller ??= viewerId;
+    return entry.controller === viewerId;
+  };
+
+  const returnControl = (agentId: string, viewerId: string) =>
+    Effect.map(Clock.currentTimeMillis, (now) => {
+      const entry = entries.get(computerIdFor(agentId));
+      if (entry === undefined) return false;
+      // A dropped connection can look open here for a while, and then it still holds control.
+      const recent = entry.left !== null && now - entry.left.at <= CONTROL_RETURN_WITHIN_MS;
+      const holder = entry.controller ?? (recent ? entry.left?.viewerId : undefined);
+      if (holder === undefined || viewOf(holder) !== viewOf(viewerId)) return false;
+      entry.controller = viewerId;
+      entry.left = null;
+      return true;
+    });
+
+  const agentMayAct = (agentId: string) => {
+    const entry = entries.get(computerIdFor(agentId));
+    if (entry === undefined) return true;
+    if (entry.controller !== null) return false;
+    entry.left = null;
+    return true;
+  };
 
   const humanInControl = (agentId: string) =>
     entries.get(computerIdFor(agentId))?.controller != null;
@@ -764,6 +855,91 @@ export const make = Effect.fn("ComputerService.make")(function* (options: Comput
     }
   });
 
+  const runningSocketFor = Effect.fn("ComputerService.runningSocketFor")(function* (
+    agentId: string,
+  ) {
+    yield* requireEnabled(agentId);
+    const computerId = yield* computerIdOrFail(agentId);
+    const container = yield* findContainer(computerId);
+    if (container?.State !== "running") {
+      return yield* fail("not_running", "The computer is not running. Start it first.");
+    }
+    return computerPaths(layout, computerId).socket;
+  });
+
+  const readClipboard = Effect.fn("ComputerService.readClipboard")(function* (
+    agentId: string,
+    clipboardOptions?: { readonly knownHash?: string },
+  ) {
+    const socketPath = yield* runningSocketFor(agentId);
+    const knownHash = clipboardOptions?.knownHash?.trim();
+    const requestPath =
+      knownHash && knownHash.length > 0
+        ? `/clipboard?knownHash=${encodeURIComponent(knownHash)}`
+        : "/clipboard";
+    const response = yield* ComputerSocketProxy.request({
+      socketPath,
+      method: "GET",
+      path: requestPath,
+      timeout: CLIPBOARD_TIMEOUT,
+    });
+    yield* touch(agentId);
+    if (response.status === 304) {
+      return null;
+    }
+    if (response.status === 404 || response.status === 501) {
+      return yield* fail("unreachable", "This computer image does not support clipboard sync yet.");
+    }
+    if (response.status !== 200) {
+      return yield* fail(
+        "unreachable",
+        `The computer answered the clipboard read with ${response.status}.`,
+      );
+    }
+    const decoded = decodeClipboardContent(response.body.toString("utf8"));
+    if (Option.isNone(decoded)) {
+      return yield* fail("unreachable", "The computer returned an unreadable clipboard payload.");
+    }
+    return decoded.value;
+  });
+
+  const writeClipboard = Effect.fn("ComputerService.writeClipboard")(function* (
+    agentId: string,
+    input: ComputerClipboardWriteInput,
+  ) {
+    const socketPath = yield* runningSocketFor(agentId);
+    const response = yield* ComputerSocketProxy.request({
+      socketPath,
+      method: "POST",
+      path: "/clipboard",
+      body: encodeClipboardWriteInput(input),
+      timeout: CLIPBOARD_TIMEOUT,
+    });
+    yield* touch(agentId);
+    if (response.status === 400 || response.status === 413) {
+      return yield* fail(
+        "invalid_request",
+        response.status === 413
+          ? "The clipboard item is too large to paste."
+          : "That clipboard item could not be pasted.",
+      );
+    }
+    if (response.status === 404 || response.status === 501) {
+      return yield* fail("unreachable", "This computer image does not support clipboard sync yet.");
+    }
+    if (response.status !== 200) {
+      return yield* fail(
+        "unreachable",
+        `The computer answered the clipboard write with ${response.status}.`,
+      );
+    }
+    const decoded = decodeClipboardWriteResult(response.body.toString("utf8"));
+    if (Option.isNone(decoded)) {
+      return yield* fail("unreachable", "The computer returned an unreadable clipboard response.");
+    }
+    return decoded.value;
+  });
+
   // Adopt computers left running by an earlier server process, so the idle timer covers them.
   yield* listContainers.pipe(
     Effect.map((containers) => {
@@ -803,10 +979,15 @@ export const make = Effect.fn("ComputerService.make")(function* (options: Comput
     takeControl,
     releaseControl,
     hasControl,
+    resumeControl,
+    returnControl,
     humanInControl,
+    agentMayAct,
     act,
     putFile,
     getFile,
+    readClipboard,
+    writeClipboard,
     checkIdle: reapIdle,
     removeStale,
   });
@@ -826,7 +1007,13 @@ export const layer = (options: Omit<ComputerServiceOptions, "layout" | "uid">) =
           runRoot: `${config.baseDir}/computers`,
           image: process.env.T3CODE_COMPUTER_IMAGE ?? "localhost/codewrench-agent-computer:latest",
           cpus: 2,
+          // Explicit memorySwap (+1 GiB over memory) overrides Podman's default 2x swap budget
+          // so browser containers cannot bleed gigabytes into host swap under load. The shared
+          // browser holds every thread's tabs and gets 6 GiB RAM (7 GiB RAM+swap) to avoid OOM kills.
           memory: "4g",
+          memorySwap: "5g",
+          sharedBrowserMemory: "6g",
+          sharedBrowserMemorySwap: "7g",
           // One agent with a few tabs fits in 1024. The shared browser holds every thread's
           // tabs: on 2026-11-11 it reached 972 of 1024 with 22 tabs, Chromium could no longer
           // start a thread, and every preview call timed out.

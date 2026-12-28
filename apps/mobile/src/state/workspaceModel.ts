@@ -17,6 +17,7 @@ export interface WorkspaceConnectionState {
   readonly hasReadyEnvironment: boolean;
   readonly hasConnectingEnvironment: boolean;
   readonly connectingEnvironments: ReadonlyArray<WorkspaceEnvironment>;
+  readonly pairingExpiredEnvironments?: ReadonlyArray<WorkspaceEnvironment>;
   readonly connectionState: EnvironmentConnectionPhase;
   readonly connectionError: string | null;
   readonly networkStatus: NetworkStatus;
@@ -72,6 +73,9 @@ export function projectWorkspaceConnectionState(input: {
       environment.connectionState === "connecting" ||
       environment.connectionState === "reconnecting",
   );
+  const pairingExpiredEnvironments = activeEnvironments.filter(
+    (environment) => !environment.isRelayManaged && environment.credentialRejected === true,
+  );
 
   return {
     isLoadingConnections: !input.isReady,
@@ -81,6 +85,7 @@ export function projectWorkspaceConnectionState(input: {
       activeEnvironments.some((environment) => environment.connectionState === "connected"),
     hasConnectingEnvironment: connectingEnvironments.length > 0,
     connectingEnvironments,
+    pairingExpiredEnvironments,
     connectionState: overallConnectionState(activeEnvironments, input.networkStatus),
     connectionError:
       activeEnvironments.find((environment) => environment.connectionError !== null)

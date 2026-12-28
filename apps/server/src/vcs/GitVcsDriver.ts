@@ -1,4 +1,6 @@
 import * as NodeCrypto from "node:crypto";
+// @effect-diagnostics-next-line nodeBuiltinImport:off - Effect FileSystem.stat follows symlinks. Git stores only the link, so measure with lstat.
+import * as NodeFSP from "node:fs/promises";
 import * as NodeBuffer from "node:buffer";
 
 import * as Context from "effect/Context";
@@ -409,6 +411,13 @@ export class GitVcsDriver extends Context.Service<
 >()("t3/vcs/GitVcsDriver") {}
 
 const WORKSPACE_FILES_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
+// Automatic snapshots have a 30s Git deadline and flush objects with fsync.
+// Keep snapshots strictly below Git's default 512 MiB `core.bigFileThreshold`:
+// above that threshold `git add` streams through `bulk-checkin` (`tmp_pack_*`),
+// which Git does not unlink when killed on timeout, leaking multi-hundred-MiB
+// temporary packfiles on every turn.
+const CHECKPOINT_SNAPSHOT_BUDGET = 512 * 1024 ** 2;
+const CHECKPOINT_SIZE_PROBE_TIMEOUT = "5 seconds";
 const CHECKPOINT_RECOVERY_MAX_CANDIDATES = 64;
 const CHECKPOINT_RECOVERY_TIMEOUT = "5 seconds";
 const GIT_CHECK_IGNORE_MAX_STDIN_BYTES = 256 * 1024;
@@ -803,6 +812,55 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
     "core.fsyncMethod=fsync",
   ] as const;
 
+  // Check the same private index and pathspec as add across both modified
+  // tracked files and untracked non-ignored files. If the listing is truncated
+  // or the size probe itself times out, refuse the snapshot rather than letting
+  // `git add -A` time out mid-stream and orphan `tmp_pack_*` / loose objects.
+  const oversizedSnapshot = (cwd: string, env: NodeJS.ProcessEnv) =>
+    Effect.gen(function* () {
+      const listing = yield* execute({
+        operation: "GitVcsDriver.checkpoints.estimateSize",
+        cwd,
+        args: [
+          ...WORKSPACE_GIT_HARDENED_CONFIG_ARGS,
+          "ls-files",
+          "-m",
+          "-o",
+          "--exclude-standard",
+          "-z",
+          "--",
+          ".",
+        ],
+        env,
+        maxOutputBytes: WORKSPACE_FILES_MAX_OUTPUT_BYTES,
+        outputMode: "truncate",
+      });
+      if (listing.stdoutTruncated) {
+        return true;
+      }
+      let bytes = 0;
+      const paths = Array.from(new Set(splitNullSeparatedGitStdoutPaths(listing)));
+      // lstat avoids counting symlink targets. Bound outstanding filesystem work
+      // even when an export folder contains tens of thousands of files.
+      for (let i = 0; i < paths.length; i += 32) {
+        const sizes = yield* Effect.promise(() =>
+          Promise.all(
+            paths.slice(i, i + 32).map(async (entry) => {
+              const info = await NodeFSP.lstat(path.join(cwd, entry)).catch(() => null);
+              return info?.isFile() ? info.size : 0;
+            }),
+          ),
+        );
+        for (const size of sizes) bytes += size;
+        if (bytes >= CHECKPOINT_SNAPSHOT_BUDGET) return true;
+      }
+      return false;
+    }).pipe(
+      Effect.orElseSucceed(() => false),
+      Effect.timeoutOption(CHECKPOINT_SIZE_PROBE_TIMEOUT),
+      Effect.map((result) => (Option.isNone(result) ? true : result.value)),
+    );
+
   const checkpoints: VcsDriver.VcsCheckpointOps = {
     captureCheckpoint: Effect.fn("GitVcsDriver.checkpoints.captureCheckpoint")(function* (input) {
       const operation = VcsProcess.CHECKPOINT_CAPTURE_OPERATION;
@@ -957,6 +1015,18 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
               env: commitEnv,
             });
           }
+        }
+
+        // Refuse the entire snapshot. A partial tree could turn omitted files
+        // into deletions during a later restore.
+        if (yield* oversizedSnapshot(input.cwd, commitEnv)) {
+          return yield* new VcsProcessExitError({
+            operation,
+            command: "git add",
+            cwd: input.cwd,
+            exitCode: 1,
+            detail: "Automatic checkpoint exceeds the 512 MiB file budget.",
+          });
         }
 
         const stageFiles = (exclusions: ReadonlyArray<string>) =>

@@ -1,16 +1,20 @@
 import type {
   ApplicationStoredEvent,
   OrchestrationProjectShell,
+  OrchestrationV2AppThread,
   OrchestrationV2ArchivedShellStreamItem,
+  OrchestrationV2RemovedSettledShellSummary,
   OrchestrationV2ShellSnapshot,
-  OrchestrationV2ThreadShell,
-  OrchestrationV2ThreadShellSnapshot,
   OrchestrationV2ShellStreamItem,
   OrchestrationV2StoredEvent,
+  OrchestrationV2ThreadShell,
+  OrchestrationV2ThreadShellSnapshot,
 } from "@t3tools/contracts";
 import { OrchestrationProjectShell as ProjectShellSchema } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+
+import { classifyOmittedSettledAppThread, classifyOmittedSettledShell } from "./ProjectionStore.ts";
 
 /** Build the regular navigation shell without duplicating the archive dataset. */
 export function buildActiveShellSnapshot(input: {
@@ -24,8 +28,22 @@ export function buildActiveShellSnapshot(input: {
     projects: input.projects,
     threads: input.threads.threads,
     archivedThreads: [],
+    ...(input.threads.settledCountsByProject !== undefined
+      ? { settledCountsByProject: input.threads.settledCountsByProject }
+      : {}),
   };
 }
+
+export type ShellThreadInitialMembership = "active" | "outside" | "unknown";
+
+export type ShellApplicationThreadEvent = {
+  readonly threadId: OrchestrationV2StoredEvent["event"]["threadId"];
+  readonly type?: OrchestrationV2StoredEvent["event"]["type"];
+  readonly payload?: unknown;
+  readonly initialMembership?: ShellThreadInitialMembership;
+  readonly removedSettled?: OrchestrationV2RemovedSettledShellSummary;
+  readonly preUnsettleSettled?: OrchestrationV2RemovedSettledShellSummary;
+};
 
 export type ShellApplicationEvent =
   | Pick<
@@ -34,19 +52,102 @@ export type ShellApplicationEvent =
     >
   | {
       readonly sequence: number;
-      readonly event: Pick<OrchestrationV2StoredEvent["event"], "threadId">;
+      readonly event: ShellApplicationThreadEvent;
     };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function resolveThreadInitialMembership(
+  event: ShellApplicationThreadEvent,
+): ShellThreadInitialMembership {
+  if (event.initialMembership !== undefined) {
+    return event.initialMembership;
+  }
+  if (event.type === "thread.created" || event.type === "thread.unarchived") {
+    return "outside";
+  }
+  if (event.type === "thread.archived") {
+    return "active";
+  }
+  if (
+    typeof event.type === "string" &&
+    event.type.startsWith("thread.") &&
+    isRecord(event.payload) &&
+    "archivedAt" in event.payload
+  ) {
+    return event.payload.archivedAt == null ? "active" : "outside";
+  }
+  return "unknown";
+}
+
+function resolveDeletedSettledSummary(
+  event: ShellApplicationThreadEvent,
+): OrchestrationV2RemovedSettledShellSummary | undefined {
+  if (event.removedSettled !== undefined) {
+    return event.removedSettled;
+  }
+  if (event.type !== "thread.deleted" || !isRecord(event.payload)) {
+    return undefined;
+  }
+  if (event.payload.projectId == null) {
+    return undefined;
+  }
+  return (
+    classifyOmittedSettledAppThread(
+      { id: event.threadId, ...event.payload } as unknown as OrchestrationV2AppThread,
+      { ignoreDeletedAt: true },
+    ) ?? undefined
+  );
+}
+
+function resolvePreUnsettleSettledSummary(
+  event: ShellApplicationThreadEvent,
+): OrchestrationV2RemovedSettledShellSummary | undefined {
+  if (event.preUnsettleSettled !== undefined) {
+    return event.preUnsettleSettled;
+  }
+  if (event.type !== "thread.unsettled" || !isRecord(event.payload)) {
+    return undefined;
+  }
+  if (event.payload.projectId == null || event.payload.archivedAt != null) {
+    return undefined;
+  }
+  return (
+    classifyOmittedSettledAppThread(
+      {
+        id: event.threadId,
+        ...event.payload,
+        settledOverride: "settled",
+      } as unknown as OrchestrationV2AppThread,
+      { ignoreDeletedAt: true },
+    ) ?? undefined
+  );
+}
 
 /** Shell updates refetch an aggregate; drop transcript bodies before retaining an event. */
 export function toShellApplicationEvent(stored: ApplicationStoredEvent): ShellApplicationEvent {
-  return "aggregateKind" in stored
-    ? {
-        aggregateKind: stored.aggregateKind,
-        aggregateId: stored.aggregateId,
-        type: stored.type,
-        sequence: stored.sequence,
-      }
-    : { sequence: stored.sequence, event: { threadId: stored.event.threadId } };
+  if ("aggregateKind" in stored) {
+    return {
+      aggregateKind: stored.aggregateKind,
+      aggregateId: stored.aggregateId,
+      type: stored.type,
+      sequence: stored.sequence,
+    };
+  }
+  const initialMembership = resolveThreadInitialMembership(stored.event);
+  const removedSettled = resolveDeletedSettledSummary(stored.event);
+  const preUnsettleSettled = resolvePreUnsettleSettledSummary(stored.event);
+  return {
+    sequence: stored.sequence,
+    event: {
+      threadId: stored.event.threadId,
+      ...(initialMembership !== "unknown" ? { initialMembership } : {}),
+      ...(removedSettled !== undefined ? { removedSettled } : {}),
+      ...(preUnsettleSettled !== undefined ? { preUnsettleSettled } : {}),
+    },
+  };
 }
 
 /** Keep only the newest shell-relevant event per project/thread aggregate. */
@@ -55,11 +156,45 @@ export function coalesceShellApplicationEvents<A extends ShellApplicationEvent>(
 ): ReadonlyArray<A> {
   const latestByAggregate = new Map<string, A>();
   for (const stored of events) {
-    const key =
-      "aggregateKind" in stored
-        ? `project:${stored.aggregateId}`
-        : `thread:${stored.event.threadId}`;
-    latestByAggregate.set(key, stored);
+    if ("aggregateKind" in stored) {
+      latestByAggregate.set(`project:${stored.aggregateId}`, stored);
+      continue;
+    }
+    const key = `thread:${stored.event.threadId}`;
+    const prior = latestByAggregate.get(key);
+    if (prior === undefined || "aggregateKind" in prior) {
+      latestByAggregate.set(key, stored);
+      continue;
+    }
+    const priorMembership = resolveThreadInitialMembership(prior.event);
+    const nextMembership = resolveThreadInitialMembership(stored.event);
+    const mergedMembership = priorMembership !== "unknown" ? priorMembership : nextMembership;
+    const priorPreUnsettle = resolvePreUnsettleSettledSummary(prior.event);
+    const nextPreUnsettle = resolvePreUnsettleSettledSummary(stored.event);
+    const mergedPreUnsettle =
+      priorPreUnsettle ?? (priorMembership !== "outside" ? nextPreUnsettle : undefined);
+    const nextDeletedSettled = resolveDeletedSettledSummary(stored.event);
+    const mergedRemovedSettled =
+      stored.event.type === "thread.deleted" || stored.event.removedSettled !== undefined
+        ? (nextDeletedSettled ?? mergedPreUnsettle)
+        : undefined;
+    if (
+      mergedMembership === nextMembership &&
+      mergedPreUnsettle === stored.event.preUnsettleSettled &&
+      mergedRemovedSettled === stored.event.removedSettled
+    ) {
+      latestByAggregate.set(key, stored);
+      continue;
+    }
+    latestByAggregate.set(key, {
+      ...stored,
+      event: {
+        ...stored.event,
+        ...(mergedMembership !== "unknown" ? { initialMembership: mergedMembership } : {}),
+        ...(mergedPreUnsettle !== undefined ? { preUnsettleSettled: mergedPreUnsettle } : {}),
+        ...(mergedRemovedSettled !== undefined ? { removedSettled: mergedRemovedSettled } : {}),
+      },
+    });
   }
   return Array.from(latestByAggregate.values()).sort(
     (left, right) => left.sequence - right.sequence,
@@ -209,13 +344,20 @@ export function shellStreamItemFromThreadShell(input: {
   readonly stored: Extract<ShellApplicationEvent, { readonly event: unknown }>;
   readonly shell: OrchestrationV2ThreadShell | null;
 }): Exclude<OrchestrationV2ShellStreamItem, { readonly kind: "snapshot" }> {
+  const initialMembership = resolveThreadInitialMembership(input.stored.event);
   if (input.shell !== null) {
     if (input.shell.archivedAt !== null) {
+      const removedSettled =
+        initialMembership === "outside"
+          ? undefined
+          : (classifyOmittedSettledShell({ ...input.shell, archivedAt: null }) ??
+            resolvePreUnsettleSettledSummary(input.stored.event));
       return {
         kind: "thread.removed",
         sequence: input.stored.sequence,
         location: "active",
         threadId: input.shell.id,
+        ...(removedSettled !== undefined ? { removedSettled } : {}),
       };
     }
     return {
@@ -223,14 +365,21 @@ export function shellStreamItemFromThreadShell(input: {
       sequence: input.stored.sequence,
       location: "active",
       thread: input.shell,
+      ...(initialMembership === "outside" ? { enteredActive: true } : {}),
     };
   }
 
+  const removedSettled =
+    initialMembership === "outside"
+      ? undefined
+      : (resolveDeletedSettledSummary(input.stored.event) ??
+        resolvePreUnsettleSettledSummary(input.stored.event));
   return {
     kind: "thread.removed",
     sequence: input.stored.sequence,
     location: "active",
     threadId: input.stored.event.threadId,
+    ...(removedSettled !== undefined ? { removedSettled } : {}),
   };
 }
 

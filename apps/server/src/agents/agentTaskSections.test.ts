@@ -602,7 +602,7 @@ describe("buildAgentTaskSections", () => {
           createdAt: "2026-10-24T08:00:00.000Z",
           summary: "Sign-in expires soon.",
           needsFromOwner:
-            "Please renew the Claude 2 sign-in before December 5. Board item item_741D524F tracks the renewal.",
+            "Please renew the Claude 2 sign-in before December 5. Board item item_5945912A tracks the renewal.",
           status: "pending",
         },
         {
@@ -613,18 +613,18 @@ describe("buildAgentTaskSections", () => {
           createdAt: "2026-10-24T08:10:00.000Z",
           summary: "Two items.",
           needsFromOwner:
-            "Two questions wait: item_44a65f29 and item_4a44b1e9-1675-4028-94ed-d070cc468f6e (again item_44a65f29).",
+            "Two questions wait: item_60cadf97 and item_2f85cb49-9d34-46bf-8f06-b1892886fdca (again item_60cadf97).",
           status: "pending",
         },
       ] as unknown as ReadonlyArray<AgentCheckIn>,
     });
     const byKey = new Map(sections["needs-you"].map((item) => [item.key, item]));
-    expect(byKey.get("check-in:c-renew")?.itemRefs).toEqual(["item_741d524f"]);
+    expect(byKey.get("check-in:c-renew")?.itemRefs).toEqual(["item_5945912a"]);
     expect(byKey.get("check-in:c-renew")?.earlierAsks).toBeUndefined();
-    expect(byKey.get("check-in:c-two")?.itemRefs).toEqual(["item_44a65f29", "item_4a44b1e9"]);
+    expect(byKey.get("check-in:c-two")?.itemRefs).toEqual(["item_60cadf97", "item_2f85cb49"]);
     // The whole ask rides along only when it names exactly one item.
     expect(byKey.get("check-in:c-renew")?.askText).toBe(
-      "Please renew the Claude 2 sign-in before December 5. Board item item_741D524F tracks the renewal.",
+      "Please renew the Claude 2 sign-in before December 5. Board item item_5945912A tracks the renewal.",
     );
     expect(byKey.get("check-in:c-two")?.askText).toBeUndefined();
   });
@@ -678,21 +678,21 @@ describe("buildAgentTaskSections", () => {
         ask(
           "c-pointer",
           "g1",
-          "Please renew the Claude 2 sign-in in CodeWrench before December 5. Board item item_741d524f tracks the renewal.",
+          "Please renew the Claude 2 sign-in in CodeWrench before December 5. Board item item_5945912a tracks the renewal.",
         ),
         // The card shows the first sentence only; the second asks for something else.
         ask(
           "c-more",
           "g2",
-          "Board item item_741d524f tracks the Claude 2 renewal. Six schedules also need switching back on.",
+          "Board item item_5945912a tracks the Claude 2 renewal. Six schedules also need switching back on.",
         ),
       ] as unknown as ReadonlyArray<AgentCheckIn>,
     })["needs-you"];
     expect(tasks.find((task) => task.key === "check-in:c-more")?.detail).toBe(
-      "Board item item_741d524f tracks the Claude 2 renewal.",
+      "Board item item_5945912a tracks the Claude 2 renewal.",
     );
     const renewal = makeItem({
-      id: "item_741d524f" as ReturnType<typeof makeItem>["id"],
+      id: "item_5945912a" as ReturnType<typeof makeItem>["id"],
       state: "needs_owner",
       title: "Renew the Claude 2 Sign-In",
       question: "Please renew the Claude 2 sign-in in CodeWrench before December 5.",

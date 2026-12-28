@@ -7,7 +7,6 @@ export {
   deriveProjectGroupingOverrideKey,
   getProjectOrderKey,
   resolveProjectGroupingMode,
-  selectProjectGroupingSettings,
   type ProjectGroupingMode,
   type ProjectGroupingSettings,
   type ProjectGroup,

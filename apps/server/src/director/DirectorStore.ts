@@ -33,6 +33,7 @@ import {
   type DirectorWaitingOnYou,
   type ModelSelection,
 } from "@t3tools/contracts";
+import { modelSelectionsEqual } from "@t3tools/shared/model";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
@@ -51,9 +52,31 @@ import {
   pickThreadContext,
 } from "../agents/threadContextEnrichment.ts";
 import { claudeOnlyRefusal, isClaudeAccount, isClaudeOnlyLane } from "./ClaudeOnlyLanes.ts";
+import {
+  duplicateOpenCheckMessage,
+  findOpenDuplicateCheck,
+  resolveTargetNumber,
+} from "./DirectorCheckFold.ts";
 import { OUTCOME_DUPLICATE_WINDOW_MS, outcomeFingerprint } from "./DirectorFrontDoor.ts";
+import { INTAKE_QUESTION_LIMIT, isUrgentWork } from "./DirectorUrgency.ts";
+import { dispatchCounts } from "./BackgroundAllocation.ts";
+import {
+  draftAwaitsApproval,
+  draftQuestion,
+  draftSpec,
+  draftTitle,
+  isDraftItem,
+  type DraftRequest,
+} from "./draftItems.ts";
 import * as ModelGuide from "./ModelGuide.ts";
-import { activeStandingRuleTextsFor, itemStopCheck, stopTextHash } from "./DirectorPolicy.ts";
+import {
+  activeStandingRuleTextsFor,
+  DIAGNOSIS_STEP,
+  itemHardStop,
+  itemStopCheck,
+  objectiveKey,
+  stopTextHash,
+} from "./DirectorPolicy.ts";
 import { externalDismissSiblingIds } from "./ExternalInboxTriage.ts";
 import {
   PULL_REQUEST_URL,
@@ -98,6 +121,12 @@ export interface DirectorFiler {
 const DIRECTOR_MAX_OPEN_REQUESTS = 3;
 /** Items an owner may file in its own lane from one conversation (one wake). */
 const DIRECTOR_MAX_OWN_ITEMS_PER_WAKE = 3;
+/**
+ * `sweep` lookups an owner may file in its own lane from one wake, counted apart from its other
+ * items, so handing narrow checks to the local model never costs a department one of its other
+ * items (2026-12-20).
+ */
+const DIRECTOR_MAX_SWEEPS_PER_WAKE = 3;
 const OWN_ITEMS_WINDOW_MS = 12 * 60 * 60_000;
 
 export class DirectorStore extends Context.Service<
@@ -117,7 +146,17 @@ export class DirectorStore extends Context.Service<
       command: DirectorCommand,
       actor: DirectorEventActor,
       filer?: DirectorFiler,
+      /** Trusted scout context before the finding has a ledger link. */
+      scoutSourceKey?: string,
     ) => Effect.Effect<DirectorCommandResult, DirectorBoardError>;
+    /**
+     * Makes one item for a draft message, already waiting for its approval on screen, so it is
+     * never queued before it. See `draftItems.ts`.
+     */
+    readonly createDraft: (
+      request: DraftRequest,
+      laneAgentId: string,
+    ) => Effect.Effect<DirectorItemId, DirectorBoardError>;
     /**
      * Charges a goal wake or a Director planner turn to the board's day and to the agent's lane.
      * Once per run: charging the same run again changes nothing.
@@ -133,9 +172,14 @@ export class DirectorStore extends Context.Service<
       input: DirectorEventsPageInput,
     ) => Effect.Effect<DirectorEventsPage, DirectorBoardError>;
     readonly appendEvent: (draft: DirectorEventDraft) => Effect.Effect<void, DirectorBoardError>;
+    /** Whether this item has already used its one free unstarted restart. */
+    readonly hasRestartRefund: (
+      itemId: DirectorItemId,
+    ) => Effect.Effect<boolean, DirectorBoardError>;
     /** What `decide` reads. */
     readonly kernelState: (input: {
       readonly hostMemoryUsedPercent: number | null;
+      readonly hostMemoryAvailableBytes?: number | null;
     }) => Effect.Effect<KernelState, DirectorBoardError>;
     /** The scout's source key for each of these items it filed; others are absent. */
     readonly sourceKeys: (
@@ -189,6 +233,13 @@ export class DirectorStore extends Context.Service<
       readonly checkedSummary?: string | null;
       readonly actor: DirectorEventActor;
     }) => Effect.Effect<DirectorItem, DirectorBoardError>;
+    /** Read only the current item's criteria without loading board history or standing rules. */
+    readonly workerEvidence: (
+      itemId: DirectorItemId,
+    ) => Effect.Effect<
+      Pick<KernelItem, "state" | "acceptance" | "projectId" | "revision">,
+      DirectorBoardError
+    >;
     /**
      * A worker's account of its own running item, written to the timeline. With `needsOwner` the
      * kernel asks Owner after the run ends and its cost is recorded. Does not complete the item.
@@ -208,14 +259,15 @@ export class DirectorStore extends Context.Service<
      */
     readonly closeFromSource: (input: {
       readonly itemId: DirectorItemId;
+      readonly verifiedRevision?: number;
       readonly reason: string;
     }) => Effect.Effect<boolean, DirectorBoardError>;
     /**
      * Withdraws stop-check questions the stop check no longer matches: an item the kernel parked
      * as a hard stop, that Owner has neither approved nor answered, whose current title and spec
-     * no longer read as one, goes back to the queue with an event saying so. A question an agent
-     * asked with `escalate` is never touched. Run once at start; `item.update` does the same for
-     * the item it rewords. Returns the items put back.
+     * no longer read as one, goes back to the queue with an event saying so. Also returns
+     * first-time routine Director questions to internal triage without answering them.
+     * Runs at startup and after a model guide load. Returns the items put back.
      */
     readonly clearStaleStops: Effect.Effect<ReadonlyArray<DirectorItemId>, DirectorBoardError>;
     /**
@@ -325,6 +377,7 @@ interface ItemRow {
   next_attempt_at: string | null;
   hold_reason: DirectorHoldReason | null;
   questions_hold: number;
+  usage_limit_hold: number;
   question: string | null;
   question_kind: KernelItem["questionKind"];
   handling_reason: NonNullable<DirectorItem["handlingReason"]> | null;
@@ -378,6 +431,9 @@ const toItem = (row: ItemRow): KernelItem => ({
   leaseExpiresAt: row.lease_expires_at,
   nextAttemptAt: row.next_attempt_at,
   holdReason: row.questions_hold === 1 ? "questions_waiting" : row.hold_reason,
+  ...(row.questions_hold !== 1 && row.hold_reason === "provider_limit" && row.usage_limit_hold === 1
+    ? { usageLimitHold: true }
+    : {}),
   question: row.question,
   questionKind: row.question_kind,
   ...(row.question !== null && row.question_choices_json !== null
@@ -434,6 +490,7 @@ const publicItem = ({
   sourceKey: _s,
   askedQuestion: _q,
   triageCount: _t,
+  usageLimitHold: _u,
   holdReason,
   ...item
 }: KernelItem): DirectorItem =>
@@ -498,6 +555,18 @@ const decodeDependsOn = Schema.decodeSync(DependsOn);
 const Choices = Schema.fromJsonString(Schema.Array(Schema.String));
 const decodeChoices = Schema.decodeSync(Choices);
 const encodeChoices = Schema.encodeSync(Choices);
+const defaultExpectedMinutes = (jobKind: DirectorJobKind | null): number => {
+  switch (jobKind) {
+    case "build":
+    case "review":
+      return 45;
+    case "research":
+      return 35;
+    default:
+      return 30;
+  }
+};
+
 const encodeDependsOn = Schema.encodeSync(DependsOn);
 const SecondReadJson = Schema.fromJsonString(DirectorStopSecondRead);
 const encodeSecondRead = Schema.encodeSync(SecondReadJson);
@@ -532,7 +601,36 @@ const decodeShadowDetail = Schema.decodeUnknownOption(
 /** Shadow events read back to rebuild shadow memory; older ones are long settled. */
 const SHADOW_MEMORY = 2000;
 
-const OPEN_STATES = ["queued", "running", "verifying", "needs_owner"] as const;
+const OPEN_STATES = [
+  "queued",
+  "running",
+  "verifying",
+  "needs_owner",
+] as const satisfies ReadonlyArray<DirectorItemState>;
+const CLOSED_STATES = [
+  "done",
+  "failed",
+  "cancelled",
+] as const satisfies ReadonlyArray<DirectorItemState>;
+/** Literal SQL list matching `director_items_closed_updated` partial index predicate. */
+const CLOSED_STATES_SQL = CLOSED_STATES.map((state) => `'${state}'`).join(", ");
+
+// Compile-time check that OPEN_STATES and CLOSED_STATES exhaustively and disjointly
+// partition DirectorItemState. Adding a new state without classifying it fails typecheck.
+const assertDirectorItemStatePartition = (
+  missing: [
+    Exclude<DirectorItemState, (typeof OPEN_STATES)[number] | (typeof CLOSED_STATES)[number]>,
+  ] extends [never]
+    ? true
+    : never,
+  overlap: [Extract<(typeof OPEN_STATES)[number], (typeof CLOSED_STATES)[number]>] extends [never]
+    ? true
+    : never,
+): void => {
+  void missing;
+  void overlap;
+};
+assertDirectorItemStatePartition(true, true);
 const dayStart = (now: number) => `${iso(now).slice(0, 10)}T00:00:00.000Z`;
 
 const make = Effect.gen(function* () {
@@ -557,7 +655,7 @@ const make = Effect.gen(function* () {
     currentGuide.pipe(
       Effect.map((current) => {
         const model = ModelGuide.resolveItemModel({
-          guide: current,
+          guide: ModelGuide.boardGuide(current, laneAgentId),
           jobKind,
           pinned,
           laneAgentId,
@@ -601,8 +699,14 @@ const make = Effect.gen(function* () {
         COALESCE((SELECT SUM(usd) FROM director_spend s WHERE s.initiative_id = i.id), 0) AS spent_usd,
         (SELECT COUNT(*) FROM director_items it WHERE it.initiative_id = i.id) AS item_count
       FROM director_initiatives i
-      ${openOnly ? sql`WHERE i.status IN ('active', 'paused')` : sql``}
-      ORDER BY i.updated_at DESC LIMIT 200`;
+      ${
+        openOnly
+          ? sql`WHERE i.status IN ('active', 'paused') OR i.id IN (
+        SELECT initiative_id FROM director_items WHERE state IN ${sql.in(OPEN_STATES)} AND initiative_id IS NOT NULL
+      )`
+          : sql``
+      }
+      ORDER BY i.updated_at DESC ${openOnly ? sql`` : sql`LIMIT 200`}`;
 
   const readLanes = (now: number) =>
     sql<{
@@ -676,6 +780,62 @@ const make = Effect.gen(function* () {
       ),
     );
 
+  const checkInitiative = (id: DirectorInitiativeId | null | undefined) =>
+    Effect.gen(function* () {
+      if (!id) return;
+      const [row] = yield* sql<{ status: DirectorInitiative["status"] }>`
+        SELECT status FROM director_initiatives WHERE id = ${id}`;
+      if (!row) return yield* failure("not_found", id);
+      if (row.status === "cancelled" || row.status === "done")
+        return yield* failure("invalid_state", `${id} is ${row.status}`);
+    });
+
+  // Read inside the write transaction, including items outside Scout's ledger. A scout
+  // must never acquire another filer's item and later close it when its source clears.
+  const existingObjective = (key: string, owner: boolean, except?: DirectorItemId) =>
+    Effect.gen(function* () {
+      const open = yield* sql<
+        Pick<
+          ItemRow,
+          "id" | "initiative_id" | "acceptance_json" | "lane_agent_id" | "requested_by_agent_id"
+        >
+      >`
+        SELECT id, initiative_id, acceptance_json, lane_agent_id, requested_by_agent_id FROM director_items
+        WHERE state IN ${sql.in(OPEN_STATES)} ORDER BY created_at, id`;
+      const same = open.find(
+        (row) => row.id !== except && objectiveKey(decodeAcceptance(row.acceptance_json)) === key,
+      );
+      if (
+        same &&
+        !owner &&
+        (isClaudeOnlyLane(same.lane_agent_id) || isClaudeOnlyLane(same.requested_by_agent_id))
+      )
+        return yield* failure("invalid_state", "Another department already tracks this objective.");
+      if (same || owner || !key.startsWith("pr:")) return same;
+      // An owner cancellation can finish as 'failed' after a run. Source withdrawals
+      // and Director housekeeping are not owner decisions.
+      const dismissed = yield* sql<
+        Pick<ItemRow, "id" | "acceptance_json" | "lane_agent_id" | "requested_by_agent_id">
+      >`
+        SELECT id, acceptance_json, lane_agent_id, requested_by_agent_id FROM director_items i
+        WHERE state IN ('cancelled','failed') AND json_extract(acceptance_json,'$[0].kind') = 'pr_merged'
+        AND EXISTS (SELECT 1 FROM director_events e WHERE e.item_id = i.id
+          AND e.actor IN ('owner','voice') AND (e.kind = 'item.cancelled' OR
+            (e.kind = 'item.answered' AND json_extract(e.detail_json,'$.decision') = 'cancel')))`;
+      const cancelled = dismissed.find(
+        (row) => objectiveKey(decodeAcceptance(row.acceptance_json)) === key,
+      );
+      if (cancelled)
+        return yield* failure(
+          "invalid_state",
+          isClaudeOnlyLane(cancelled.lane_agent_id) ||
+            isClaudeOnlyLane(cancelled.requested_by_agent_id)
+            ? "Only Owner can restart this cancelled work."
+            : `Owner cancelled ${cancelled.id}. Only Owner can restart it.`,
+        );
+      return undefined;
+    });
+
   const liveRuns = new Map<
     DirectorItemId,
     { runId: string; status: NonNullable<DirectorItem["liveRun"]> }
@@ -685,9 +845,12 @@ const make = Effect.gen(function* () {
     const row = yield* readBoardRow;
     const initiatives = yield* readInitiatives(false);
     const open = yield* openItems;
-    const finished = yield* sql<ItemRow>`
-      SELECT * FROM director_items WHERE state NOT IN ${sql.in(OPEN_STATES)}
-      ORDER BY updated_at DESC LIMIT ${RECENT_FINISHED_ITEMS}`;
+    const finished = yield* sql.unsafe<ItemRow>(
+      `SELECT * FROM director_items INDEXED BY director_items_closed_updated
+       WHERE state IN (${CLOSED_STATES_SQL})
+       ORDER BY updated_at DESC LIMIT ?`,
+      [RECENT_FINISHED_ITEMS],
+    );
     const lanes = yield* readLanes(now);
     const standingRules = yield* readStandingRules();
     const events = yield* sql<EventRow>`
@@ -760,20 +923,56 @@ const make = Effect.gen(function* () {
     } satisfies DirectorBoard;
   }).pipe(Effect.catchTag("SqlError", () => Effect.fail(storage())));
 
-  const kernelState = (input: { readonly hostMemoryUsedPercent: number | null }) =>
+  const kernelState = (input: {
+    readonly hostMemoryUsedPercent: number | null;
+    readonly hostMemoryAvailableBytes?: number | null;
+  }) =>
     Effect.gen(function* () {
       const now = yield* nowMs;
       const row = yield* readBoardRow;
       const open = yield* withAcceptance((yield* openItems).map(toItem));
       const keys = yield* readSourceKeys(open.map((item) => item.id));
       const items = open.map((item) => ({ ...item, sourceKey: keys.get(item.id) ?? null }));
+      // Opt in through the board-specific guide only. Count launches, never prompt text or spend.
+      const balance =
+        items.filter((item) => item.state === "queued" && item.origin === "director").length > 1 &&
+        (yield* currentGuide)?.boardJobs !== undefined;
+      // Whose goal each outcome is. An unreadable agent only loses the outcome half of the rule.
+      const goalOwners = new Map(
+        balance
+          ? (yield* agents.list.pipe(Effect.orElseSucceed(() => []))).flatMap((agent) =>
+              (agent.goals ?? []).map((goal) => [goal.id, agent.profile.id] as const),
+            )
+          : [],
+      );
+      const recentDispatches = balance
+        ? dispatchCounts(
+            yield* sql<{
+              lane_agent_id: string | null;
+              job_kind: string | null;
+              goal_id: string | null;
+              checks_work: number;
+              launches: number;
+            }>`
+          SELECT i.lane_agent_id, i.job_kind, o.goal_id,
+            i.depends_on_json <> '[]' AS checks_work, count(*) AS launches
+          FROM director_events e JOIN director_items i ON i.id = e.item_id
+          LEFT JOIN director_initiatives o ON o.id = i.initiative_id
+          WHERE e.kind = 'item.dispatch' AND e.at >= ${iso(now - 7 * 86_400_000)}
+            AND i.priority <> 'urgent' AND i.owner_approved_at IS NULL
+            AND i.origin = 'director'
+          GROUP BY i.lane_agent_id, i.job_kind, o.goal_id, checks_work
+        `,
+            goalOwners,
+          )
+        : null;
       const dependencies = [...new Set(items.flatMap((item) => item.dependsOn))];
       const finished =
         dependencies.length === 0
           ? []
           : yield* sql<{ id: string; state: DirectorItemState }>`
               SELECT id, state FROM director_items
-              WHERE id IN ${sql.in(dependencies)} AND state NOT IN ${sql.in(OPEN_STATES)}`;
+              WHERE id IN ${sql.in(dependencies)} AND state IN ${sql.in(CLOSED_STATES)}`;
       const initiatives = yield* readInitiatives(true);
       const lanes = yield* readLanes(now);
       const standingRules = yield* readStandingRules();
@@ -783,6 +982,9 @@ const make = Effect.gen(function* () {
         limits: limitsOf(row),
         spentTodayUsd: yield* spentToday(now),
         hostMemoryUsedPercent: input.hostMemoryUsedPercent,
+        ...(input.hostMemoryAvailableBytes !== undefined
+          ? { hostMemoryAvailableBytes: input.hostMemoryAvailableBytes }
+          : {}),
         initiatives: initiatives.map((i): KernelInitiative => ({
           id: i.id as DirectorInitiativeId,
           status: i.status,
@@ -790,7 +992,11 @@ const make = Effect.gen(function* () {
           spentUsd: i.spent_usd,
           plannerRequestedAt: i.planner_requested_at,
           itemCount: i.item_count,
+          ...(balance
+            ? { ownerAgentId: i.goal_id === null ? null : (goalOwners.get(i.goal_id) ?? null) }
+            : {}),
         })),
+        ...(recentDispatches ? { recentDispatches } : {}),
         items,
         finished: new Map(finished.map((f) => [f.id as DirectorItemId, f.state])),
         lanes: lanes.map((l): KernelLane => ({
@@ -813,6 +1019,7 @@ const make = Effect.gen(function* () {
         next_attempt_at = ${item.nextAttemptAt},
         hold_reason = ${item.holdReason === "questions_waiting" ? null : item.holdReason},
         questions_hold = ${item.holdReason === "questions_waiting" ? 1 : 0},
+        usage_limit_hold = ${item.holdReason === "provider_limit" && item.usageLimitHold === true ? 1 : 0},
         question = ${item.question}, question_kind = ${item.questionKind},
         question_choices_json = ${
           item.question !== null && item.questionChoices && item.questionChoices.length > 0
@@ -844,6 +1051,22 @@ const make = Effect.gen(function* () {
         Effect.gen(function* () {
           if (actions.length === 0) return;
           const at = iso(now);
+          if (actions.some((action) => action.type === "planner")) {
+            const board = yield* readBoardRow;
+            if (board.paused || board.hold_reason !== state.hold) return yield* failure("conflict");
+          }
+          // Pausing a lane, board or outcome does not bump its items' revisions.
+          // Check those gates again inside the dispatch transaction.
+          for (const action of actions) {
+            if (action.type !== "dispatch") continue;
+            const allowed = yield* sql`SELECT 1 FROM director_items i
+              JOIN director_board b ON b.id = 1
+              LEFT JOIN director_lanes l ON l.agent_id = ${action.laneAgentId}
+              LEFT JOIN director_initiatives o ON o.id = i.initiative_id
+              WHERE i.id = ${action.itemId} AND b.paused = 0 AND COALESCE(l.paused, 0) = 0
+                AND (i.initiative_id IS NULL OR o.status = 'active')`;
+            if (allowed.length === 0) return yield* failure("conflict");
+          }
           const { state: after, touched } = reduceActions(state, actions, now);
           const before = new Map(state.items.map((item) => [item.id, item]));
           for (const [id, item] of touched) {
@@ -885,8 +1108,8 @@ const make = Effect.gen(function* () {
                   action.type === "dispatch" ? action.laneAgentId : (target?.laneAgentId ?? null),
                 detail:
                   repeat === null
-                    ? actionDetail(action)
-                    : { ...actionDetail(action), repeatOfAsk: asked?.questionTimesAsked },
+                    ? actionDetail(action, target)
+                    : { ...actionDetail(action, target), repeatOfAsk: asked?.questionTimesAsked },
               },
               at,
             );
@@ -1080,18 +1303,92 @@ const make = Effect.gen(function* () {
       return true;
     });
 
+  // A direct planner escalation can skip worker triage. Give routine engineering
+  // questions one internal pass, never an approval or a worker dispatch.
+  const routeRoutineQuestion = (item: KernelItem, at: string) =>
+    Effect.gen(function* () {
+      if (
+        item.state !== "needs_owner" ||
+        item.questionKind !== "run_again" ||
+        !item.question ||
+        item.origin !== "director" ||
+        item.ownerAnswer != null ||
+        item.ownerApprovedAt != null ||
+        item.hardStopApprovedAt != null ||
+        item.sourceClearedAt != null ||
+        (item.triageCount ?? 0) > 0 ||
+        (item.questionTimesAsked ?? 0) > 1 ||
+        item.acceptance.some((a) => a.kind === "owner_approval" || a.kind === "screenshot")
+      )
+        return null;
+      const review =
+        item.jobKind === "review" &&
+        item.model?.source === "guide" &&
+        /^May (?:the )?Director (?:assign|use) local Qwen4 (?:to|for) (?:a one-time |an )independent (?:code )?review of [^?\n]+\?$/i.test(
+          item.question,
+        );
+      const merge =
+        item.jobKind === "build" &&
+        /^Approve (?:squash-)?merging savagedigitalsolutions\/codewrench#\d+ [^?\n]+ (?:after|once) [^?\n]+green CI\?$/i.test(
+          item.question,
+        );
+      if ((!review && !merge) || itemStopCheck(item) || itemHardStop(item.question)) return null;
+      if (!(yield* readBoardRow).director_agent_id) return null;
+      if (review) {
+        const current = yield* itemModel("review", null, "system", item.laneAgentId);
+        if (current?.selection.instanceId !== "local" || !/^qwen4-/i.test(current.selection.model))
+          return null;
+      }
+      const next: KernelItem = {
+        ...item,
+        state: "queued",
+        handlingReason: "director_triage",
+        triageCount: 1,
+        plannerRequestedAt: null,
+        nextAttemptAt: null,
+        leaseExpiresAt: null,
+        holdReason: null,
+        updatedAt: at,
+        revision: item.revision + 1,
+        lastError: review
+          ? "Check the current PR head or commit and the live review guide. Refresh stale review targets and guide selections before assigning an independent reviewer. Never transfer a prior review."
+          : "Check for an existing conflict repair on this PR. Coordinate one repair, recheck the current head and independent review, then follow scripts/thread finish. Preserve every owner hard stop.",
+      };
+      yield* writeItem(next, item.revision);
+      yield* insertEvent(
+        {
+          kind: "item.delegated",
+          actor: "system",
+          itemId: item.id,
+          initiativeId: item.initiativeId,
+          laneAgentId: item.laneAgentId,
+          summary: `Returned "${item.title}" to Director for internal review.`,
+          detail: { question: item.question, from: item.state },
+        },
+        at,
+      );
+      return next;
+    });
+
   const clearStaleStops: DirectorStore["Service"]["clearStaleStops"] = Effect.gen(function* () {
-    const candidates = yield* sql<{ id: string }>`
-      SELECT id FROM director_items
-      WHERE state = 'needs_owner' AND question_kind = 'allow' AND hard_stop_approved_at IS NULL
+    const candidates = yield* sql<{ id: string; revision: number }>`
+      SELECT id, revision FROM director_items
+      WHERE state = 'needs_owner' AND hard_stop_approved_at IS NULL
+        AND (question_kind = 'allow' OR (question_kind = 'run_again' AND triage_count = 0
+          AND (SELECT actor FROM director_events WHERE item_id = director_items.id
+            AND kind IN ('item.escalate', 'item.escalated') ORDER BY sequence DESC LIMIT 1) = 'director'))
         AND owner_answer IS NULL
       ORDER BY created_at`;
     const cleared: DirectorItemId[] = [];
-    for (const { id } of candidates) {
+    for (const { id, revision } of candidates) {
       const done = yield* sql.withTransaction(
         Effect.gen(function* () {
           const at = iso(yield* nowMs);
-          return yield* clearStaleStop(yield* readItem(id), at);
+          const item = yield* readItem(id);
+          if (item.revision !== revision) return false;
+          if (item.questionKind === "run_again")
+            return (yield* routeRoutineQuestion(item, at)) !== null;
+          return yield* clearStaleStop(item, at);
         }),
       );
       if (done) cleared.push(id as DirectorItemId);
@@ -1148,6 +1445,67 @@ const make = Effect.gen(function* () {
               read,
             );
           return true;
+        }),
+      )
+      .pipe(
+        Effect.catchTag("SqlError", () => Effect.fail(storage())),
+        Effect.tap(() => notify),
+      );
+
+  const createDraft: DirectorStore["Service"]["createDraft"] = (request, laneAgentId) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const at = iso(yield* nowMs);
+          yield* validAgent(laneAgentId);
+          const id = (yield* randomId("item")) as DirectorItemId;
+          const title = draftTitle(request);
+          const question = draftQuestion(request);
+          const model = yield* itemModel("copy", null, "voice", laneAgentId);
+          yield* sql`INSERT INTO director_items ${sql.insert({
+            id,
+            title,
+            spec: draftSpec(request),
+            acceptance_json: encodeAcceptance([
+              { kind: "owner_approval", target: "The draft is written and saved unsent" },
+            ]),
+            lane_agent_id: laneAgentId,
+            state: "queued",
+            priority: "normal",
+            origin: actorOrigin("voice"),
+            max_attempts: 3,
+            depends_on_json: encodeDependsOn([]),
+            expected_minutes: defaultExpectedMinutes("copy"),
+            job_kind: "copy",
+            model_json: model === null ? null : encodeItemModel(model),
+            created_at: at,
+            updated_at: at,
+          })}`;
+          const item = yield* readItem(id);
+          yield* writeItem(
+            {
+              ...item,
+              ...askRecord(item, question, at),
+              state: "needs_owner",
+              question,
+              questionKind: "allow",
+              questionChoices: [],
+              revision: item.revision + 1,
+            },
+            item.revision,
+          );
+          yield* insertEvent(
+            {
+              kind: "item.created",
+              actor: "voice",
+              summary: `Asked for on a call: "${title}". It waits for your approval on screen.`,
+              itemId: id,
+              initiativeId: null,
+              laneAgentId,
+            },
+            at,
+          );
+          return id;
         }),
       )
       .pipe(
@@ -1220,6 +1578,10 @@ const make = Effect.gen(function* () {
             updatedAt: at,
             revision: item.revision + 1,
           };
+          if (input.actor === "director" && item.state === "queued") {
+            const routed = yield* routeRoutineQuestion({ ...next, revision: item.revision }, at);
+            if (routed) return publicItem(routed);
+          }
           yield* writeItem(next, item.revision);
           yield* insertEvent(
             {
@@ -1288,11 +1650,31 @@ const make = Effect.gen(function* () {
       )
       .pipe(
         Effect.catchTag("SqlError", () => Effect.fail(storage())),
+        // The committed event is item-scoped. Board state at commit does not
+        // identify the submitting provider attempt or native tool invocation.
+        Effect.tap((item) =>
+          Effect.logInfo("director.review-tool", {
+            stage: "item.reported",
+            itemId: item.id,
+            boardRunId: item.runId,
+            boardAttempt: item.attempts,
+            attemptId: null,
+            toolUseId: null,
+          }),
+        ),
         Effect.tap(() => notify),
       );
 
-  /** An owner's limits on filing: requests into other lanes, and its own items per wake. */
-  const checkFiler = (filer: DirectorFiler, laneAgentId: string | null, now: number) =>
+  /**
+   * An owner's limits on filing: requests into other lanes, and its own items per wake, with
+   * `sweep` lookups counted apart from the rest.
+   */
+  const checkFiler = (
+    filer: DirectorFiler,
+    laneAgentId: string | null,
+    jobKind: DirectorJobKind | null,
+    now: number,
+  ) =>
     Effect.gen(function* () {
       if (laneAgentId !== null && laneAgentId !== filer.agentId) {
         const open = yield* sql<{ n: number }>`
@@ -1305,23 +1687,31 @@ const make = Effect.gen(function* () {
           );
         return { requestedBy: filer.agentId };
       }
+      const sweep = jobKind === "sweep";
       const filed = yield* sql<{ n: number }>`
         SELECT COUNT(*) AS n FROM director_items
         WHERE created_by_thread_id = ${filer.threadId} AND lane_agent_id = ${filer.agentId}
-          AND created_at >= ${iso(now - OWN_ITEMS_WINDOW_MS)}`;
-      if ((filed[0]?.n ?? 0) >= DIRECTOR_MAX_OWN_ITEMS_PER_WAKE)
+          AND created_at >= ${iso(now - OWN_ITEMS_WINDOW_MS)}
+          AND (job_kind IS 'sweep') = ${sweep ? 1 : 0}`;
+      if (sweep && (filed[0]?.n ?? 0) >= DIRECTOR_MAX_SWEEPS_PER_WAKE)
         return yield* failure(
           "fan_out_limit",
-          `This wake already filed ${DIRECTOR_MAX_OWN_ITEMS_PER_WAKE} items in ${filer.agentId}'s lane. File the rest on the next wake, or update an item you already filed.`,
+          `This wake already filed ${DIRECTOR_MAX_SWEEPS_PER_WAKE} sweep lookups in ${filer.agentId}'s lane. File the rest on the next wake, or add the question to a lookup you already filed.`,
+        );
+      if (!sweep && (filed[0]?.n ?? 0) >= DIRECTOR_MAX_OWN_ITEMS_PER_WAKE)
+        return yield* failure(
+          "fan_out_limit",
+          `This wake already filed ${DIRECTOR_MAX_OWN_ITEMS_PER_WAKE} items in ${filer.agentId}'s lane, not counting sweep lookups. File the rest on the next wake, or update an item you already filed.`,
         );
       return { requestedBy: null };
     });
 
-  const command = (input: DirectorCommand, actor: DirectorEventActor, filer?: DirectorFiler) =>
+  const command: DirectorStore["Service"]["command"] = (input, actor, filer, scoutSourceKey) =>
     sql
       .withTransaction(
         Effect.gen(function* () {
           const at = iso(yield* nowMs);
+          const owner = actor === "owner" || actor === "voice";
           // An owner's changes name the owner: the timeline's actor says only "director".
           const event = (draft: Omit<DirectorEventDraft, "actor">) =>
             insertEvent(
@@ -1333,6 +1723,8 @@ const make = Effect.gen(function* () {
           let initiativeId: DirectorInitiativeId | null = null;
           let itemId: DirectorItemId | null = null;
           let ruleId: DirectorStandingRuleId | undefined = undefined;
+          let message: string | undefined = undefined;
+          let warning: string | undefined = undefined;
           const updateItem = (
             id: DirectorItemId,
             allowed: ReadonlyArray<DirectorItemState>,
@@ -1462,28 +1854,107 @@ const make = Effect.gen(function* () {
               break;
             }
             case "item.create": {
-              if (input.initiativeId) {
-                const found =
-                  yield* sql`SELECT id FROM director_initiatives WHERE id = ${input.initiativeId}`;
-                if (found.length === 0) return yield* failure("not_found", input.initiativeId);
+              yield* checkInitiative(input.initiativeId);
+              if (input.parentItemId) yield* readItem(input.parentItemId);
+              yield* checkAcceptance(input.acceptance);
+              const dependsOn = [...new Set(input.dependsOn ?? [])];
+              yield* validDependencies(null, dependsOn);
+              if (input.laneAgentId) yield* validAgent(input.laneAgentId);
+              const laneAgentId = input.laneAgentId ?? null;
+              if (
+                actor !== "owner" &&
+                actor !== "voice" &&
+                scoutSourceKey === undefined &&
+                filer !== undefined &&
+                input.jobKind === "review" &&
+                dependsOn.length === 1 &&
+                !isClaudeOnlyLane(filer.agentId) &&
+                !isClaudeOnlyLane(laneAgentId)
+              ) {
+                const singleDep = dependsOn[0]!;
+                const [depRow] = yield* sql<ItemRow>`
+                  SELECT * FROM director_items WHERE id = ${singleDep}`;
+                const depItem = depRow ? toItem(depRow) : null;
+                const depSourceKey =
+                  depItem && !isClaudeOnlyLane(depItem.laneAgentId)
+                    ? ((yield* readSourceKeys([depItem.id])).get(depItem.id) ?? null)
+                    : null;
+                const candidateRows = yield* sql<ItemRow>`
+                  SELECT * FROM director_items
+                  WHERE job_kind = 'review'
+                    AND state = 'queued'
+                  ORDER BY created_at ASC, id ASC`;
+                const existing = findOpenDuplicateCheck({
+                  callerLaneAgentId: filer.agentId,
+                  laneAgentId,
+                  projectId: input.projectId ?? null,
+                  initiativeId: input.initiativeId ?? null,
+                  jobKind: input.jobKind ?? null,
+                  title: input.title,
+                  spec: input.spec,
+                  dependsOn,
+                  dependency: depItem ? { ...depItem, sourceKey: depSourceKey } : null,
+                  candidates: candidateRows.map(toItem),
+                });
+                if (existing !== null) {
+                  itemId = existing.id;
+                  initiativeId = existing.initiativeId;
+                  message = duplicateOpenCheckMessage(existing.id);
+                  break;
+                }
               }
               if (input.parentItemId) {
-                yield* readItem(input.parentItemId);
                 const helpers = yield* sql<{ n: number }>`
                   SELECT COUNT(*) AS n FROM director_items WHERE parent_item_id = ${input.parentItemId}`;
                 if ((helpers[0]?.n ?? 0) >= DIRECTOR_MAX_HELPERS_PER_ITEM)
                   return yield* failure("fan_out_limit", input.parentItemId);
               }
-              yield* checkAcceptance(input.acceptance);
-              const dependsOn = [...new Set(input.dependsOn ?? [])];
-              yield* validDependencies(null, dependsOn);
-              if (input.laneAgentId) yield* validAgent(input.laneAgentId);
+              const key = objectiveKey(input.acceptance);
+              const same = key && (yield* existingObjective(key, owner));
+              if (same) {
+                if (scoutSourceKey !== undefined)
+                  return yield* failure("invalid_state", `Already tracked by ${same.id}`);
+                if (
+                  filer &&
+                  same.lane_agent_id !== filer.agentId &&
+                  same.requested_by_agent_id !== filer.agentId
+                )
+                  return yield* failure(
+                    "invalid_state",
+                    "Another department already tracks this objective.",
+                  );
+                itemId = same.id as DirectorItemId;
+                initiativeId = same.initiative_id as DirectorInitiativeId | null;
+                break;
+              }
               const requestedBy =
                 filer === undefined
                   ? null
-                  : (yield* checkFiler(filer, input.laneAgentId ?? null, Date.parse(at)))
-                      .requestedBy;
+                  : (yield* checkFiler(
+                      filer,
+                      input.laneAgentId ?? null,
+                      input.jobKind ?? null,
+                      Date.parse(at),
+                    )).requestedBy;
               yield* claudeOnlyModel(input.laneAgentId ?? null, input.model ?? null);
+              // Read inside the insertion transaction, after the other filing gates.
+              if (
+                actor !== "owner" &&
+                actor !== "voice" &&
+                !isUrgentWork({
+                  priority: input.priority ?? "normal",
+                  sourceKey: actor === "system" ? (scoutSourceKey ?? null) : null,
+                })
+              ) {
+                // director_items has one row per ID, regardless of repeated questions.
+                const [open] = yield* sql<{ n: number }>`
+                  SELECT COUNT(*) AS n FROM director_items WHERE state = 'needs_owner'`;
+                if ((open?.n ?? 0) > INTAKE_QUESTION_LIMIT)
+                  return yield* failure(
+                    "invalid_state",
+                    `Routine intake deferred. Wait until Owner has ${INTAKE_QUESTION_LIMIT} or fewer open questions before filing again`,
+                  );
+              }
               const id = (yield* randomId("item")) as DirectorItemId;
               const model = yield* itemModel(
                 input.jobKind ?? null,
@@ -1505,7 +1976,8 @@ const make = Effect.gen(function* () {
                 origin: actor === "kernel" || actor === "system" ? "director" : actorOrigin(actor),
                 max_attempts: input.maxAttempts ?? 3,
                 depends_on_json: encodeDependsOn(dependsOn),
-                expected_minutes: input.expectedMinutes ?? 30,
+                expected_minutes:
+                  input.expectedMinutes ?? defaultExpectedMinutes(input.jobKind ?? null),
                 budget_cap_usd: input.budgetCapUsd ?? null,
                 requested_by_agent_id: requestedBy,
                 created_by_thread_id: filer?.threadId ?? null,
@@ -1514,6 +1986,27 @@ const make = Effect.gen(function* () {
                 created_at: at,
                 updated_at: at,
               })}`;
+              const targetNumberResolution = resolveTargetNumber({
+                targetNumber: input.targetNumber ?? null,
+                spec: input.spec,
+              });
+              if (
+                actor !== "owner" &&
+                actor !== "voice" &&
+                scoutSourceKey === undefined &&
+                targetNumberResolution.warning !== null
+              ) {
+                warning = targetNumberResolution.warning;
+              }
+              const createdDetail: Record<string, unknown> = {
+                ...(filer === undefined ? {} : { requestedBy, threadId: filer.threadId }),
+                ...(targetNumberResolution.number === null
+                  ? {}
+                  : {
+                      targetNumber: targetNumberResolution.number,
+                      targetNumberSource: targetNumberResolution.source,
+                    }),
+              };
               itemId = id;
               initiativeId = input.initiativeId ?? null;
               yield* event({
@@ -1525,9 +2018,7 @@ const make = Effect.gen(function* () {
                 itemId: id,
                 initiativeId,
                 laneAgentId: input.laneAgentId ?? null,
-                ...(filer === undefined
-                  ? {}
-                  : { detail: { requestedBy, threadId: filer.threadId } }),
+                ...(Object.keys(createdDetail).length === 0 ? {} : { detail: createdDetail }),
               });
               break;
             }
@@ -1547,7 +2038,22 @@ const make = Effect.gen(function* () {
             }
             case "item.update": {
               const current = yield* readItem(input.itemId);
+              if (
+                isDraftItem(current) &&
+                (input.title !== undefined ||
+                  input.spec !== undefined ||
+                  input.acceptance !== undefined)
+              )
+                return yield* failure(
+                  "invalid_state",
+                  "A draft message keeps the request it was approved for. Ask for a new draft instead.",
+                );
               yield* checkAcceptance(input.acceptance);
+              const key = objectiveKey(input.acceptance);
+              if (key && key !== objectiveKey(current.acceptance)) {
+                const same = yield* existingObjective(key, owner, current.id);
+                if (same) return yield* failure("invalid_state", `Already tracked by ${same.id}`);
+              }
               // Verifying work can have its evidence corrected (a line code cannot check would
               // otherwise hold it for good); the kernel then checks it again. Nothing else changes.
               if (current.state === "verifying") {
@@ -1594,17 +2100,40 @@ const make = Effect.gen(function* () {
               }
               if (current.state !== "queued" && current.state !== "needs_owner")
                 return yield* failure("invalid_state", `${current.id} is ${current.state}`);
+              // A wake's sweep lookups are counted apart from its other items (checkFiler), so a
+              // department may not turn one into the other once filed.
+              if (
+                filer !== undefined &&
+                input.jobKind !== undefined &&
+                (input.jobKind === "sweep") !== (current.jobKind === "sweep")
+              )
+                return yield* failure(
+                  "fan_out_limit",
+                  `${current.id} was filed ${current.jobKind === "sweep" ? "as a sweep lookup" : "as other work, not a sweep lookup"}, and the two are counted apart. Cancel it and file the work again as the kind it needs.`,
+                );
               yield* claudeOnlyModel(current.laneAgentId, input.model ?? null);
               if (input.dependsOn !== undefined)
                 yield* validDependencies(current.id, input.dependsOn);
+              const dependsOn = input.dependsOn ? [...new Set(input.dependsOn)] : current.dependsOn;
+              const jobKind =
+                input.jobKind === undefined ? (current.jobKind ?? null) : input.jobKind;
+              const jobChanged = jobKind !== (current.jobKind ?? null);
+              const pin = current.model?.source === "pinned" ? current.model.selection : null;
+              const pinChanged =
+                input.model !== undefined &&
+                (input.model === null || pin === null
+                  ? input.model !== pin
+                  : !modelSelectionsEqual(input.model, pin));
+              // Replaying an unchanged update must not reset a parked item's retries.
               const requirementsChanged =
-                input.title !== undefined ||
-                input.spec !== undefined ||
-                input.acceptance !== undefined ||
-                input.dependsOn !== undefined;
+                (input.title !== undefined && input.title !== current.title) ||
+                (input.spec !== undefined && input.spec !== current.spec) ||
+                (input.acceptance !== undefined &&
+                  encodeAcceptance(input.acceptance) !== encodeAcceptance(current.acceptance)) ||
+                (input.dependsOn !== undefined &&
+                  encodeDependsOn(dependsOn) !== encodeDependsOn(current.dependsOn));
               const refile =
-                current.handlingReason &&
-                (requirementsChanged || input.model !== undefined || input.jobKind !== undefined);
+                current.handlingReason && (requirementsChanged || pinChanged || jobChanged);
               const next = {
                 ...current,
                 ...(refile ? { ...requeue(current), ownerApprovedAt: null } : {}),
@@ -1619,7 +2148,7 @@ const make = Effect.gen(function* () {
                 spec: input.spec ?? current.spec,
                 acceptance: input.acceptance ?? current.acceptance,
                 priority: input.priority ?? current.priority,
-                dependsOn: input.dependsOn ? [...new Set(input.dependsOn)] : current.dependsOn,
+                dependsOn,
                 expectedMinutes: input.expectedMinutes ?? current.expectedMinutes,
                 maxAttempts: input.maxAttempts ?? current.maxAttempts,
                 budgetCapUsd:
@@ -1641,11 +2170,7 @@ const make = Effect.gen(function* () {
               };
               // A new pin, or a new job kind on an item nobody pinned, is resolved again; a pin
               // stays as it was (with who chose it) until the model itself is changed or cleared.
-              const jobKind =
-                input.jobKind === undefined ? (current.jobKind ?? null) : input.jobKind;
-              const keepModel =
-                input.model === undefined &&
-                (input.jobKind === undefined || current.model?.source === "pinned");
+              const keepModel = !pinChanged && (!jobChanged || pin !== null);
               const model = keepModel
                 ? (current.model ?? null)
                 : yield* itemModel(jobKind, input.model ?? null, actor, current.laneAgentId);
@@ -1671,6 +2196,20 @@ const make = Effect.gen(function* () {
               break;
             }
             case "item.retry": {
+              const current = yield* readItem(input.itemId);
+              yield* checkInitiative(current.initiativeId);
+              if (!owner && (current.state === "failed" || current.state === "cancelled"))
+                return yield* failure("invalid_state", "Only Owner can restart closed work.");
+              if (draftAwaitsApproval(current))
+                return yield* failure(
+                  "invalid_state",
+                  current.state === "needs_owner"
+                    ? "This draft starts only when its card is approved on screen."
+                    : "This draft was never approved. Ask for a new draft instead.",
+                );
+              const key = objectiveKey(current.acceptance);
+              const same = key && (yield* existingObjective(key, owner, current.id));
+              if (same) return yield* failure("invalid_state", `Already tracked by ${same.id}`);
               const { after } = yield* updateItem(
                 input.itemId,
                 ["queued", "needs_owner", "failed", "cancelled"],
@@ -1735,6 +2274,14 @@ const make = Effect.gen(function* () {
               if (input.handoffNote && input.laneAgentId === null)
                 return yield* failure("invalid_agent", "A handoff note needs a receiving lane.");
               if (input.laneAgentId !== null) yield* validAgent(input.laneAgentId);
+              const moved = yield* readItem(input.itemId);
+              if (isDraftItem(moved) && input.handoffNote)
+                return yield* failure(
+                  "invalid_state",
+                  "A draft message keeps the request it was approved for. Ask for a new draft instead.",
+                );
+              // Another agent may write it, but it goes on waiting for its own approval.
+              const waits = draftAwaitsApproval(moved);
               const { after } = yield* updateItem(
                 input.itemId,
                 ["queued", "needs_owner"],
@@ -1762,7 +2309,7 @@ const make = Effect.gen(function* () {
                           : {}),
                       }
                     : {}),
-                  ...(actor === "owner"
+                  ...(actor === "owner" && !waits
                     ? item.state === "needs_owner"
                       ? requeue(item)
                       : { holdReason: null }
@@ -1801,6 +2348,16 @@ const make = Effect.gen(function* () {
               if (!valid)
                 return yield* failure("invalid_state", `${input.decision} does not answer ${kind}`);
               const note = input.note?.trim() || null;
+              // "owner" is a tap on the web or the phone. A spoken note would reach the writer of a
+              // draft as an instruction.
+              if (
+                (input.decision === "approve" && actor !== "owner" && draftAwaitsApproval(item)) ||
+                (actor === "voice" &&
+                  note !== null &&
+                  input.decision !== "cancel" &&
+                  isDraftItem(item))
+              )
+                return yield* failure("invalid_state", "Answer this draft on screen.");
               const answered = (change: Partial<KernelItem>): Partial<KernelItem> =>
                 note === null || item.question === null
                   ? change
@@ -1892,6 +2449,15 @@ const make = Effect.gen(function* () {
                   ...(rememberedRuleId !== null ? { ruleId: rememberedRuleId } : {}),
                 },
               });
+              // Suggest mode starts only what the owner said to do, and this is that.
+              if (kind === "allow" && after.state === "queued" && isDraftItem(after))
+                yield* event({
+                  kind: "item.accepted",
+                  summary: `Approved "${after.title}" on screen.`,
+                  itemId: after.id,
+                  initiativeId: after.initiativeId,
+                  laneAgentId: after.laneAgentId,
+                });
               break;
             }
             case "item.director_answer": {
@@ -2253,7 +2819,13 @@ const make = Effect.gen(function* () {
               break;
             }
           }
-          return { initiativeId, itemId, ...(ruleId === undefined ? {} : { ruleId }) };
+          return {
+            initiativeId,
+            itemId,
+            ...(ruleId === undefined ? {} : { ruleId }),
+            ...(message === undefined ? {} : { message }),
+            ...(warning === undefined ? {} : { warning }),
+          };
         }),
       )
       .pipe(
@@ -2303,6 +2875,17 @@ const make = Effect.gen(function* () {
           const at = iso(yield* nowMs);
           const item = yield* readItem(input.itemId);
           if (item.state !== "queued" && item.state !== "needs_owner") return false;
+          if (item.questionKind === "allow") return false;
+          if (input.verifiedRevision !== undefined) {
+            if (item.revision !== input.verifiedRevision || item.state !== "needs_owner")
+              return false;
+          } else if (
+            item.attempts > 0 &&
+            item.acceptance.some((spec) => spec.kind === "pr_merged")
+          ) {
+            // A PR disappearing from the stalled list is not evidence of a merge.
+            return false;
+          }
           // Owner answered and the work resumed: his answer is not undone by the scout.
           const resumed =
             item.ownerAnswer != null ||
@@ -2370,6 +2953,12 @@ const make = Effect.gen(function* () {
     command,
     chargeTurn,
     eventsPage,
+    hasRestartRefund: (itemId) =>
+      sql`SELECT 1 FROM director_events WHERE item_id = ${itemId} AND kind = 'item.requeue'
+          AND actor = 'kernel' AND json_extract(detail_json, '$.reason') = 'restart_unstarted' LIMIT 1`.pipe(
+        Effect.map((rows) => rows.length > 0),
+        Effect.catchTag("SqlError", () => Effect.fail(storage())),
+      ),
     appendEvent,
     kernelState,
     sourceKeys,
@@ -2378,10 +2967,21 @@ const make = Effect.gen(function* () {
     shadowSignatures,
     inspectItem,
     escalate,
+    workerEvidence: (itemId) =>
+      readItem(itemId).pipe(
+        Effect.map(({ state, acceptance, projectId, revision }) => ({
+          state,
+          acceptance,
+          projectId,
+          revision,
+        })),
+        Effect.catchTag("SqlError", () => Effect.fail(storage())),
+      ),
     workerReport,
     closeFromSource,
     clearStaleStops,
     recordStopSecondRead,
+    createDraft,
     setMode: (next) =>
       Ref.getAndSet(mode, next).pipe(
         Effect.flatMap((previous) => (previous === next ? Effect.void : notify)),
@@ -2416,23 +3016,50 @@ const actorOrigin = (actor: DirectorEventActor) =>
         ? "worker"
         : "director";
 
-const actionDetail = (action: DirectorAction): Record<string, unknown> | null => {
+const actionDetail = (
+  action: DirectorAction,
+  item: KernelItem | undefined,
+): Record<string, unknown> | null => {
   switch (action.type) {
     case "dispatch":
       return { attempt: action.attempt, leaseExpiresAt: action.leaseExpiresAt };
     case "interrupt":
-      return { runId: action.runId, reason: action.reason };
+      return { runId: action.runId, reason: action.reason, ...action.watchdog };
     case "requeue":
-      return { nextAttemptAt: action.nextAttemptAt, error: action.error };
+      return {
+        reason: action.reason,
+        nextAttemptAt: action.nextAttemptAt,
+        error: action.error,
+        attempt: item?.attempts,
+        runId: item?.runId,
+        nextStep: action.providerLimit
+          ? "Wait for provider capacity."
+          : action.refundAttempt
+            ? "Resume the unstarted attempt."
+            : "Check the previous attempt before retrying.",
+      };
     case "keep_waiting":
       return { note: action.note, detail: action.detail, leaseExpiresAt: action.leaseExpiresAt };
     case "escalate":
       return { question: action.question, kind: action.kind, error: action.error };
+    case "park":
+      return { reason: action.handoff.reason };
     case "hold":
     case "board_hold":
       return { reason: action.reason };
     case "planner":
-      return { reason: action.reason };
+      return action.handoff?.reason === "final_failure" && item
+        ? {
+            reason: action.reason,
+            attempt: item.attempts,
+            runId: item.runId,
+            evidenceKinds: item.acceptance.map((spec) => spec.kind),
+            nextStep:
+              item.attempts >= 2
+                ? DIAGNOSIS_STEP
+                : "Inspect the failed attempt before revising the item.",
+          }
+        : { reason: action.reason };
     case "charge":
       return { usd: action.usd };
     case "complete":

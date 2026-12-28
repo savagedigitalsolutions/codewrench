@@ -719,7 +719,7 @@ it.effect.each(["normal", "flags", "sparse"] as const)(
         Effect.provideService(VcsProcess.VcsProcess, {
           run: (input) =>
             liveProcess.run(
-              input.args.includes("ls-files")
+              input.args.includes("ls-files") && input.onStdoutChunk !== undefined
                 ? {
                     ...input,
                     maxOutputBytes: 8,
@@ -1190,3 +1190,142 @@ it.effect("GitVcsDriver flushes checkpoint objects and refs to disk before publi
     ),
   );
 });
+
+it.effect(
+  "rejects an oversized untracked snapshot (>= 512 MiB) before staging and recovers after the files are ignored",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const live = yield* VcsProcess.VcsProcess;
+      const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-checkpoint-media-" });
+      let forbidStaging = true;
+      const driver = yield* GitVcsDriver.makeVcsDriverShape().pipe(
+        Effect.provideService(VcsProcess.VcsProcess, {
+          run: (input) => {
+            if (input.args.includes("add") && input.args.includes("-A")) {
+              if (forbidStaging) return Effect.die("Unexpected attempt to stage oversized media");
+            }
+            return live.run(input);
+          },
+        }),
+      );
+      const { git, checkpointRef } = yield* makeCheckpointFixture(driver, cwd);
+      const index = yield* fs.readFile(path.join(cwd, ".git/index"));
+      // 600 MiB exceeds Git's 512 MiB core.bigFileThreshold (bulk-checkin tmp_pack_* path)
+      // while staying well below the legacy 8 GiB limit.
+      for (const name of ["a file.mp4", "b.mp4"]) {
+        const file = path.join(cwd, name);
+        yield* fs.writeFileString(file, "");
+        yield* fs.truncate(file, 300 * 1024 ** 2);
+      }
+      const error = yield* driver.checkpoints
+        .captureCheckpoint({ cwd, checkpointRef })
+        .pipe(Effect.flip);
+      assert.equal(error._tag, "VcsProcessExitError");
+
+      assert.isFalse(yield* driver.checkpoints.hasCheckpointRef({ cwd, checkpointRef }));
+      assert.deepEqual(yield* fs.readFile(path.join(cwd, ".git/index")), index);
+      yield* fs.writeFileString(path.join(cwd, ".gitignore"), "*.mp4\n");
+      forbidStaging = false;
+      yield* driver.checkpoints.captureCheckpoint({ cwd, checkpointRef });
+      assert.equal((yield* git(["show", checkpointRef + ":file.txt"])).stdout, "unstaged\n");
+      assert.deepEqual(yield* fs.readFile(path.join(cwd, ".git/index")), index);
+    }).pipe(Effect.scoped, Effect.provide(GitContractLayer)),
+);
+
+it.effect(
+  "rejects a modified tracked file exceeding the 512 MiB checkpoint budget before staging",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const live = yield* VcsProcess.VcsProcess;
+      const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-checkpoint-tracked-media-" });
+      const driver = yield* GitVcsDriver.makeVcsDriverShape().pipe(
+        Effect.provideService(VcsProcess.VcsProcess, {
+          run: (input) => {
+            if (input.args.includes("add") && input.args.includes("-A")) {
+              return Effect.die("Unexpected attempt to stage oversized tracked file");
+            }
+            return live.run(input);
+          },
+        }),
+      );
+      const { checkpointRef } = yield* makeCheckpointFixture(driver, cwd);
+      yield* fs.truncate(path.join(cwd, "file.txt"), 600 * 1024 ** 2);
+
+      const error = yield* driver.checkpoints
+        .captureCheckpoint({ cwd, checkpointRef })
+        .pipe(Effect.flip);
+      assert.equal(error._tag, "VcsProcessExitError");
+      assert.isFalse(yield* driver.checkpoints.hasCheckpointRef({ cwd, checkpointRef }));
+    }).pipe(Effect.scoped, Effect.provide(GitContractLayer)),
+);
+
+it.effect("rejects checkpoint staging when the snapshot size probe listing is truncated", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const live = yield* VcsProcess.VcsProcess;
+    const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-checkpoint-truncated-probe-" });
+    const driver = yield* GitVcsDriver.makeVcsDriverShape().pipe(
+      Effect.provideService(VcsProcess.VcsProcess, {
+        run: (input) => {
+          if (input.operation === "GitVcsDriver.checkpoints.estimateSize") {
+            return Effect.succeed({
+              exitCode: ChildProcessSpawner.ExitCode(0),
+              stdout: "a.txt\0",
+              stderr: "",
+              stdoutTruncated: true,
+              stderrTruncated: false,
+            });
+          }
+          if (input.args.includes("add") && input.args.includes("-A")) {
+            return Effect.die("Unexpected attempt to stage after truncated size probe");
+          }
+          return live.run(input);
+        },
+      }),
+    );
+    const { checkpointRef } = yield* makeCheckpointFixture(driver, cwd);
+
+    const error = yield* driver.checkpoints
+      .captureCheckpoint({ cwd, checkpointRef })
+      .pipe(Effect.flip);
+    assert.equal(error._tag, "VcsProcessExitError");
+    assert.isFalse(yield* driver.checkpoints.hasCheckpointRef({ cwd, checkpointRef }));
+  }).pipe(Effect.scoped, Effect.provide(GitContractLayer)),
+);
+
+it.effect(
+  "does not run auto-gc or create pack/tmp_pack files during captureCheckpoint past gc.auto thresholds",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const driver = yield* GitVcsDriver.makeVcsDriverShape();
+      const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-checkpoint-no-autogc-" });
+      const { git, checkpointRef } = yield* makeCheckpointFixture(driver, cwd);
+
+      yield* git(["config", "gc.auto", "1"]);
+      yield* git(["config", "gc.autoPackLimit", "1"]);
+      yield* git(["config", "gc.autoDetach", "false"]);
+      yield* git(["config", "maintenance.auto", "true"]);
+
+      for (let i = 0; i < 8; i++) {
+        yield* fs.writeFileString(path.join(cwd, `extra-${i}.txt`), `payload-${i}\n`);
+      }
+
+      yield* driver.checkpoints.captureCheckpoint({ cwd, checkpointRef });
+      assert.isTrue(yield* driver.checkpoints.hasCheckpointRef({ cwd, checkpointRef }));
+
+      const packDir = path.join(cwd, ".git", "objects", "pack");
+      const packEntries = yield* fs
+        .readDirectory(packDir)
+        .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<string>));
+      assert.deepEqual(
+        packEntries.filter((entry) => entry.startsWith("tmp_pack_") || entry.endsWith(".pack")),
+        [],
+      );
+    }).pipe(Effect.scoped, Effect.provide(GitContractLayer)),
+);

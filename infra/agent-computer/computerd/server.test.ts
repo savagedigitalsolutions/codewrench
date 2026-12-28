@@ -9,6 +9,7 @@ import * as NodeStream from "node:stream";
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 
 import { createCdpMux, createNulSplitter } from "./cdpMux.ts";
+import { type ClipboardContent, hashClipboardText } from "./clipboard.ts";
 import { resolveInHome } from "./files.ts";
 import { CDP_UPGRADE, createComputerServer, RFB_UPGRADE } from "./server.ts";
 
@@ -54,11 +55,30 @@ const fakeBrowser = () => {
 
 const startServer = async (cdp = createCdpMux()) => {
   const performed: unknown[] = [];
+  let clipboardState: ClipboardContent = { kind: "empty", hash: "" };
   const computer = createComputerServer({
     socketPath,
     home,
     display,
     cdp,
+    clipboard: {
+      read: async () => clipboardState,
+      write: async (input) => {
+        if (input.kind === "text") {
+          const hash = hashClipboardText(input.text);
+          clipboardState = { kind: "text", text: input.text, hash };
+          return { hash };
+        }
+        const hash = "image:test";
+        clipboardState = {
+          kind: "image",
+          mimeType: "image/png",
+          imagePngBase64: input.imagePngBase64,
+          hash,
+        };
+        return { hash };
+      },
+    },
     actions: {
       perform: async (action) => {
         performed.push(action);
@@ -174,6 +194,29 @@ describe("computerd socket", () => {
     await seen("RFB 003.008");
     socket.write("RFB 003.008\n");
     await seen("echo:RFB 003.008");
+  });
+
+  it("reads and writes the clipboard over HTTP and supports knownHash 304", async () => {
+    await startServer();
+    const initial = await request("GET", "/clipboard");
+    expect(initial.status).toBe(200);
+    expect(JSON.parse(initial.body.toString())).toEqual({ kind: "empty", hash: "" });
+
+    const written = await request(
+      "POST",
+      "/clipboard",
+      JSON.stringify({ kind: "text", text: "from mac" }),
+    );
+    expect(written.status).toBe(200);
+    const { hash } = JSON.parse(written.body.toString()) as { hash: string };
+    expect(hash).toBe(hashClipboardText("from mac"));
+
+    const unchanged = await request("GET", `/clipboard?knownHash=${encodeURIComponent(hash)}`);
+    expect(unchanged.status).toBe(304);
+
+    const read = await request("GET", "/clipboard");
+    expect(read.status).toBe(200);
+    expect(JSON.parse(read.body.toString())).toEqual({ kind: "text", text: "from mac", hash });
   });
 
   it("refuses an RFB upgrade when the display is down", async () => {

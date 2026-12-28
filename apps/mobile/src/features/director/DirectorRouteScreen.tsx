@@ -1,4 +1,5 @@
-import { CompanyFilter, useDirectorCompany, useSetDirectorCompany } from "./CompanyFilter";
+import { CompanyFilter, useDirectorCompany } from "./CompanyFilter";
+import { DirectorRecap } from "../voice/DirectorRecap";
 import { ItemTranscript } from "./ItemTranscript";
 import type { DirectorInitiative, WorkspaceAgent } from "@t3tools/contracts";
 import { ThreadId } from "@t3tools/contracts";
@@ -13,12 +14,13 @@ import {
   type InitiativeGroup,
 } from "@t3tools/shared/director2Board";
 import { useNavigation } from "@react-navigation/native";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Pressable, ScrollView as RNScrollView, TextInput, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { SymbolView } from "../../components/AppSymbol";
 import { AppText as Text } from "../../components/AppText";
+import { DirectorMiniEqualizer, DirectorVoiceOrb } from "../voice/DirectorVoiceOrb";
 import { useMobileDirectorCall } from "../voice/mobileDirectorCallContext";
 import { ScreenScrollView as ScrollView } from "../../components/ScreenScrollView";
 import { SegmentedControl } from "../../components/SegmentedControl";
@@ -36,7 +38,7 @@ import {
   type SettingsTarget,
 } from "../settings/settings-environment-filter";
 import { SessionsView } from "./SessionsView";
-import { CalmBoardRow } from "./CalmBoardRow";
+import { CalmBoardRow, type DecisionSession } from "./CalmBoardRow";
 import { TodaySection, type SectionProps } from "./TodaySection";
 import { DirectorItemCard } from "./DirectorItemCard";
 import { agentNames, hasDirector, suggestionState } from "./director.logic";
@@ -52,6 +54,7 @@ type DirectorView = "today" | "work" | "sessions";
 
 export function DirectorRouteScreen(
   props: {
+    readonly focusEnvironmentId?: string | undefined;
     readonly focusDecisionKey?: string | undefined;
     readonly focusNonce?: number | undefined;
   } = {},
@@ -62,21 +65,22 @@ export function DirectorRouteScreen(
   const insets = useSafeAreaInsets();
   const [view, setView] = useState<DirectorView>("today");
   const company = useDirectorCompany();
-  const setCompany = useSetDirectorCompany();
-  const nextNonce = useRef(1);
-  const [pendingFocus, setPendingFocus] = useState<{ key: string; nonce: number } | null>(() =>
-    props.focusDecisionKey ? { key: props.focusDecisionKey, nonce: props.focusNonce ?? 1 } : null,
-  );
+  // Keep drafts above the connected-target list. Disconnecting unmounts the board.
+  const [session] = useState<DecisionSession>(() => ({ drafts: new Map(), submitted: new Set() }));
+  const [pendingFocus, setPendingFocus] = useState<{ key: string; nonce: number } | null>(null);
   useEffect(() => {
-    if (!props.focusDecisionKey) return;
-    setView("today");
-    nextNonce.current += 1;
-    setPendingFocus({
-      key: props.focusDecisionKey,
-      nonce: props.focusNonce ?? nextNonce.current,
-    });
+    setPendingFocus(
+      props.focusDecisionKey ? { key: props.focusDecisionKey, nonce: props.focusNonce || 1 } : null,
+    );
+    if (props.focusDecisionKey) setView("today");
   }, [props.focusDecisionKey, props.focusNonce]);
   const targets = selectedTargets.filter(hasDirector);
+  const visibleTargets = pendingFocus
+    ? targets.filter((target) => target.environmentId === props.focusEnvironmentId)
+    : targets;
+  const originalTarget = selectedTargets.find(
+    (target) => target.environmentId === props.focusEnvironmentId,
+  );
   return (
     <>
       <SettingsEnvironmentFilterHeader />
@@ -90,76 +94,136 @@ export function DirectorRouteScreen(
           contentContainerClassName="gap-5 px-5 pt-4"
           contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 18) + 18 }}
         >
-          {targets.length > 0 ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={
-                directorCall.active ? "Return to live Director call" : "Call Director"
-              }
-              onPress={() => {
-                const first = targets[0];
-                if (!first) return;
-                void directorCall.startCall({
-                  environmentId: first.environmentId,
-                  label: first.label,
-                });
-              }}
-              className={cn(
-                "flex-row items-center justify-between gap-3 rounded-2xl px-4 py-3.5 active:opacity-85",
-                directorCall.active ? "bg-emerald-600" : "bg-primary",
-              )}
-            >
-              <View className="min-w-0 flex-1 flex-row items-center gap-3">
-                <View className="h-9 w-9 shrink-0 items-center justify-center rounded-full bg-white/15">
-                  <SymbolView
-                    name="mic"
-                    size={18}
-                    tintColor={directorCall.active ? "#ffffff" : undefined}
-                    tintColorClassName={
-                      directorCall.active ? undefined : "accent-primary-foreground"
-                    }
-                    type="monochrome"
-                    weight="semibold"
-                  />
-                </View>
-                <View className="min-w-0 flex-1 gap-0.5">
-                  <Text
-                    numberOfLines={1}
-                    className={
-                      directorCall.active
-                        ? "font-t3-bold text-base text-white"
-                        : "font-t3-bold text-base text-primary-foreground"
-                    }
+          {!pendingFocus && targets.length > 0 ? (
+            <View className="gap-3">
+              <View
+                className={cn(
+                  "gap-3 rounded-3xl border p-4",
+                  directorCall.active
+                    ? "border-emerald-600/40 bg-emerald-600/10"
+                    : "border-border bg-card",
+                )}
+              >
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={
+                    directorCall.active ? "Return to live Director call" : "Call Director"
+                  }
+                  onPress={() => {
+                    const first = targets[0];
+                    if (!first) return;
+                    void directorCall.startCall({
+                      environmentId: first.environmentId,
+                      label: first.label,
+                    });
+                  }}
+                  className="flex-row items-center justify-between gap-3 active:opacity-80"
+                >
+                  <View className="min-w-0 flex-1 flex-row items-center gap-3">
+                    <View className="shrink-0">
+                      <DirectorVoiceOrb
+                        phase={directorCall.active ? directorCall.phase : "idle"}
+                        size="compact"
+                      />
+                    </View>
+                    <View className="min-w-0 flex-1 gap-0.5">
+                      <View className="flex-row items-center gap-2">
+                        <Text numberOfLines={1} className="font-t3-bold text-base text-foreground">
+                          {directorCall.active ? "Return to Director Call" : "Call Director"}
+                        </Text>
+                        {directorCall.active ? (
+                          <DirectorMiniEqualizer
+                            phase={directorCall.phase}
+                            meter={directorCall.meter}
+                            height={12}
+                          />
+                        ) : null}
+                      </View>
+                      <Text numberOfLines={2} className="text-xs leading-4 text-foreground-muted">
+                        {directorCall.active
+                          ? "Tap to jump back into your live briefing"
+                          : "Talk or type with your chief of staff · Triage, sign-ins & visuals"}
+                      </Text>
+                    </View>
+                  </View>
+                  <View
+                    className={cn(
+                      "h-9 w-9 shrink-0 items-center justify-center rounded-full",
+                      directorCall.active ? "bg-emerald-600" : "bg-primary",
+                    )}
                   >
-                    {directorCall.active ? "Return to Director Call" : "Call Director"}
-                  </Text>
-                  <Text
-                    numberOfLines={2}
-                    className={
-                      directorCall.active
-                        ? "text-xs text-white opacity-85"
-                        : "text-xs text-primary-foreground opacity-85"
-                    }
-                  >
-                    {directorCall.active
-                      ? "Tap to reopen your live voice briefing"
-                      : "Talk through open items, sign-ins, and visuals"}
-                  </Text>
-                </View>
+                    <SymbolView
+                      name={directorCall.active ? "chevron.right" : "mic"}
+                      size={16}
+                      tintColor={directorCall.active ? "#ffffff" : undefined}
+                      tintColorClassName={
+                        directorCall.active ? undefined : "accent-primary-foreground"
+                      }
+                      type="monochrome"
+                      weight="semibold"
+                    />
+                  </View>
+                </Pressable>
+
+                {!directorCall.active ? (
+                  <View className="flex-row flex-wrap items-center gap-2 border-t border-border/70 pt-3">
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="Start guided triage with Director"
+                      onPress={() => {
+                        const first = targets[0];
+                        if (!first) return;
+                        void directorCall.startCall({
+                          environmentId: first.environmentId,
+                          label: first.label,
+                          initialPrompt: "Walk me through what's open",
+                        });
+                      }}
+                      className="flex-row items-center gap-1.5 rounded-full bg-primary px-3.5 py-1.5 active:opacity-80"
+                    >
+                      <SymbolView
+                        name="list.number"
+                        size={13}
+                        tintColorClassName="accent-primary-foreground"
+                        type="monochrome"
+                        weight="semibold"
+                      />
+                      <Text className="font-t3-bold text-xs text-primary-foreground">
+                        Start Triage
+                      </Text>
+                    </Pressable>
+
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="Quick board briefing"
+                      onPress={() => {
+                        const first = targets[0];
+                        if (!first) return;
+                        void directorCall.startCall({
+                          environmentId: first.environmentId,
+                          label: first.label,
+                          initialPrompt: "Board status",
+                        });
+                      }}
+                      className="flex-row items-center gap-1.5 rounded-full border border-border bg-grouped-card px-3.5 py-1.5 active:opacity-75"
+                    >
+                      <SymbolView
+                        name="bolt.circle"
+                        size={13}
+                        tintColorClassName="accent-icon"
+                        type="monochrome"
+                        weight="semibold"
+                      />
+                      <Text className="font-t3-medium text-xs text-foreground">Quick Brief</Text>
+                    </Pressable>
+                  </View>
+                ) : null}
               </View>
-              <View className="shrink-0">
-                <SymbolView
-                  name="chevron.right"
-                  size={15}
-                  tintColor={directorCall.active ? "#ffffff" : undefined}
-                  tintColorClassName={directorCall.active ? undefined : "accent-primary-foreground"}
-                  type="monochrome"
-                  weight="semibold"
-                />
-              </View>
-            </Pressable>
+
+              <DirectorRecap targets={targets} />
+            </View>
           ) : null}
-          <CompanyFilter company={company} />
+          {!pendingFocus && <CompanyFilter company={company} />}
           <SegmentedControl
             role="tab"
             options={[
@@ -168,9 +232,24 @@ export function DirectorRouteScreen(
               { value: "sessions" as const, label: "Sessions" },
             ]}
             selected={view}
-            onSelect={setView}
+            onSelect={(next) => {
+              if (next !== "today") setPendingFocus(null);
+              setView(next);
+            }}
           />
-          {targets.length === 0 ? (
+          {pendingFocus && visibleTargets.length === 0 ? (
+            <View className="gap-2">
+              <Text accessibilityRole="alert" className="text-base text-foreground">
+                {!props.focusEnvironmentId
+                  ? "This link has no server. Open the decision from Notifications."
+                  : originalTarget
+                    ? "The Director is off on the original server. Open Agents to check its settings."
+                    : "Reconnect or sign in to the original server and select it to open this decision."}
+              </Text>
+              <ActionButton label="Dismiss" onPress={() => setPendingFocus(null)} />
+            </View>
+          ) : null}
+          {targets.length === 0 && !pendingFocus ? (
             <View className="gap-3">
               <Text accessibilityRole="alert" className="px-2 text-base text-foreground-muted">
                 {availableTargets.length === 0
@@ -184,17 +263,19 @@ export function DirectorRouteScreen(
               )}
             </View>
           ) : (
-            targets.map((target) => (
+            visibleTargets.map((target) => (
               <EnvironmentDirector
                 key={target.environmentId}
                 target={target}
-                company={company}
-                onResetCompany={() => setCompany("All")}
+                company={pendingFocus ? "All" : company}
+                session={session}
                 view={view}
-                showLabel={targets.length > 1}
-                focusDecisionKey={pendingFocus?.key ?? null}
+                showLabel={targets.length > 1 || !!pendingFocus}
+                focusDecisionKey={pendingFocus?.key}
                 focusNonce={pendingFocus?.nonce}
-                onFocusConsumed={() => setPendingFocus(null)}
+                onFocusConsumed={() =>
+                  setPendingFocus((current) => (current === pendingFocus ? null : current))
+                }
               />
             ))
           )}
@@ -207,7 +288,7 @@ export function DirectorRouteScreen(
 function EnvironmentDirector(props: {
   readonly target: SettingsTarget;
   readonly company: DirectorCompany;
-  readonly onResetCompany: () => void;
+  readonly session: DecisionSession;
   readonly view: DirectorView;
   readonly showLabel: boolean;
   readonly focusDecisionKey?: string | null | undefined;
@@ -238,26 +319,8 @@ function EnvironmentDirector(props: {
     () => companyBoard(fullBoard, props.company === "All" ? null : new Set(agents.keys())),
     [fullBoard, agents, props.company],
   );
-  const focusHiddenByCompany = useMemo(() => {
-    const key = props.focusDecisionKey;
-    if (!key || props.company === "All" || !fullBoard || !board) return false;
-    const inFiltered =
-      board.items.some((item) => item.id === key) ||
-      (board.waitingOnYou?.externalQuestions ?? []).some((q) => `externalInbox:${q.id}` === key) ||
-      (board.waitingOnYou?.pullRequests ?? []).some((pr) => `pr:${pr.url}` === key);
-    if (inFiltered) return false;
-    return (
-      fullBoard.items.some((item) => item.id === key) ||
-      (fullBoard.waitingOnYou?.externalQuestions ?? []).some(
-        (q) => `externalInbox:${q.id}` === key,
-      ) ||
-      (fullBoard.waitingOnYou?.pullRequests ?? []).some((pr) => `pr:${pr.url}` === key)
-    );
-  }, [props.focusDecisionKey, props.company, fullBoard, board]);
-  useEffect(() => {
-    if (focusHiddenByCompany) props.onResetCompany();
-  }, [focusHiddenByCompany, props.onResetCompany]);
   const [watched, onWatch] = useState<string | null>(null);
+
   const [answerId, setAnswerId] = useState<string | null>(null);
   const question = board?.items.find(
     (item) => item.id === answerId && item.state === "needs_owner" && !item.handlingReason,
@@ -335,7 +398,9 @@ function EnvironmentDirector(props: {
             />
           )}
         </>
-      ) : watched && board?.items.some((item) => item.threadId === watched) ? (
+      ) : !props.focusDecisionKey &&
+        watched &&
+        board?.items.some((item) => item.threadId === watched) ? (
         <ItemTranscript
           environmentId={environmentId}
           threadId={ThreadId.make(watched)}
@@ -355,6 +420,9 @@ function EnvironmentDirector(props: {
               </Text>
               <View className="flex-row">
                 <ActionButton label="Try Again" onPress={retry} />
+                {props.focusDecisionKey && (
+                  <ActionButton label="Dismiss" onPress={() => props.onFocusConsumed?.()} />
+                )}
               </View>
             </>
           )}
@@ -365,11 +433,20 @@ function EnvironmentDirector(props: {
           board={board}
           focusDecisionKey={props.focusDecisionKey}
           focusNonce={props.focusNonce}
-          focusPendingCompanyReset={focusHiddenByCompany}
+          session={props.session}
+          retryBoard={retry}
           onFocusConsumed={props.onFocusConsumed}
           olderAfterDays={props.target.serverConfig.settings.staleRequestOlderAfterDays}
           composer={
             <Composer
+              chatThreadId={
+                entries.find(
+                  (entry) =>
+                    entry.agent.environmentId === environmentId &&
+                    entry.agent.id === board.directorAgentId,
+                )?.agent.primaryThreadId ?? null
+              }
+              environmentId={environmentId}
               directorName={
                 board.directorAgentId ? (names.get(board.directorAgentId) ?? "the Director") : null
               }
@@ -394,9 +471,12 @@ function Banner(props: { readonly text: string }) {
 
 /** The box for telling the Director what you want done; it becomes an outcome to plan. */
 function Composer(props: {
+  readonly chatThreadId: string | null;
+  readonly environmentId: import("@t3tools/contracts").EnvironmentId;
   readonly directorName: string | null;
   readonly command: DirectorCommandRunner;
 }) {
+  const navigation = useNavigation();
   const [text, setText] = useState("");
   const sending = props.command.pending === "today-outcome";
   const disabled = props.directorName === null;
@@ -411,28 +491,45 @@ function Composer(props: {
     if (added) setText("");
   };
   return (
-    <View className="flex-row items-center gap-2">
-      <TextInput
-        accessibilityLabel={`Tell ${props.directorName ?? "the Director"} What You Want Done`}
-        placeholder={
-          disabled
-            ? "Finish setup first so the Director has an agent to plan with."
-            : "Tell the Director What You Want Done"
-        }
-        value={text}
-        editable={!disabled && !sending}
-        multiline
-        onChangeText={setText}
-        className="min-h-11 min-w-0 flex-1 rounded-2xl bg-grouped-card px-4 py-3 text-base text-foreground"
-      />
-      <View className="flex-row">
-        <ActionButton
-          accessibilityLabel="Add to the List"
-          label={sending ? "Adding…" : "Add"}
-          tone="primary"
-          disabled={disabled || props.command.pending !== null || !text.trim()}
-          onPress={() => void submit()}
+    <View className="gap-2">
+      {props.chatThreadId ? (
+        <Pressable
+          className="min-h-11 flex-row items-center gap-2 px-2"
+          accessibilityRole="button"
+          onPress={() =>
+            navigation.navigate("Thread", {
+              environmentId: props.environmentId,
+              threadId: ThreadId.make(props.chatThreadId!),
+            })
+          }
+        >
+          <SymbolView name="text.bubble" size={18} tintColorClassName="accent-icon" />
+          <Text className="text-base font-t3-medium text-foreground">Chat With the Director</Text>
+        </Pressable>
+      ) : null}
+      <View className="flex-row items-center gap-2">
+        <TextInput
+          accessibilityLabel={`Tell ${props.directorName ?? "the Director"} What You Want Done`}
+          placeholder={
+            disabled
+              ? "Finish setup first so the Director has an agent to plan with."
+              : "Tell the Director What You Want Done"
+          }
+          value={text}
+          editable={!disabled && !sending}
+          multiline
+          onChangeText={setText}
+          className="min-h-11 min-w-0 flex-1 rounded-2xl bg-grouped-card px-4 py-3 text-base text-foreground"
         />
+        <View className="flex-row">
+          <ActionButton
+            accessibilityLabel="Add to the List"
+            label={sending ? "Adding…" : "Add Work"}
+            tone="primary"
+            disabled={disabled || props.command.pending !== null || !text.trim()}
+            onPress={() => void submit()}
+          />
+        </View>
       </View>
     </View>
   );

@@ -4,7 +4,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom, AtomRegistry } from "effect/unstable/reactivity";
 import { vi } from "vite-plus/test";
-import { ProviderInstanceId } from "@t3tools/contracts";
+import { EnvironmentId, ProviderInstanceId, type ServerConfig } from "@t3tools/contracts";
 import { RegistryContext, useAtomSet } from "@effect/atom-react";
 import { createElement } from "react";
 import { renderToString } from "react-dom/server";
@@ -27,6 +27,14 @@ vi.mock("../lib/runtime", async () => {
 });
 
 import { createMobilePreferencesState } from "./preferences";
+import {
+  hasExplicitSidebarHideAutomation,
+  hasExplicitSidebarProjectGroupingMode,
+  hasExplicitSidebarProjectSortOrder,
+  hasExplicitSidebarThreadOrder,
+  pickSharedSidebarConfig,
+  pickSharedSidebarProjectGroupingConfig,
+} from "./shared-sidebar-config";
 import * as MobilePreferences from "../persistence/mobile-preferences";
 
 function deferred<A>() {
@@ -355,4 +363,157 @@ describe("mobile preferences state", () => {
       registry.dispose();
     }),
   );
+});
+
+describe("shared sidebar preference cache", () => {
+  it.effect("keeps cached shared sidebar preferences across an optimistic update", () =>
+    Effect.gen(function* () {
+      const savePatch = vi.fn((patch: Partial<MobilePreferences.Preferences>) =>
+        Effect.succeed(patch),
+      );
+      const state = makePreferencesState({
+        load: Effect.succeed<MobilePreferences.Preferences>({
+          hideAutomation: false,
+          projectSortOrder: "created_at",
+          threadSortOrder: "manual",
+          projectGroupingMode: "separate",
+        }),
+        savePatch,
+      });
+      const registry = AtomRegistry.make();
+      const unmountPreferences = registry.mount(state.preferencesAtom);
+      const unmountUpdate = registry.mount(state.updatePreferencesAtom);
+
+      registry.set(state.updatePreferencesAtom, { hideAutomation: true });
+      const preferences = yield* AtomRegistry.getResult(registry, state.preferencesAtom, {
+        suspendOnWaiting: true,
+      });
+      expect(preferences).toEqual({
+        hideAutomation: true,
+        projectSortOrder: "created_at",
+        threadSortOrder: "manual",
+        projectGroupingMode: "separate",
+      });
+      expect(savePatch).toHaveBeenCalledWith({ hideAutomation: true });
+
+      unmountUpdate();
+      unmountPreferences();
+      registry.dispose();
+    }),
+  );
+});
+
+describe("shared sidebar config selection", () => {
+  const untouchedId = EnvironmentId.make("env-untouched");
+  const explicitId = EnvironmentId.make("env-explicit");
+  const legacyId = EnvironmentId.make("env-legacy");
+
+  function config(settings: Record<string, unknown>, capable = true): ServerConfig {
+    return {
+      settings,
+      environment: { capabilities: capable ? { sidebarThreadOrder: true } : {} },
+    } as unknown as ServerConfig;
+  }
+
+  const untouched = config({ sidebarThreadOrder: "attention" });
+  const explicit = config({
+    sidebarThreadOrder: "attention",
+    sidebarThreadSortRecent: true,
+    sidebarHideAutomation: false,
+    sharedSidebarProjectSortOrder: "created_at",
+  });
+  const configs = new Map<EnvironmentId, ServerConfig>([
+    [untouchedId, untouched],
+    [explicitId, explicit],
+    [legacyId, config({}, false)],
+  ]);
+
+  it("recognizes only explicitly stored preferences", () => {
+    expect(hasExplicitSidebarThreadOrder(untouched)).toBe(false);
+    expect(hasExplicitSidebarThreadOrder(explicit)).toBe(true);
+    expect(hasExplicitSidebarThreadOrder(config({ sidebarThreadOrder: "manual" }))).toBe(true);
+    expect(hasExplicitSidebarHideAutomation(untouched)).toBe(false);
+    expect(hasExplicitSidebarHideAutomation(explicit)).toBe(true);
+    expect(hasExplicitSidebarProjectSortOrder(untouched)).toBe(false);
+    expect(hasExplicitSidebarProjectSortOrder(explicit)).toBe(true);
+    expect(hasExplicitSidebarProjectSortOrder(undefined)).toBe(false);
+  });
+
+  it("prefers a connected server with an explicit value over an untouched first one", () => {
+    const connected = [untouchedId, explicitId];
+    for (const hasExplicit of [
+      hasExplicitSidebarThreadOrder,
+      hasExplicitSidebarHideAutomation,
+      hasExplicitSidebarProjectSortOrder,
+    ]) {
+      expect(pickSharedSidebarConfig(configs, connected, hasExplicit)).toBe(explicit);
+    }
+  });
+
+  it("falls back to the first connected server when none stores the preference", () => {
+    expect(
+      pickSharedSidebarConfig(
+        new Map([[untouchedId, untouched]]),
+        [untouchedId],
+        hasExplicitSidebarHideAutomation,
+      ),
+    ).toBe(untouched);
+  });
+
+  it("uses cached capable configs on cold start and skips servers without the capability", () => {
+    expect(pickSharedSidebarConfig(configs, [], hasExplicitSidebarHideAutomation)).toBe(explicit);
+    expect(
+      pickSharedSidebarConfig(
+        new Map([[legacyId, config({ sidebarHideAutomation: false }, false)]]),
+        [],
+        hasExplicitSidebarHideAutomation,
+      ),
+    ).toBeUndefined();
+  });
+
+  it("requires sidebarProjectGroupingMode rather than sidebarThreadOrder for project grouping sync", () => {
+    const threadOrderOnlyId = EnvironmentId.make("env-thread-order-only");
+    const groupingUntouchedId = EnvironmentId.make("env-grouping-untouched");
+    const groupingExplicitId = EnvironmentId.make("env-grouping-explicit");
+
+    const threadOrderOnly = {
+      settings: { sharedSidebarProjectGroupingMode: "separate" },
+      environment: { capabilities: { sidebarThreadOrder: true } },
+    } as unknown as ServerConfig;
+    const groupingUntouched = {
+      settings: {},
+      environment: {
+        capabilities: { sidebarThreadOrder: true, sidebarProjectGroupingMode: true },
+      },
+    } as unknown as ServerConfig;
+    const groupingExplicit = {
+      settings: { sharedSidebarProjectGroupingMode: "separate" },
+      environment: {
+        capabilities: { sidebarThreadOrder: true, sidebarProjectGroupingMode: true },
+      },
+    } as unknown as ServerConfig;
+
+    expect(hasExplicitSidebarProjectGroupingMode(groupingUntouched)).toBe(false);
+    expect(hasExplicitSidebarProjectGroupingMode(groupingExplicit)).toBe(true);
+    expect(hasExplicitSidebarProjectGroupingMode(undefined)).toBe(false);
+
+    expect(
+      pickSharedSidebarProjectGroupingConfig(new Map([[threadOrderOnlyId, threadOrderOnly]]), [
+        threadOrderOnlyId,
+      ]),
+    ).toBeUndefined();
+
+    const mixedConfigs = new Map<EnvironmentId, ServerConfig>([
+      [threadOrderOnlyId, threadOrderOnly],
+      [groupingUntouchedId, groupingUntouched],
+      [groupingExplicitId, groupingExplicit],
+    ]);
+    expect(
+      pickSharedSidebarProjectGroupingConfig(mixedConfigs, [
+        threadOrderOnlyId,
+        groupingUntouchedId,
+        groupingExplicitId,
+      ]),
+    ).toBe(groupingExplicit);
+  });
 });

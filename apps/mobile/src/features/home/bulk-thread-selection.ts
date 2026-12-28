@@ -1,5 +1,8 @@
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import { threadAttentionUnread } from "@t3tools/client-runtime/state/thread-attention";
+import {
+  isThreadMarkedSettled,
+  threadAttentionUnread,
+} from "@t3tools/client-runtime/state/thread-attention";
 import { canSnooze } from "@t3tools/client-runtime/state/thread-settled";
 import type { BulkThreadAction, BulkThreadResult } from "@t3tools/shared/bulkThreadActions";
 
@@ -41,7 +44,7 @@ export function bulkThreadPrecheck(
       if (!capabilities.readTracking) return { error: "Its server can't track read state." };
       return threadAttentionUnread(thread) ? null : "skipped";
     case "settle":
-      if (thread.settledOverride === "settled") return "skipped";
+      if (isThreadMarkedSettled(thread)) return "skipped";
       if (!capabilities.settlement) return { error: "Its server can't settle threads." };
       if (waitingOnYou) return { error: "The agent is waiting for an answer there." };
       return null;

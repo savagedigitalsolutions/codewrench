@@ -105,6 +105,23 @@ describe("mcpConfigMigrator", () => {
     expect(merged.merged.map((s) => s.id)).toEqual(["existing", "github"]);
   });
 
+  it("keeps who may use an app when its config is pasted again", () => {
+    const app = {
+      id: "records",
+      name: "Records",
+      enabled: true,
+      transport: "stdio",
+      command: "records",
+      source: "manual",
+      providerScopes: ["all"],
+    } as const;
+    const { merged } = mergeExternalMcpServers(
+      [{ ...app, providerScopes: ["director"] }],
+      [{ ...app, command: "records-2" }],
+    );
+    expect(merged).toMatchObject([{ command: "records-2", providerScopes: ["director"] }]);
+  });
+
   it("redacts secret-looking env keys while preserving non-secret values", () => {
     expect(
       redactMcpRecord({

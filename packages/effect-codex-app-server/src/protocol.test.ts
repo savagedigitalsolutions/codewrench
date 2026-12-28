@@ -551,6 +551,83 @@ it.layer(NodeServices.layer)("effect-codex-app-server protocol", (it) => {
     }),
   );
 
+  it.effect.each(["throw", "die", "final line", "termination classifier"] as const)(
+    "fails pending and future requests on input processing defects (%s)",
+    (mode) =>
+      Effect.gen(function* () {
+        const { stdio, input, output } = yield* makeInMemoryStdio();
+        const terminated = yield* Deferred.make<CodexError.CodexAppServerError>();
+        let count = 0;
+        const sensitive = "private notification content";
+        const transport = yield* CodexProtocol.makeCodexAppServerPatchedProtocol({
+          stdio,
+          ...(mode === "termination classifier"
+            ? { terminationError: Effect.die(new Error(sensitive)) }
+            : {}),
+          onNotification: () => {
+            if (mode === "throw") throw new Error(sensitive);
+            return Effect.die(new Error(sensitive));
+          },
+          onTermination: (error) => {
+            count++;
+            return Deferred.succeed(terminated, error).pipe(Effect.asVoid);
+          },
+        });
+        const first = yield* transport.request("thread/read", {}).pipe(Effect.forkScoped);
+        yield* Queue.take(output);
+        const second = yield* transport.request("thread/start", {}).pipe(Effect.forkScoped);
+        yield* Queue.take(output);
+        const notification = encodeJsonl({ method: "item/started", params: { sensitive } });
+        if (mode === "termination classifier") {
+          yield* Queue.end(input);
+        } else if (mode === "final line") {
+          yield* Queue.offer(input, notification.subarray(0, -1));
+          yield* Queue.end(input);
+        } else {
+          yield* Queue.offer(input, notification);
+        }
+
+        const failure = yield* Deferred.await(terminated);
+        assert.instanceOf(failure, CodexError.CodexAppServerTransportError);
+        assert.equal(failure.operation, "read-input-stream");
+        assert.notInclude(failure.message, sensitive);
+        assert.notInclude(String(failure.cause), sensitive);
+        assert.strictEqual(yield* Fiber.join(first).pipe(Effect.asVoid, Effect.flip), failure);
+        assert.strictEqual(yield* Fiber.join(second).pipe(Effect.asVoid, Effect.flip), failure);
+        assert.strictEqual(
+          yield* transport.request("thread/read").pipe(Effect.asVoid, Effect.flip),
+          failure,
+        );
+        assert.strictEqual(
+          yield* transport.notify("initialized").pipe(Effect.asVoid, Effect.flip),
+          failure,
+        );
+        assert.equal(yield* Queue.size(output), 0);
+        assert.equal(count, 1);
+      }),
+  );
+
+  it.effect("does not report normal reader scope interruption as a transport failure", () =>
+    Effect.gen(function* () {
+      const { stdio, input } = yield* makeInMemoryStdio();
+      const started = yield* Deferred.make<void>();
+      const terminated = yield* Deferred.make<void>();
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          yield* CodexProtocol.makeCodexAppServerPatchedProtocol({
+            stdio,
+            onNotification: () =>
+              Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never)),
+            onTermination: () => Deferred.succeed(terminated, undefined).pipe(Effect.asVoid),
+          });
+          yield* Queue.offer(input, encodeJsonl({ method: "item/started" }));
+          yield* Deferred.await(started);
+        }),
+      );
+      assert.isFalse(yield* Deferred.isDone(terminated));
+    }),
+  );
+
   it.effect("rejects outgoing messages after an approval response cannot be encoded", () =>
     Effect.gen(function* () {
       const { stdio: baseStdio, input } = yield* makeInMemoryStdio();

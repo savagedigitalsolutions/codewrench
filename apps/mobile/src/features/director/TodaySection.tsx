@@ -31,13 +31,13 @@ import {
 } from "@t3tools/shared/director2Board";
 import { directorStatus, type StuckEntry } from "@t3tools/shared/directorStatus";
 import { Children, useEffect, useMemo, useState, type ReactNode } from "react";
-import { Alert, Pressable, Text, View } from "react-native";
+import { Pressable, Text, View } from "react-native";
 
 import { GlassSurface } from "../../components/GlassSurface";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 import { EnvironmentTasksSource } from "../tasks/EnvironmentTasksSource";
 import { useEnvironmentTaskReports } from "../tasks/useEnvironmentTasks";
-import { CalmBoardRow } from "./CalmBoardRow";
+import { CalmBoardRow, type DecisionSession } from "./CalmBoardRow";
 import { CalmOtherDecision } from "./CalmOtherDecision";
 import { CalmButton, CalmRow } from "./CalmRow";
 import type { DirectorCommandRunner, useDirectorDeviceState } from "./useDirector";
@@ -83,7 +83,8 @@ export function TodaySection(
     olderAfterDays?: number | undefined;
     focusDecisionKey?: string | null | undefined;
     focusNonce?: number | undefined;
-    focusPendingCompanyReset?: boolean | undefined;
+    session: DecisionSession;
+    retryBoard: () => void;
     onFocusConsumed?: (() => void) | undefined;
   },
 ) {
@@ -201,13 +202,20 @@ export function TodaySection(
   const focusNonce = props.focusNonce;
   const focusedDecideIndex = focusKey ? decisions.findIndex((entry) => entry.key === focusKey) : -1;
   const focusedRunningIndex = focusKey ? running.findIndex((item) => item.id === focusKey) : -1;
+  const focusedDoneIndex = focusKey ? done.findIndex((item) => item.id === focusKey) : -1;
+  const result =
+    focusKey && focusedDoneIndex < 0
+      ? board.items.find(
+          (item) => item.id === focusKey && (item.state === "done" || item.state === "cancelled"),
+        )
+      : undefined;
   const focusedInLater = focusKey
     ? inbox.later.some((item) => item.id === focusKey) ||
       inbox.laterOther.some((entry) => entry.key === focusKey) ||
       later.some((entry) => entry.key === directorNotNowKey(focusKey))
     : false;
   useEffect(() => {
-    if (!focusKey || props.focusPendingCompanyReset) return;
+    if (!focusKey || result || focusedDoneIndex >= 0) return;
     if (focusedDecideIndex >= 0) {
       if (activeFilter !== "all" && !visibleDecisions.some((entry) => entry.key === focusKey)) {
         setActiveFilter("all");
@@ -220,12 +228,10 @@ export function TodaySection(
       props.onFocusConsumed?.();
       return;
     }
-    Alert.alert("Already Resolved", "That decision has already been resolved.");
-    props.onFocusConsumed?.();
   }, [
     focusKey,
-    focusNonce,
-    props.focusPendingCompanyReset,
+    result,
+    focusedDoneIndex,
     focusedDecideIndex,
     focusedRunningIndex,
     focusedInLater,
@@ -249,7 +255,7 @@ export function TodaySection(
     <CalmBoardRow
       key={
         kind === "question"
-          ? JSON.stringify([item.id, item.question, item.questionChoices])
+          ? JSON.stringify([item.id, item.revision, item.question, item.questionChoices])
           : item.id
       }
       {...props}
@@ -272,6 +278,39 @@ export function TodaySection(
         withAgentNames={false}
         onChange={report}
       />
+      {result ? (
+        <CalmBoardRow
+          key={result.id}
+          {...props}
+          item={result}
+          kind="done"
+          events={byItem.get(result.id) ?? []}
+          focusNonce={undefined}
+          onSheetClose={props.onFocusConsumed}
+        />
+      ) : focusKey &&
+        focusedDecideIndex < 0 &&
+        focusedRunningIndex < 0 &&
+        focusedDoneIndex < 0 &&
+        !focusedInLater ? (
+        <View className="gap-1 px-1">
+          <Text accessibilityRole="alert" className="text-base text-foreground">
+            This decision is unavailable. Check your connection and access, then refresh.
+          </Text>
+          <View className="flex-row flex-wrap gap-2">
+            <CalmButton
+              label="Refresh"
+              primary
+              onPress={() => {
+                props.retryBoard();
+                tasksReport?.refresh();
+                source.refresh();
+              }}
+            />
+            <CalmButton label="Dismiss" onPress={() => props.onFocusConsumed?.()} />
+          </View>
+        </View>
+      ) : null}
       <View className="flex-row items-center justify-between gap-2 px-1">
         <View className="min-w-0 flex-1">
           <Text accessibilityRole="header" className="text-3xl font-bold text-foreground">
@@ -507,7 +546,12 @@ export function TodaySection(
           <WorkingTask key={task.key} task={task} {...props} />
         ))}
       </CalmSection>
-      <CalmSection label="Done Today" count={done.length} empty="No jobs have finished today.">
+      <CalmSection
+        forceExpand={focusedDoneIndex >= 5}
+        label="Done Today"
+        count={done.length}
+        empty="No jobs have finished today."
+      >
         {done.map((item) => boardRow(item, "done"))}
       </CalmSection>
     </>

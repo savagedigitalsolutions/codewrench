@@ -1,4 +1,4 @@
-import { expect, it } from "vite-plus/test";
+import { expect, it, vi } from "vite-plus/test";
 import { createVoiceWorkObserver } from "./workUpdates.ts";
 const empty = { messages: [], runs: [], runtimeRequests: [] };
 const reply = {
@@ -51,4 +51,40 @@ it("can speak progress directly without announcing a final reply twice", () => {
   const done = { ...empty, messages: [reply, final], runs: [{ id: "run", status: "completed" }] };
   expect(observe(done)).toEqual([{ text: "Agent run completed. All checks passed.", speak: true }]);
   expect(observe(done)).toEqual([]);
+});
+
+it("does not announce pre-existing pending approvals as a new event", () => {
+  const before = { ...empty, runtimeRequests: [{ id: "existing", status: "pending" }] };
+  const observe = createVoiceWorkObserver(before);
+  expect(observe(before)).toEqual([]);
+  expect(
+    observe({
+      ...before,
+      runtimeRequests: [...before.runtimeRequests, { id: "another", status: "pending" }],
+    }),
+  ).toHaveLength(1);
+});
+
+it("speaks one concise result and confirms an interruption only from a terminal update", () => {
+  const observe = createVoiceWorkObserver(empty, { sessionMode: true });
+  const done = { ...empty, messages: [reply], runs: [{ id: "run", status: "completed" }] };
+  expect(observe(done)).toEqual([{ text: reply.text, speak: true }]);
+  expect(observe(done)).toEqual([]);
+  expect(observe({ ...done, runs: [...done.runs, { id: "next", status: "interrupted" }] })).toEqual(
+    [{ text: "The session stopped.", speak: true }],
+  );
+});
+
+it("ignores unchanged history during unrelated tool events, then delivers new requests and results", () => {
+  const initial = { ...empty, messages: [reply], runs: [{ id: "run", status: "running" }] };
+  const observe = createVoiceWorkObserver(initial, { sessionMode: true });
+  const read = vi.spyOn(initial.messages, Symbol.iterator);
+  expect(observe({ ...initial })).toEqual([]);
+  expect(read).not.toHaveBeenCalled();
+  read.mockRestore();
+  const waiting = { ...initial, runtimeRequests: [{ id: "next", status: "pending" }] };
+  expect(observe(waiting)[0]?.text).toContain("approval");
+  expect(observe({ ...waiting, runs: [{ id: "run", status: "completed" }] })).toEqual([
+    { text: reply.text, speak: true },
+  ]);
 });

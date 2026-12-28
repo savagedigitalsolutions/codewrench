@@ -29,6 +29,6 @@ export function unsupportedHistoryRecovery(input: {
       "The provider rejected an unsupported item in the previous native session's history. " +
       "Continue the request in this fresh session using the conversation summary and the same model. " +
       "Check what is already done before acting; do not repeat completed actions or uncertain submissions. " +
-      "Use CodeWrench's delegate_task for subagents instead of native collaboration tools.",
+      "Use CodeWrench's delegate_task for subagents instead of native collaboration tools, and avoid unsupported inline content such as code-mode audio(...) or input_audio.",
   };
 }

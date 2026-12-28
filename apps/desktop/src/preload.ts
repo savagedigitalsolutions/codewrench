@@ -1,5 +1,6 @@
 import type {
   DesktopBridge,
+  DirectorCallAction,
   DesktopPreviewPointerEvent,
   DesktopPreviewRecordingInputEvent,
   DesktopPreviewRecordingFrame,
@@ -97,6 +98,23 @@ function unwrapEnsureSshEnvironmentResult(result: unknown) {
 }
 
 contextBridge.exposeInMainWorld("desktopBridge", {
+  ...(clientPlatform === "darwin" || clientPlatform === "win32"
+    ? {
+        setDirectorOverlay: (state) =>
+          ipcRenderer.invoke(IpcChannels.DIRECTOR_OVERLAY_CHANNEL, state),
+        onDirectorOverlayAction: (listener) => {
+          const receive = (
+            _event: Electron.IpcRendererEvent,
+            callId: string,
+            action: DirectorCallAction,
+          ) => listener(callId, action);
+          ipcRenderer.on(IpcChannels.DIRECTOR_ACTION_CHANNEL, receive);
+          return () => {
+            ipcRenderer.removeListener(IpcChannels.DIRECTOR_ACTION_CHANNEL, receive);
+          };
+        },
+      }
+    : {}),
   setVoiceOverlay: (state) => ipcRenderer.invoke(IpcChannels.VOICE_OVERLAY_CHANNEL, state),
   getVoiceKeyStatus: () => ipcRenderer.invoke(IpcChannels.VOICE_KEY_STATUS_CHANNEL),
   openKeyboardSettings: () => ipcRenderer.invoke(IpcChannels.VOICE_KEYBOARD_SETTINGS_CHANNEL),
@@ -123,6 +141,18 @@ contextBridge.exposeInMainWorld("desktopBridge", {
       ipcRenderer.removeListener(IpcChannels.DICTATION_MODEL_PROGRESS_CHANNEL, wrappedListener);
     };
   },
+  ...(clientPlatform === "darwin"
+    ? {
+        startNativeCallSpeech: () =>
+          ipcRenderer.invoke(IpcChannels.NATIVE_CALL_SPEECH_START_CHANNEL),
+        appendNativeCallSpeech: (sessionId: string, pcm: Uint8Array) =>
+          ipcRenderer.invoke(IpcChannels.NATIVE_CALL_SPEECH_APPEND_CHANNEL, { sessionId, pcm }),
+        finishNativeCallSpeech: (sessionId: string) =>
+          ipcRenderer.invoke(IpcChannels.NATIVE_CALL_SPEECH_FINISH_CHANNEL, sessionId),
+        cancelNativeCallSpeech: (sessionId: string) =>
+          ipcRenderer.invoke(IpcChannels.NATIVE_CALL_SPEECH_CANCEL_CHANNEL, sessionId),
+      }
+    : {}),
   startNativeDictation: () => ipcRenderer.invoke(IpcChannels.NATIVE_DICTATION_START_CHANNEL),
   stopNativeDictation: () => ipcRenderer.invoke(IpcChannels.NATIVE_DICTATION_STOP_CHANNEL),
   cancelNativeDictation: () => ipcRenderer.invoke(IpcChannels.NATIVE_DICTATION_CANCEL_CHANNEL),
@@ -150,6 +180,32 @@ contextBridge.exposeInMainWorld("desktopBridge", {
             ipcRenderer.on(IpcChannels.HOST_CONTROL_AUDIT_CHANNEL, wrappedListener);
             return () => {
               ipcRenderer.removeListener(IpcChannels.HOST_CONTROL_AUDIT_CHANNEL, wrappedListener);
+            };
+          },
+          getLocalDirectorStatus: () =>
+            ipcRenderer.invoke(IpcChannels.HOST_CONTROL_LOCAL_STATUS_CHANNEL),
+          openLocalDirectorPermission: (kind) =>
+            ipcRenderer.invoke(IpcChannels.HOST_CONTROL_LOCAL_OPEN_PERMISSION_CHANNEL, kind),
+          startLocalDirector: () =>
+            ipcRenderer.invoke(IpcChannels.HOST_CONTROL_LOCAL_START_CHANNEL),
+          revokeLocalDirectorTrust: () =>
+            ipcRenderer.invoke(IpcChannels.HOST_CONTROL_LOCAL_REVOKE_CHANNEL),
+          getComputerTrust: (input) =>
+            ipcRenderer.invoke(IpcChannels.HOST_CONTROL_TRUST_STATUS_CHANNEL, input),
+          requestComputerTrust: (input) =>
+            ipcRenderer.invoke(IpcChannels.HOST_CONTROL_TRUST_REQUEST_CHANNEL, input),
+          offerComputerTrust: (input) =>
+            ipcRenderer.invoke(IpcChannels.HOST_CONTROL_TRUST_OFFER_CHANNEL, input),
+          revokeComputerTrust: (input) =>
+            ipcRenderer.invoke(IpcChannels.HOST_CONTROL_TRUST_REVOKE_CHANNEL, input),
+          onComputerTrustChanged: (listener) => {
+            const wrappedListener = () => listener();
+            ipcRenderer.on(IpcChannels.HOST_CONTROL_TRUST_CHANGED_CHANNEL, wrappedListener);
+            return () => {
+              ipcRenderer.removeListener(
+                IpcChannels.HOST_CONTROL_TRUST_CHANGED_CHANNEL,
+                wrappedListener,
+              );
             };
           },
         },
@@ -291,6 +347,8 @@ contextBridge.exposeInMainWorld("desktopBridge", {
     ipcRenderer.invoke(IpcChannels.REVEAL_LOCAL_PATH_CHANNEL, path),
   probeRemoteEditors: () => ipcRenderer.invoke(IpcChannels.PROBE_REMOTE_EDITORS_CHANNEL, undefined),
   pasteAsText: () => ipcRenderer.invoke(IpcChannels.PASTE_AS_TEXT_CHANNEL, undefined),
+  readClipboard: () => ipcRenderer.invoke(IpcChannels.READ_CLIPBOARD_CHANNEL, undefined),
+  writeClipboard: (input) => ipcRenderer.invoke(IpcChannels.WRITE_CLIPBOARD_CHANNEL, input),
   onMenuAction: (listener) => {
     const wrappedListener = (_event: Electron.IpcRendererEvent, action: unknown) => {
       if (typeof action !== "string") return;

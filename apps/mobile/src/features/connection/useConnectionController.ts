@@ -15,12 +15,19 @@ import { environmentCatalog } from "../../connection/catalog";
 import {
   connectPairingUrl as connectPairingUrlAtom,
   getAccessServiceToken as getAccessServiceTokenAtom,
+  pairAgainConnection,
   updateAccessServiceToken as updateAccessServiceTokenAtom,
   updateBearerConnection,
 } from "../../connection/onboarding";
 import { useWorkspaceEnvironments } from "../../state/workspace";
 import { relayEnvironmentDiscovery } from "../../state/relay";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { useAccountSession } from "../cloud/AccountSessionProvider";
+import {
+  clearCloudEnvironmentDismissal,
+  markCloudEnvironmentDismissed,
+} from "../cloud/cloudEnvironmentDismissals";
+import { leaveRings } from "../voice/directorRing";
 import { relayManagedEnvironmentIds } from "./environmentSections";
 
 export interface RelayEnvironmentView {
@@ -32,11 +39,14 @@ export interface RelayEnvironmentView {
 }
 
 export function useConnectionController() {
+  const account = useAccountSession();
+  const signedInUserId = account.isSignedIn ? (account.identity?.userId ?? null) : null;
   const connectedEnvironments = useWorkspaceEnvironments();
   const discovery = useAtomValue(relayEnvironmentDiscovery.stateValueAtom);
   const connectPairingUrlMutation = useAtomCommand(connectPairingUrlAtom, {
     reportFailure: false,
   });
+  const pairAgain = useAtomCommand(pairAgainConnection, { reportFailure: false });
   const updateBearer = useAtomCommand(updateBearerConnection, { reportFailure: false });
   const getAccessToken = useAtomCommand(getAccessServiceTokenAtom, { reportFailure: false });
   const saveAccessToken = useAtomCommand(updateAccessServiceTokenAtom, { reportFailure: false });
@@ -83,20 +93,36 @@ export function useConnectionController() {
     [connectPairingUrlMutation],
   );
   const connectRelayEnvironment = useCallback(
-    (environment: RelayClientEnvironmentRecord) =>
-      registerEnvironment(
+    async (environment: RelayClientEnvironmentRecord) => {
+      if (signedInUserId !== null) {
+        await clearCloudEnvironmentDismissal(signedInUserId, environment.environmentId).catch(
+          () => undefined,
+        );
+      }
+      return registerEnvironment(
         new RelayConnectionRegistration({
           target: new RelayConnectionTarget({
             environmentId: environment.environmentId,
             label: environment.label,
           }),
         }),
-      ),
-    [registerEnvironment],
+      );
+    },
+    [registerEnvironment, signedInUserId],
   );
   const removeEnvironment = useCallback(
-    (environmentId: EnvironmentId) => removeEnvironmentMutation(environmentId),
-    [removeEnvironmentMutation],
+    async (environmentId: EnvironmentId) => {
+      if (signedInUserId !== null && registeredIds.has(environmentId)) {
+        await markCloudEnvironmentDismissed(signedInUserId, environmentId).catch(() => undefined);
+      }
+      const removalOver = await leaveRings([environmentId]);
+      try {
+        return await removeEnvironmentMutation(environmentId);
+      } finally {
+        removalOver();
+      }
+    },
+    [registeredIds, removeEnvironmentMutation, signedInUserId],
   );
   const retryEnvironment = useCallback(
     (environmentId: EnvironmentId) => retryEnvironmentMutation(environmentId),
@@ -119,6 +145,14 @@ export function useConnectionController() {
       }),
     [updateBearer],
   );
+  const pairAgainEnvironment = useCallback(
+    (environmentId: EnvironmentId, pairingCode: string) =>
+      pairAgain({
+        environmentId,
+        pairingCode,
+      }),
+    [pairAgain],
+  );
 
   return {
     connectedEnvironments,
@@ -134,6 +168,7 @@ export function useConnectionController() {
     getAccessServiceToken: getAccessToken,
     updateAccessServiceToken: saveAccessToken,
     connectRelayEnvironment,
+    pairAgainEnvironment,
     removeEnvironment,
     retryEnvironment,
     setEnvironmentEnabled,

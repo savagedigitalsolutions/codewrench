@@ -3,15 +3,9 @@ import { directorNeeds, type DirectorNeed } from "@t3tools/shared/director2Board
 import { useMemo } from "react";
 
 import { useNowMinute } from "../../../hooks/useNowMinute";
-import {
-  useConnectedEnvironmentIds,
-  useEnvironments,
-  usePrimaryEnvironmentId,
-} from "../../../state/environments";
 import { useAgentApprovals } from "../AgentApprovalCards";
 import { useNotNow } from "../useNotNow";
-import { useWorkbenchPreferences } from "../workbenchPreferences";
-import { useDirector2Settings, useDirectorBoard } from "./useDirector2";
+import { useDirectorBoard, useDirectorEnvironment } from "./useDirector2";
 import { useSuggestionsAside } from "./useSuggestionsAside";
 import { useVoiceAsksDone } from "./useVoiceAsksDone";
 
@@ -32,17 +26,7 @@ export function useDirectorInbox(): {
   /** Conversations of the Director's items, so their entries can open beside the board. */
   readonly itemThreadIds: ReadonlySet<string>;
 } {
-  const agentEnvironmentId = useWorkbenchPreferences((state) => state.agentEnvironmentId);
-  const primaryEnvironmentId = usePrimaryEnvironmentId();
-  const { environments } = useEnvironments();
-  const environmentId = (
-    environments.some((environment) => environment.environmentId === agentEnvironmentId)
-      ? agentEnvironmentId
-      : primaryEnvironmentId
-  ) as EnvironmentId | null;
-  const connected = useConnectedEnvironmentIds().some((id) => id === environmentId);
-  const director2 = useDirector2Settings(environmentId);
-  const directorOn = director2.supported && director2.value.enabled;
+  const { environmentId, connected, directorOn } = useDirectorEnvironment();
   const board = useDirectorBoard(connected ? environmentId : null, directorOn).data;
   const { approvals } = useAgentApprovals(environmentId, connected);
   const { aside } = useSuggestionsAside(environmentId);

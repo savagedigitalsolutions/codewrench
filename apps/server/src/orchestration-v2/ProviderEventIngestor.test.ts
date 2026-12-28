@@ -1,4 +1,5 @@
 import * as ProviderQuotaStore from "../provider/ProviderQuotaStore.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as KeyValueStore from "effect/unstable/persistence/KeyValueStore";
 import type { ServerProvider } from "@t3tools/contracts";
 import { assert, it } from "@effect/vitest";
@@ -1692,5 +1693,173 @@ it.effect(
       // @effect-diagnostics-next-line multipleEffectProvide:off - mirrors the adjacent quota test.
       Effect.provide(TestLayer),
       Effect.provide(ProviderQuotaStore.layer.pipe(Layer.provide(KeyValueStore.layerMemory))),
+    ),
+);
+
+it.effect(
+  "bounds unknown-reset usage_limit holds for custom-endpoint local instances while keeping SaaS accounts held",
+  () =>
+    Effect.gen(function* () {
+      const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+      const allocator = yield* IdAllocator.IdAllocatorV2;
+      const store = yield* ProviderQuotaStore.ProviderQuotaStore;
+      const claudeDriver = ProviderDriverKind.make("claudeAgent");
+
+      const localId = ProviderInstanceId.make("local");
+      const localThreadId = ThreadId.make("thread:ingestor:local-quota-bound");
+      const localSessionId = yield* allocator.allocate.providerSession({
+        threadId: localThreadId,
+        providerInstanceId: localId,
+      });
+      const localProvider = {
+        instanceId: localId,
+        driver: claudeDriver,
+        models: [{ slug: "local-qwen", name: "Local Qwen", isCustom: true }],
+        usageLimits: {
+          checkedAt: "1970-01-01T00:00:00.000Z",
+          windows: [],
+          unavailable: { reason: "probeFailed" as const },
+        },
+      } as unknown as ServerProvider;
+
+      // A transient router cooldown classified as provider_error does not lock quota at all.
+      yield* ingestor.normalize({
+        providerSessionId: localSessionId,
+        providerInstanceId: localId,
+        threadId: localThreadId,
+        event: {
+          type: "turn.terminal",
+          driver: claudeDriver,
+          providerThreadId: allocator.derive.providerThread({
+            driver: claudeDriver,
+            nativeThreadId: "local-router-cooldown-thread",
+          }),
+          providerTurnId: allocator.derive.providerTurn({
+            driver: claudeDriver,
+            nativeTurnId: "local-router-cooldown-turn",
+          }),
+          runOrdinal: 1,
+          failureItemOrdinal: 1,
+          status: "failed",
+          threadDisposition: "reusable",
+          failure: makeProviderFailure({
+            class: "provider_error",
+            message:
+              "No deployments available for selected model, Try again in 60 seconds. All deployments for selected model are in cooldown.",
+            retryable: true,
+            resetAt: "1970-01-01T00:01:00.000Z",
+          }),
+        },
+      });
+      assert.isFalse((yield* store.inspect(localProvider)).blocked);
+
+      // Even when a usage_limit with resetAt=null reaches the ingestor for a custom-endpoint
+      // instance without usage telemetry, the hold is bounded and self-recovers after TTL.
+      yield* ingestor.normalize({
+        providerSessionId: localSessionId,
+        providerInstanceId: localId,
+        threadId: localThreadId,
+        event: {
+          type: "turn.terminal",
+          driver: claudeDriver,
+          providerThreadId: allocator.derive.providerThread({
+            driver: claudeDriver,
+            nativeThreadId: "local-unknown-reset-thread",
+          }),
+          providerTurnId: allocator.derive.providerTurn({
+            driver: claudeDriver,
+            nativeTurnId: "local-unknown-reset-turn",
+          }),
+          runOrdinal: 2,
+          failureItemOrdinal: 1,
+          status: "failed",
+          threadDisposition: "reusable",
+          failure: makeProviderFailure({
+            class: "usage_limit",
+            message: "HTTP 429 Too Many Requests",
+            resetAt: null,
+          }),
+        },
+      });
+
+      const saasId = ProviderInstanceId.make("claude");
+      const saasThreadId = ThreadId.make("thread:ingestor:saas-quota-hold");
+      const saasSessionId = yield* allocator.allocate.providerSession({
+        threadId: saasThreadId,
+        providerInstanceId: saasId,
+      });
+      const saasProvider = {
+        instanceId: saasId,
+        driver: claudeDriver,
+        models: [{ slug: "claude-sonnet-4-6", name: "Sonnet 4.6", isCustom: false }],
+      } as unknown as ServerProvider;
+
+      yield* ingestor.normalize({
+        providerSessionId: saasSessionId,
+        providerInstanceId: saasId,
+        threadId: saasThreadId,
+        event: {
+          type: "turn.terminal",
+          driver: claudeDriver,
+          providerThreadId: allocator.derive.providerThread({
+            driver: claudeDriver,
+            nativeThreadId: "saas-unknown-reset-thread",
+          }),
+          providerTurnId: allocator.derive.providerTurn({
+            driver: claudeDriver,
+            nativeTurnId: "saas-unknown-reset-turn",
+          }),
+          runOrdinal: 1,
+          failureItemOrdinal: 1,
+          status: "failed",
+          threadDisposition: "reusable",
+          failure: makeProviderFailure({
+            class: "usage_limit",
+            message: "Claude usage limit reached.",
+            resetAt: null,
+          }),
+        },
+      });
+
+      const localBefore = yield* store.inspect(localProvider);
+      assert.isTrue(localBefore.blocked);
+      assert.isNotNull(localBefore.resetAt);
+
+      yield* TestClock.adjust(`${ProviderQuotaStore.CUSTOM_ENDPOINT_UNKNOWN_RESET_TTL_MS} millis`);
+      assert.deepEqual(yield* store.inspect(localProvider), { blocked: false, resetAt: null });
+
+      const saasAfter = yield* store.inspect(saasProvider);
+      assert.isTrue(saasAfter.blocked);
+      assert.isNull(saasAfter.resetAt);
+    }).pipe(
+      // @effect-diagnostics-next-line multipleEffectProvide:off - mirrors adjacent quota tests.
+      Effect.provide(TestLayer),
+      Effect.provide(
+        ProviderQuotaStore.layer.pipe(
+          Layer.provide(KeyValueStore.layerMemory),
+          Layer.provide(
+            ServerSettings.layerTest({
+              providerInstances: {
+                [ProviderInstanceId.make("local")]: {
+                  driver: ProviderDriverKind.make("claudeAgent"),
+                  displayName: "Local LiteLLM",
+                  environment: [
+                    {
+                      name: "ANTHROPIC_BASE_URL",
+                      value: "http://127.0.0.1:4017",
+                      sensitive: false,
+                    },
+                  ],
+                },
+                [ProviderInstanceId.make("claude")]: {
+                  driver: ProviderDriverKind.make("claudeAgent"),
+                  displayName: "Claude SaaS",
+                  environment: [],
+                },
+              },
+            }),
+          ),
+        ),
+      ),
     ),
 );

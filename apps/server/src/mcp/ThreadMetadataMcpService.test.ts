@@ -1,6 +1,7 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { expect, it } from "@effect/vitest";
-import { EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
@@ -131,4 +132,103 @@ it.effect(
         message: "This agent's Other Conversations access is switched off.",
       });
     }).pipe(Effect.provide(serviceLayer(() => Effect.succeed(null)))),
+);
+
+it.effect("gates move_project to another project behind enableAgentCrossProjectAccess", () =>
+  Effect.gen(function* () {
+    const sourceProjectId = ProjectId.make("project:source");
+    const targetProjectId = ProjectId.make("project:target");
+    const now = DateTime.makeUnsafe("2026-03-24T00:00:00.000Z");
+    const fakeThread = {
+      id: threadId,
+      projectId: sourceProjectId,
+      title: "Movable",
+      modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+      runtimeMode: "full-access" as const,
+      interactionMode: "default" as const,
+      branch: null,
+      worktreePath: null,
+      linkedPullRequest: null,
+      pullRequests: [],
+      createdAt: now,
+      updatedAt: now,
+      archivedAt: null,
+      deletedAt: null,
+      settledAt: null,
+      unsettledAt: null,
+      snoozedUntil: null,
+      snoozedAt: null,
+      pinnedAt: null,
+      pinOrderKey: null,
+      activeOrderKey: null,
+      autoSettleDisabledAt: null,
+      lastVisitedAt: null,
+      manualUnreadAt: null,
+      titleRegeneration: null,
+      titleNeedsRefinement: false,
+      createdBy: "user" as const,
+      creationSource: "web" as const,
+      limitRecovery: null,
+    };
+    const makeLayer = (enableAgentCrossProjectAccess: boolean, dispatched: Array<unknown>) =>
+      ThreadMetadataMcp.layer.pipe(
+        Layer.provide(McpSessionRegistryTestkit.layer),
+        Layer.provide(
+          ServerSettings.layerTest({ enableAgentCrossProjectAccess }).pipe(Layer.orDie),
+        ),
+        Layer.provide(
+          Layer.merge(
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              getThreadShell: () => Effect.succeed(fakeThread as never),
+              getThreadRecords: () => Effect.succeed({ thread: fakeThread } as never),
+              dispatch: (command) => {
+                dispatched.push(command);
+                return Effect.succeed({
+                  sequence: 42,
+                  storedEvents: [
+                    {
+                      sequence: 42,
+                      event: {
+                        type: "thread.metadata-updated",
+                        payload: { ...fakeThread, projectId: targetProjectId },
+                      },
+                    },
+                  ],
+                } as never);
+              },
+            } satisfies Partial<ThreadManagement.ThreadManagementService["Service"]>),
+            NodeCrypto.layer,
+          ),
+        ),
+      );
+
+    const deniedDispatched: Array<unknown> = [];
+    const denied = yield* Effect.gen(function* () {
+      const service = yield* ThreadMetadataMcp.ThreadMetadataMcpService;
+      return yield* service.update(scope, {
+        action: "move_project",
+        projectId: targetProjectId,
+      });
+    }).pipe(Effect.provide(makeLayer(false, deniedDispatched)), Effect.flip);
+    expect(denied.code).toBe("capability_denied");
+    expect(deniedDispatched).toHaveLength(0);
+
+    const allowedDispatched: Array<unknown> = [];
+    const moved = yield* Effect.gen(function* () {
+      const service = yield* ThreadMetadataMcp.ThreadMetadataMcpService;
+      return yield* service.update(scope, {
+        action: "move_project",
+        projectId: targetProjectId,
+        clientRequestId: "move-1",
+      });
+    }).pipe(Effect.provide(makeLayer(true, allowedDispatched)));
+    expect(moved.projectId).toBe(targetProjectId);
+    expect(moved.action).toBe("move_project");
+    expect(allowedDispatched).toHaveLength(1);
+    expect(allowedDispatched[0]).toMatchObject({
+      type: "thread.metadata.update",
+      threadId,
+      projectId: targetProjectId,
+    });
+  }),
 );

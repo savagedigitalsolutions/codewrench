@@ -27,6 +27,8 @@ const oneLine = (text: string): string => {
   return flat.length > BODY_MAX_LENGTH ? `${flat.slice(0, BODY_MAX_LENGTH - 1)}…` : flat;
 };
 
+const EXTERNAL_KEY_PREFIX = "externalInbox:";
+
 /** What the Director is asking right now, oldest first. */
 export function directorAsks(
   board: Pick<DirectorBoard, "items"> & Partial<Pick<DirectorBoard, "waitingOnYou">>,
@@ -60,12 +62,19 @@ export function directorAsks(
  * was ever saved: the first look only takes note, so turning this on does not alert for every
  * question already open. After that an ask is sent once, when its key first appears. An answered
  * ask drops out of `seen`, so the same question asked again later is sent again.
+ *
+ * `externalKnown` is false while Team Inbox's questions have not been read yet, as after every restart:
+ * their keys are then kept, or the next read would alert again for each question still open.
  */
 export function diffDirectorAsks(
   previous: ReadonlyArray<string> | null,
   current: ReadonlyArray<DirectorAsk>,
+  externalKnown = true,
 ): { readonly send: ReadonlyArray<DirectorAsk>; readonly seen: ReadonlyArray<string> } {
-  const seen = [...new Set(current.map((ask) => ask.key))];
+  const kept = externalKnown
+    ? []
+    : (previous ?? []).filter((key) => key.startsWith(EXTERNAL_KEY_PREFIX));
+  const seen = [...new Set([...current.map((ask) => ask.key), ...kept])];
   if (previous === null) return { send: [], seen };
   const known = new Set(previous);
   const sent = new Set<string>();

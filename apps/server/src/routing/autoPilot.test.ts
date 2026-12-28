@@ -8,6 +8,7 @@ import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 import {
   accountSettings,
+  collectAdmitFailoverCandidates,
   detectBilling,
   isStruggling,
   pickAccount,
@@ -997,7 +998,7 @@ describe("Auto-Pilot tier preservation, tie-breaking, and unmetered subscription
   });
 
   it("starts a held item's named fallback on an unmetered healthy subscription (2026-11-28 board holds)", () => {
-    // The pool at 10:02 on 2026-11-28 for item_a95cd57d: Antigravity CS held for Gemini, both
+    // The pool at 10:02 on 2026-11-28 for item_8ab46b79: Antigravity CS held for Gemini, both
     // Antigravity readings stale, Codex a ChatGPT-managed plan with no usage meter.
     const stale = (instanceId: string) => ({
       ...antigravity(instanceId),
@@ -1115,5 +1116,290 @@ describe("Auto-Pilot tier preservation, tie-breaking, and unmetered subscription
         dailyCapUsd: 5,
       })?.selection,
     ).toEqual({ instanceId: "antigravity_rm", model: "gemini-3.8-flash" });
+  });
+
+  it("fails over a held free local account to its explicit subscription fallback via overflow", () => {
+    const localAccount: PoolAccount = {
+      provider: provider("local", "claudeAgent", [{ slug: "qwen4-35b-a3b" }]),
+      settings: { billing: "free", billingSet: false, use: false },
+      reason: "quota_reserved",
+      remainingPercent: 0,
+      pace: null,
+      ladder: { basic: "qwen4-35b-a3b" },
+      rateOf: () => null,
+      checked: () => false,
+    };
+    const alphaAhead: PoolAccount = {
+      provider: provider("antigravity_antigravity_alpha", "antigravity", [
+        { slug: "gemini-4-neon" },
+      ]),
+      settings: { billing: "subscription", billingSet: false, use: true },
+      reason: "available",
+      remainingPercent: 25,
+      // aheadBy = 75 - 10 = 65 (>= 10), so hasRoom is false, yet available when held.
+      pace: { usedPercent: 75, elapsedPercent: 10 },
+      ladder: { advanced: "gemini-4-neon" },
+      rateOf: () => null,
+      checked: () => false,
+    };
+    const current = { instanceId: "local", model: "qwen4-35b-a3b" } as never;
+    const fallback = {
+      instanceId: "antigravity_antigravity_alpha",
+      model: "gemini-4-neon",
+    } as never;
+
+    // When held, a free primary delegates directly to overflow(..., true) and uses its explicit fallback.
+    expect(
+      roomierAccount({
+        accounts: [localAccount, alphaAhead],
+        current,
+        fallback,
+        held: true,
+      })?.selection,
+    ).toEqual(fallback);
+
+    // When NOT held, a free primary stays on local and does not overflow.
+    expect(
+      roomierAccount({
+        accounts: [localAccount, alphaAhead],
+        current,
+        fallback,
+        held: false,
+      }),
+    ).toBeNull();
+
+    // Paid, disabled, or model-limited fallbacks are still rejected even when held.
+    expect(
+      roomierAccount({
+        accounts: [localAccount, paid()],
+        current,
+        fallback: { instanceId: "openrouter", model: DEEPSEEK } as never,
+        held: true,
+      }),
+    ).toBeNull();
+    expect(
+      roomierAccount({
+        accounts: [localAccount, { ...alphaAhead, limited: (slug) => slug === "gemini-4-neon" }],
+        current,
+        fallback,
+        held: true,
+      }),
+    ).toBeNull();
+    expect(
+      roomierAccount({
+        accounts: [
+          localAccount,
+          { ...alphaAhead, settings: { billing: "subscription", billingSet: false, use: false } },
+        ],
+        current,
+        fallback,
+        held: true,
+      }),
+    ).toBeNull();
+  });
+
+  it("relaxes weekly pace in roomierAccount and overflow when held while preserving strict pace when unheld", () => {
+    const ag = (instanceId: string, over: Partial<PoolAccount> = {}): PoolAccount => ({
+      provider: provider(instanceId, "antigravity", [{ slug: "gemini-4-neon" }]),
+      settings: { billing: "subscription", billingSet: false, use: true },
+      reason: "available",
+      remainingPercent: 80,
+      pace: { usedPercent: 20, elapsedPercent: 50 },
+      ladder: { advanced: "gemini-4-neon" },
+      rateOf: () => null,
+      checked: () => false,
+      ...over,
+    });
+    const current = {
+      instanceId: "antigravity_antigravity_rm_2",
+      model: "gemini-4-neon",
+    } as never;
+    const heldPrimary = ag("antigravity_antigravity_rm_2", {
+      reason: "quota_reserved",
+      remainingPercent: 0,
+      limited: (slug) => slug === "gemini-4-neon",
+    });
+    const aheadSibling = ag("antigravity_antigravity_rm", {
+      remainingPercent: 30,
+      pace: { usedPercent: 70, elapsedPercent: 10 },
+    });
+    const roomySibling = ag("antigravity_antigravity_alpha", {
+      remainingPercent: 90,
+      pace: { usedPercent: 10, elapsedPercent: 50 },
+    });
+    const unmeteredSibling = ag("antigravity_unmetered", {
+      provider: {
+        ...provider("antigravity_unmetered", "antigravity", [{ slug: "gemini-4-neon" }]),
+        usageLimits: {
+          fetchedAt: "2026-12-13T00:00:00.000Z",
+          windows: [],
+          unavailable: { reason: "unsupported", message: "unsupported" },
+        },
+      } as never,
+      reason: "quota_unknown",
+      remainingPercent: null,
+      pace: null,
+    });
+
+    // Held primary prefers a same-driver sibling with room over one running ahead of pace.
+    expect(
+      roomierAccount({
+        accounts: [heldPrimary, aheadSibling, roomySibling],
+        current,
+        held: true,
+      })?.selection.instanceId,
+    ).toBe("antigravity_antigravity_alpha");
+
+    // When only an ahead-of-pace available sibling exists, held failover picks it instead of deadlocking.
+    expect(
+      roomierAccount({
+        accounts: [heldPrimary, aheadSibling],
+        current,
+        held: true,
+      })?.selection.instanceId,
+    ).toBe("antigravity_antigravity_rm");
+
+    // When no available sibling exists, held failover picks an unmetered healthy sibling.
+    expect(
+      roomierAccount({
+        accounts: [heldPrimary, unmeteredSibling],
+        current,
+        held: true,
+      })?.selection.instanceId,
+    ).toBe("antigravity_unmetered");
+
+    // When NOT held, proactive balancing still requires hasRoom (does not move to ahead-of-pace sibling).
+    const unheldPrimary = ag("antigravity_antigravity_rm_2", {
+      remainingPercent: 40,
+      pace: { usedPercent: 60, elapsedPercent: 50 },
+    });
+    expect(
+      roomierAccount({
+        accounts: [unheldPrimary, aheadSibling],
+        current,
+        held: false,
+      }),
+    ).toBeNull();
+
+    // When all same-driver siblings are limited and held === true, overflow accepts an ahead-of-pace subscription fallback.
+    const codexAhead: PoolAccount = {
+      provider: provider("codex", "codex", [{ slug: "gpt-6.2-astra" }]),
+      settings: { billing: "subscription", billingSet: false, use: true },
+      reason: "available",
+      remainingPercent: 20,
+      pace: { usedPercent: 80, elapsedPercent: 10 },
+      ladder: { advanced: "gpt-6.2-astra" },
+      rateOf: () => null,
+      checked: () => false,
+    };
+    const fallback = { instanceId: "codex", model: "gpt-6.2-astra" } as never;
+    expect(
+      roomierAccount({
+        accounts: [heldPrimary, codexAhead],
+        current,
+        fallback,
+        held: true,
+      })?.selection,
+    ).toEqual(fallback);
+
+    // When NOT held, overflow still requires hasRoom/unmetered on the fallback.
+    expect(
+      roomierAccount({
+        accounts: [
+          ag("antigravity_antigravity_rm_2", {
+            remainingPercent: 30,
+            pace: { usedPercent: 70, elapsedPercent: 10 },
+          }),
+          codexAhead,
+        ],
+        current,
+        fallback,
+        held: false,
+      }),
+    ).toBeNull();
+  });
+
+  it("collects admitted failover candidates with same-driver preference, subscription safety, and lane isolation", () => {
+    const providers = [
+      provider("antigravity_rm_2", "antigravity", [{ slug: "gemini-4-neon" }]),
+      provider("antigravity_rm", "antigravity", [{ slug: "gemini-4-neon" }]),
+      provider("antigravity_alpha", "antigravity", [{ slug: "gemini-4-neon" }]),
+      {
+        ...provider("antigravity_off", "antigravity", [{ slug: "gemini-4-neon" }]),
+        enabled: false,
+      },
+      {
+        ...provider("antigravity_err", "antigravity", [{ slug: "gemini-4-neon" }]),
+        status: "error" as const,
+      },
+      provider("codex", "codex", [{ slug: "gpt-6.2-astra" }]),
+      provider("openrouter", "claudeAgent", [{ slug: "claude-opus" }]),
+    ];
+
+    // Prefers same-driver same-model explicit fallback first, then remaining ready same-driver siblings.
+    expect(
+      collectAdmitFailoverCandidates({
+        providers,
+        primary: { instanceId: "antigravity_rm_2", model: "gemini-4-neon" } as never,
+        fallback: { instanceId: "antigravity_alpha", model: "gemini-4-neon" } as never,
+      }).map((c) => `${c.instanceId}/${c.model}`),
+    ).toEqual(["antigravity_alpha/gemini-4-neon", "antigravity_rm/gemini-4-neon"]);
+
+    // Cross-driver explicit fallback comes after same-driver siblings and skips paid / disabled / unready / disallowed accounts.
+    expect(
+      collectAdmitFailoverCandidates({
+        providers,
+        primary: { instanceId: "antigravity_rm_2", model: "gemini-4-neon" } as never,
+        fallback: { instanceId: "codex", model: "gpt-6.2-astra" } as never,
+        autoPilotAccounts: {
+          antigravity_alpha: { use: false },
+        },
+      }).map((c) => `${c.instanceId}/${c.model}`),
+    ).toEqual(["antigravity_rm/gemini-4-neon", "codex/gpt-6.2-astra"]);
+
+    // allowInstance enforces Claude-only lane isolation.
+    expect(
+      collectAdmitFailoverCandidates({
+        providers: [
+          provider("claudeAgent", "claudeAgent", [{ slug: "claude-opus" }]),
+          provider("claude-2", "claudeAgent", [{ slug: "claude-opus" }]),
+          provider("codex", "codex", [{ slug: "gpt-6.2-astra" }]),
+        ],
+        primary: { instanceId: "claudeAgent", model: "claude-opus" } as never,
+        fallback: { instanceId: "codex", model: "gpt-6.2-astra" } as never,
+        allowInstance: (id) => id === "local" || id === "claudeAgent" || id === "claude-2",
+      }).map((c) => `${c.instanceId}/${c.model}`),
+    ).toEqual(["claude-2/claude-opus"]);
+
+    // allowOptedOutFallback permits an explicit guide fallback with use=false while still
+    // skipping unsolicited use=false siblings, paid overrides, and disabled providerInstances.
+    expect(
+      collectAdmitFailoverCandidates({
+        providers,
+        primary: { instanceId: "antigravity_rm_2", model: "gemini-4-neon" } as never,
+        fallback: { instanceId: "codex", model: "gpt-6.2-astra" } as never,
+        autoPilotAccounts: {
+          antigravity_alpha: { use: false },
+          codex: { use: false },
+        },
+        allowOptedOutFallback: true,
+      }).map((c) => `${c.instanceId}/${c.model}`),
+    ).toEqual(["antigravity_rm/gemini-4-neon", "codex/gpt-6.2-astra"]);
+
+    expect(
+      collectAdmitFailoverCandidates({
+        providers,
+        primary: { instanceId: "antigravity_rm_2", model: "gemini-4-neon" } as never,
+        fallback: { instanceId: "codex", model: "gpt-6.2-astra" } as never,
+        providerInstances: {
+          codex: { driver: "codex" as never, enabled: false },
+        },
+        autoPilotAccounts: {
+          antigravity_alpha: { use: false },
+          codex: { use: false },
+        },
+        allowOptedOutFallback: true,
+      }).map((c) => `${c.instanceId}/${c.model}`),
+    ).toEqual(["antigravity_rm/gemini-4-neon"]);
   });
 });

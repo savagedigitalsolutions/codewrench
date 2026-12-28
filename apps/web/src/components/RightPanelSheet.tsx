@@ -1,3 +1,4 @@
+import { useBlocker } from "@tanstack/react-router";
 import { type ReactNode } from "react";
 
 import { Sheet, SheetPopup } from "./ui/sheet";
@@ -8,6 +9,16 @@ export function RightPanelSheet(props: {
   open: boolean;
   onClose: () => void;
 }) {
+  // The sheet covers the task, so Back closes it first instead of leaving the task underneath.
+  useBlocker({
+    disabled: !props.open,
+    enableBeforeUnload: false,
+    shouldBlockFn: ({ action }) => {
+      if (action !== "BACK") return false;
+      props.onClose();
+      return true;
+    },
+  });
   return (
     <Sheet
       open={props.open}

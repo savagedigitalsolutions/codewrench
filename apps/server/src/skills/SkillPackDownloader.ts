@@ -5,6 +5,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import { ProcessRunner } from "../processRunner.ts";
+import { withDisabledGitAutoMaintenanceEnv } from "../vcs/gitProcessEnv.ts";
 import { repositorySlug, type SkillPackSource } from "./skillPacks.ts";
 
 /** Puts the files of one pinned source (its skills folder and license) into an empty directory. */
@@ -47,7 +48,7 @@ const make = Effect.gen(function* () {
           maxOutputBytes: 1024 * 1024,
           outputMode: "truncate",
           // Added to the host environment: a missing credential fails at once instead of prompting.
-          env: { GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "echo" },
+          env: withDisabledGitAutoMaintenanceEnv({ GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "echo" }),
         })
         .pipe(
           Effect.mapError(

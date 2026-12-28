@@ -33,6 +33,7 @@ import { assert, describe, it } from "@effect/vitest";
 import { HostProcessEnvironment, HostProcessPlatform } from "@t3tools/shared/hostProcess";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import * as CodexClient from "effect-codex-app-server/client";
+import * as CodexErrors from "effect-codex-app-server/errors";
 import * as CodexReplay from "effect-codex-app-server/replay";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
@@ -60,6 +61,7 @@ import * as EffectWorker from "../EffectWorker.ts";
 import * as Orchestrator from "../Orchestrator.ts";
 import { makeOrchestratorV2ReplayLayerWithRegistry } from "../testkit/ProviderReplayHarness.ts";
 import {
+  ProviderAdapterEnsureThreadError,
   ProviderAdapterForkThreadError,
   ProviderAdapterOpenSessionError,
   ProviderAdapterRollbackThreadError,
@@ -608,8 +610,33 @@ describe("CodexAdapterV2 runtime policy", () => {
           options: [{ id: "serviceTier", value: "priority" }],
         },
         omitServiceTier: true,
+        hasT3Mcp: true,
       });
       assert.equal(managed.serviceTier, undefined);
+      assert.include(
+        managed.additionalContext?.t3_code_subscription_sharing?.value ?? "",
+        "input_audio",
+      );
+
+      // GPT-6.3 Astra falls back to high reasoning effort when no explicit option is set,
+      // while other Codex models keep the medium fallback.
+      assert.equal(managed.collaborationMode?.settings.reasoning_effort, "medium");
+      const astraDefault = yield* CodexAdapterV2.buildCodexTurnStartParams({
+        nativeThreadId: "native-astra-default",
+        codexInput: [{ type: "text", text: "test" }],
+        runtimePolicy: {
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: "/workspace/model-options",
+        },
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-6.3-astra",
+        },
+        hasT3Mcp: true,
+      });
+      assert.equal(astraDefault.collaborationMode?.settings.reasoning_effort, "high");
+      assert.include(astraDefault.additionalContext?.t3_code_runtime?.value ?? "", "high");
     }),
   );
 });
@@ -7437,4 +7464,343 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       assert.include(errorCauseChainText(error), "fork exploded");
     }).pipe(Effect.scoped, Effect.provide(Layer.merge(IdAllocator.layer, NodeServices.layer))),
   );
+
+  const makeDirectCodexInitHarness = (options: {
+    readonly scenario: string;
+    readonly onInitialize: (
+      attempt: number,
+    ) => Effect.Effect<void, CodexErrors.CodexAppServerError>;
+    readonly onInitializedNotify?: (
+      attempt: number,
+    ) => Effect.Effect<void, CodexErrors.CodexAppServerError>;
+  }) =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const serverConfig = yield* makeReplayServerConfig(options.scenario).pipe(Effect.orDie);
+      const calls: Array<string> = [];
+      let initializeAttempts = 0;
+      let initializedNotifyAttempts = 0;
+      let threadCounter = 0;
+      let serverInitialized = false;
+
+      const stubClient: CodexClient.CodexAppServerClient["Service"] = {
+        raw: {
+          notifications: Stream.empty,
+          requests: Stream.empty,
+          request: () => Effect.die("unexpected raw.request in direct init harness"),
+          notify: () => Effect.void,
+          respond: () => Effect.void,
+          respondError: () => Effect.void,
+        },
+        request: ((method: string) =>
+          Effect.gen(function* () {
+            calls.push(method);
+            if (method === "initialize") {
+              initializeAttempts += 1;
+              if (serverInitialized) {
+                return yield* CodexErrors.CodexAppServerRequestError.invalidRequest(
+                  "Already initialized",
+                );
+              }
+              yield* options.onInitialize(initializeAttempts);
+              serverInitialized = true;
+              return { userAgent: "codex-test" };
+            }
+            if (method === "thread/start") {
+              if (!serverInitialized) {
+                return yield* CodexErrors.CodexAppServerRequestError.invalidRequest(
+                  "Not initialized",
+                );
+              }
+              threadCounter += 1;
+              const nativeId = `native-thread-${threadCounter}`;
+              return {
+                thread: { id: nativeId },
+                model: "gpt-5.4",
+              };
+            }
+            return yield* Effect.die(`Unexpected Codex request method: ${method}`);
+          })) as CodexClient.CodexAppServerClient["Service"]["request"],
+        notify: ((method: string) =>
+          Effect.gen(function* () {
+            calls.push(method);
+            if (method === "initialized") {
+              initializedNotifyAttempts += 1;
+              if (options.onInitializedNotify !== undefined) {
+                yield* options.onInitializedNotify(initializedNotifyAttempts);
+              }
+            }
+          })) as CodexClient.CodexAppServerClient["Service"]["notify"],
+        handleServerRequest: () => Effect.void,
+        handleServerNotification: () => Effect.void,
+        handleUnknownServerRequest: () => Effect.void,
+        handleUnknownServerNotification: () => Effect.void,
+      };
+
+      const adapter = CodexAdapterV2.makeCodexAdapterV2({
+        instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+        settings: DEFAULT_CODEX_SETTINGS,
+        environment: {},
+        clientFactory: {
+          open: () => Effect.succeed(stubClient),
+        },
+        fileSystem,
+        idAllocator,
+        serverConfig,
+      });
+
+      const runtime = yield* adapter.openSession({
+        threadId: ThreadId.make(`thread-${options.scenario}-session`),
+        providerSessionId: ProviderSessionId.make(`provider-session-${options.scenario}`),
+        modelSelection: CODEX_TEST_MODEL_SELECTION,
+        runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+      });
+
+      return {
+        runtime,
+        calls,
+        getInitializeAttempts: () => initializeAttempts,
+        getInitializedNotifyAttempts: () => initializedNotifyAttempts,
+      };
+    });
+
+  it.effect(
+    "serializes concurrent ensureThread initialization against a shared Codex app-server session",
+    () =>
+      Effect.gen(function* () {
+        const initializeEntered = yield* Deferred.make<void>();
+        const releaseInitialize = yield* Deferred.make<void>();
+        const harness = yield* makeDirectCodexInitHarness({
+          scenario: "concurrent-init-race",
+          onInitialize: () =>
+            Deferred.succeed(initializeEntered, undefined).pipe(
+              Effect.andThen(Deferred.await(releaseInitialize)),
+            ),
+        });
+
+        const firstFiber = yield* harness.runtime
+          .ensureThread({
+            threadId: ThreadId.make("thread-concurrent-init-1"),
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          })
+          .pipe(Effect.forkChild);
+
+        yield* Deferred.await(initializeEntered);
+
+        const secondFiber = yield* harness.runtime
+          .ensureThread({
+            threadId: ThreadId.make("thread-concurrent-init-2"),
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          })
+          .pipe(Effect.forkChild);
+
+        // Give the second fiber a turn to reach ensureInitialized while the
+        // first initialize RPC is still in flight.
+        yield* Effect.yieldNow;
+        yield* Deferred.succeed(releaseInitialize, undefined);
+
+        const [firstThread, secondThread] = yield* Effect.all([
+          Fiber.join(firstFiber),
+          Fiber.join(secondFiber),
+        ]);
+
+        assert.equal(harness.getInitializeAttempts(), 1);
+        assert.equal(harness.getInitializedNotifyAttempts(), 1);
+        assert.isNotNull(firstThread.nativeThreadRef);
+        assert.isNotNull(secondThread.nativeThreadRef);
+        assert.notEqual(
+          firstThread.nativeThreadRef?.nativeId,
+          secondThread.nativeThreadRef?.nativeId,
+        );
+        assert.deepEqual(harness.calls.slice(0, 2), ["initialize", "initialized"]);
+
+        // Subsequent ensureThread calls reuse the initialized state without
+        // sending another initialize RPC.
+        const thirdThread = yield* harness.runtime.ensureThread({
+          threadId: ThreadId.make("thread-concurrent-init-3"),
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        });
+        assert.isNotNull(thirdThread.nativeThreadRef);
+        assert.equal(harness.getInitializeAttempts(), 1);
+        assert.equal(harness.getInitializedNotifyAttempts(), 1);
+      }).pipe(Effect.scoped, Effect.provide(Layer.merge(IdAllocator.layer, NodeServices.layer))),
+  );
+
+  it.effect(
+    "completes an in-flight initialize handshake even if the first waiting caller is interrupted",
+    () =>
+      Effect.gen(function* () {
+        const initializeEntered = yield* Deferred.make<void>();
+        const releaseInitialize = yield* Deferred.make<void>();
+        const harness = yield* makeDirectCodexInitHarness({
+          scenario: "concurrent-init-first-interrupted",
+          onInitialize: () =>
+            Deferred.succeed(initializeEntered, undefined).pipe(
+              Effect.andThen(Deferred.await(releaseInitialize)),
+            ),
+        });
+
+        const firstFiber = yield* harness.runtime
+          .ensureThread({
+            threadId: ThreadId.make("thread-init-interrupt-1"),
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          })
+          .pipe(Effect.forkChild);
+
+        yield* Deferred.await(initializeEntered);
+
+        const secondFiber = yield* harness.runtime
+          .ensureThread({
+            threadId: ThreadId.make("thread-init-interrupt-2"),
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          })
+          .pipe(Effect.forkChild);
+
+        yield* Effect.yieldNow;
+        yield* Fiber.interrupt(firstFiber);
+        yield* Deferred.succeed(releaseInitialize, undefined);
+
+        const secondThread = yield* Fiber.join(secondFiber);
+        assert.isNotNull(secondThread.nativeThreadRef);
+        assert.equal(harness.getInitializeAttempts(), 1);
+        assert.equal(harness.getInitializedNotifyAttempts(), 1);
+
+        const thirdThread = yield* harness.runtime.ensureThread({
+          threadId: ThreadId.make("thread-init-interrupt-3"),
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        });
+        assert.isNotNull(thirdThread.nativeThreadRef);
+        assert.equal(harness.getInitializeAttempts(), 1);
+      }).pipe(Effect.scoped, Effect.provide(Layer.merge(IdAllocator.layer, NodeServices.layer))),
+  );
+
+  it.effect(
+    "propagates genuine initialize protocol failures to all waiters and allows a subsequent retry",
+    () =>
+      Effect.gen(function* () {
+        const initializeEntered = yield* Deferred.make<void>();
+        const releaseFailure = yield* Deferred.make<void>();
+        const harness = yield* makeDirectCodexInitHarness({
+          scenario: "concurrent-init-protocol-failure",
+          onInitialize: (attempt) =>
+            attempt === 1
+              ? Deferred.succeed(initializeEntered, undefined).pipe(
+                  Effect.andThen(Deferred.await(releaseFailure)),
+                  Effect.andThen(
+                    CodexErrors.CodexAppServerRequestError.invalidRequest(
+                      "Unsupported client protocol",
+                    ),
+                  ),
+                )
+              : Effect.void,
+        });
+
+        const firstFiber = yield* harness.runtime
+          .ensureThread({
+            threadId: ThreadId.make("thread-init-fail-1"),
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          })
+          .pipe(Effect.flip, Effect.forkChild);
+
+        yield* Deferred.await(initializeEntered);
+
+        const secondFiber = yield* harness.runtime
+          .ensureThread({
+            threadId: ThreadId.make("thread-init-fail-2"),
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          })
+          .pipe(Effect.flip, Effect.forkChild);
+
+        yield* Effect.yieldNow;
+        yield* Deferred.succeed(releaseFailure, undefined);
+
+        const [firstError, secondError] = yield* Effect.all([
+          Fiber.join(firstFiber),
+          Fiber.join(secondFiber),
+        ]);
+
+        assert.instanceOf(firstError, ProviderAdapterEnsureThreadError);
+        assert.instanceOf(secondError, ProviderAdapterEnsureThreadError);
+        assert.include(errorCauseChainText(firstError), "Unsupported client protocol");
+        assert.include(errorCauseChainText(secondError), "Unsupported client protocol");
+        assert.equal(harness.getInitializeAttempts(), 1);
+        assert.equal(harness.getInitializedNotifyAttempts(), 0);
+
+        // After the failure resets initialization state, a subsequent retry succeeds.
+        const recovered = yield* harness.runtime.ensureThread({
+          threadId: ThreadId.make("thread-init-fail-retry"),
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        });
+        assert.isNotNull(recovered.nativeThreadRef);
+        assert.equal(harness.getInitializeAttempts(), 2);
+        assert.equal(harness.getInitializedNotifyAttempts(), 1);
+      }).pipe(Effect.scoped, Effect.provide(Layer.merge(IdAllocator.layer, NodeServices.layer))),
+  );
+
+  it.effect("does not resend initialize if retrying after a failed initialized notification", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeDirectCodexInitHarness({
+        scenario: "retry-after-initialized-notify-failure",
+        onInitialize: () => Effect.void,
+        onInitializedNotify: (attempt) =>
+          attempt === 1
+            ? CodexErrors.CodexAppServerRequestError.internalError("notify write failed")
+            : Effect.void,
+      });
+
+      const firstError = yield* Effect.flip(
+        harness.runtime.ensureThread({
+          threadId: ThreadId.make("thread-notify-fail-1"),
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        }),
+      );
+      assert.instanceOf(firstError, ProviderAdapterEnsureThreadError);
+      assert.include(errorCauseChainText(firstError), "notify write failed");
+      assert.equal(harness.getInitializeAttempts(), 1);
+      assert.equal(harness.getInitializedNotifyAttempts(), 1);
+
+      const recovered = yield* harness.runtime.ensureThread({
+        threadId: ThreadId.make("thread-notify-fail-2"),
+        modelSelection: CODEX_TEST_MODEL_SELECTION,
+        runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+      });
+      assert.isNotNull(recovered.nativeThreadRef);
+      assert.equal(harness.getInitializeAttempts(), 1);
+      assert.equal(harness.getInitializedNotifyAttempts(), 2);
+    }).pipe(Effect.scoped, Effect.provide(Layer.merge(IdAllocator.layer, NodeServices.layer))),
+  );
+
+  it("detects OpenAI 401 token_expired errors from message or additionalDetails", () => {
+    assert.isTrue(
+      CodexAdapterV2.isCodexTokenExpiredError({
+        message: "Reconnecting... 1/5",
+        additionalDetails:
+          "unexpected status 401 Unauthorized: Provided authentication token is expired., url: https://api.openai.com/v1/responses, auth error: 401, auth error code: token_expired",
+      }),
+    );
+    assert.isTrue(
+      CodexAdapterV2.isCodexTokenExpiredError({
+        message:
+          "unexpected status 401 Unauthorized: Provided authentication token is expired., auth error code: token_expired",
+        additionalDetails: null,
+      }),
+    );
+    assert.isFalse(
+      CodexAdapterV2.isCodexTokenExpiredError({
+        message: "You've hit your usage limit.",
+        additionalDetails: null,
+      }),
+    );
+  });
 });

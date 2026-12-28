@@ -58,6 +58,26 @@ export function withCreationProvenance(
   }
 }
 
+/**
+ * Writes on a command whether the environment owner's own session sent it, replacing any mark it
+ * already has. Every command that writes, changes or moves a user message has one.
+ */
+export function withOwnerSession(
+  command: OrchestrationV2ServerCommand,
+  fromOwner: boolean,
+): OrchestrationV2ServerCommand {
+  switch (command.type) {
+    case "message.dispatch":
+    case "queued-run.edit":
+    case "queued-message.promote-to-steer": {
+      const { ownerSession: _claimed, ...rest } = command;
+      return fromOwner ? { ...rest, ownerSession: true } : rest;
+    }
+    default:
+      return command;
+  }
+}
+
 export function existingThreadIdsForCommand(
   command: OrchestrationV2ServerCommand,
 ): ReadonlyArray<ThreadId> {

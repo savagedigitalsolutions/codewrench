@@ -18,7 +18,11 @@ import { useAdaptiveWorkspaceLayout } from "../layout/AdaptiveWorkspaceLayout";
 import { WorkspaceEmptyDetail } from "../layout/WorkspaceEmptyDetail";
 import { AndroidScreenHeader } from "../../components/AndroidScreenHeader";
 import { checkForAppUpdateOnLaunch, startAppUpdateForegroundRecheck } from "../updates/app-updates";
-import { AndroidHomeFabLayout } from "./AndroidHomeFab";
+import { PhoneWorkspace } from "./PhoneWorkspace";
+import type { HomeHeaderProps } from "./HomeHeader.types";
+import { HomeSetup } from "./HomeSetup";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { NATIVE_LIQUID_GLASS_SUPPORTED } from "../../native/native-glass";
 import { HomeScreen } from "./HomeScreen";
 import { HomeHeader } from "./HomeHeader";
 import { useHomeListOptions } from "./home-list-options";
@@ -32,13 +36,13 @@ import { useThreadListActions } from "./useThreadListActions";
 import { getConnectionAwareBrandHeaderOptions } from "./WorkspaceConnectionTitle";
 
 /**
- * How many buttons HomeHeader puts on the right of the native header: Code, Tasks, Agents and
- * Settings on iOS. Android's Home has its actions in the toolbar instead.
+ * How many buttons HomeHeader puts on the right of the native header: Workspace menu and
+ * Settings on iOS (2 buttons). Android's Home renders its own Material toolbar instead.
  */
-const HOME_HEADER_TRAILING_ITEM_COUNT = Platform.OS === "ios" ? 4 : 1;
+const HOME_HEADER_TRAILING_ITEM_COUNT = Platform.OS === "ios" ? 2 : 1;
 /**
- * Room per button in that glass group on iOS 26 (the group of four is about 228 points wide);
- * with the bar margins this ends the status just short of the group.
+ * Room per button in the iOS 26 trailing glass capsule (2 buttons are ~102pt wide);
+ * with bar margins this gives the brand and connection status ample room without overlapping.
  */
 const HOME_HEADER_TRAILING_ITEM_WIDTH = 51;
 
@@ -146,9 +150,21 @@ export function HomeRouteScreen() {
     [listOptions.hideAutomation, selectedEnvironmentId, selectedProjectScope, threads],
   );
 
+  const insets = useSafeAreaInsets();
+  const scanConnection = () =>
+    navigation.navigate("SettingsSheet", {
+      screen: "SettingsContent",
+      params: { screen: "SettingsEnvironmentNew", params: { mode: "scan_qr" } },
+    });
+  const addConnection = () =>
+    navigation.navigate("SettingsSheet", {
+      screen: "SettingsContent",
+      params: { screen: "SettingsEnvironmentNew" },
+    });
   // In split layouts the persistent sidebar IS the thread list — Home becomes
   // an empty detail pane so selecting a thread never transitions layouts.
   if (layout.usesSplitView) {
+    const needsSetup = !catalogState.hasConnections && !catalogState.isLoadingConnections;
     return (
       <>
         <NativeStackScreenOptions
@@ -158,7 +174,7 @@ export function HomeRouteScreen() {
               : { title: "", headerTitle: "", unstable_headerLeftItems: () => [] }
           }
         />
-        {Platform.OS === "ios" ? (
+        {Platform.OS === "ios" && !needsSetup ? (
           <NativeHeaderToolbar placement="left">
             <NativeHeaderToolbar.Button
               accessibilityLabel="New task"
@@ -168,34 +184,130 @@ export function HomeRouteScreen() {
           </NativeHeaderToolbar>
         ) : null}
         {Platform.OS === "android" ? <AndroidScreenHeader title="Threads" /> : null}
-        <WorkspaceEmptyDetail
-          onAddConnection={
-            Platform.OS === "android" && !catalogState.hasConnections
-              ? () =>
-                  navigation.navigate("SettingsSheet", {
-                    screen: "SettingsContent",
-                    params: { screen: "SettingsEnvironmentNew" },
-                  })
-              : undefined
-          }
-          onStartNewTask={
-            Platform.OS === "android" && panes.primarySidebarVisible
-              ? undefined
-              : () => navigation.navigate("NewTaskSheet", { screen: "NewTask" })
-          }
-        />
+        {needsSetup ? (
+          <HomeSetup
+            onScan={scanConnection}
+            onManual={addConnection}
+            top={NATIVE_LIQUID_GLASS_SUPPORTED ? insets.top + 72 : 0}
+            bottom={Math.max(insets.bottom, 12)}
+          />
+        ) : (
+          <WorkspaceEmptyDetail
+            onStartNewTask={
+              Platform.OS === "android" && panes.primarySidebarVisible
+                ? undefined
+                : () => navigation.navigate("NewTaskSheet", { screen: "NewTask" })
+            }
+          />
+        )}
       </>
     );
   }
 
-  return (
-    <AndroidHomeFabLayout
+  const header: HomeHeaderProps = {
+    onSessionFilterChange: setSessionFilter,
+    environments: environments,
+    projects: projectFilterOptions,
+    searchQuery: searchQuery,
+    selectedEnvironmentId: selectedEnvironmentId,
+    selectedProjectKey: selectedProjectKey,
+    sessionFilter: listOptions.sessionFilter,
+    sessionFilterCounts: sessionFilterCounts,
+    onArrange: openThreadArrangement,
+    hideAutomation: listOptions.hideAutomation,
+    onHideAutomationChange: setHideAutomation,
+    onEnvironmentChange: setSelectedEnvironmentId,
+    onProjectChange: setSelectedProjectKey,
+    onOpenEnvironments: () =>
+      navigation.navigate("SettingsSheet", {
+        screen: "SettingsContent",
+        params: { screen: "SettingsEnvironments" },
+      }),
+    onOpenSettings: () =>
+      navigation.navigate("SettingsSheet", {
+        screen: "SettingsContent",
+        params: { screen: "Settings" },
+      }),
+    onSearchQueryChange: setSearchQuery,
+    onStartNewTask: () => navigation.navigate("NewTaskSheet", { screen: "NewTask" }),
+  };
+  const list = (
+    <HomeScreen
+      conversationsOnly={catalogState.hasConnections}
+      onScanConnection={scanConnection}
+      onManageConnections={() =>
+        navigation.navigate("SettingsSheet", {
+          screen: "SettingsContent",
+          params: { screen: "SettingsEnvironments" },
+        })
+      }
+      catalogState={catalogState}
+      environments={environments}
+      onAddConnection={addConnection}
+      onArchiveThread={archiveThread}
+      onDeleteThread={confirmDeleteThread}
+      onSettleThread={settleThread}
+      onSnoozeThread={snoozeThread}
+      onUnsnoozeThread={unsnoozeThread}
+      onUnsettleThread={unsettleThread}
+      onPinThread={pinThread}
+      onUnpinThread={unpinThread}
+      onSetThreadAutoSettle={setThreadAutoSettle}
+      onMoveThread={moveThread}
+      onRenameThread={renameThread}
+      onRegenerateThreadTitle={regenerateThreadTitle}
+      onEnvironmentChange={setSelectedEnvironmentId}
+      onProjectChange={setSelectedProjectKey}
+      onOpenSettings={() =>
+        navigation.navigate("SettingsSheet", {
+          screen: "SettingsContent",
+          params: { screen: "Settings" },
+        })
+      }
+      onSearchQueryChange={setSearchQuery}
+      onSelectThread={handleSelectThread}
+      onSelectPendingTask={openPendingTask}
+      onDeletePendingTask={confirmDeletePendingTask}
+      onNewThreadOnBranch={handleNewThreadOnBranch}
+      onNewThreadInProject={(project) => {
+        navigation.navigate("NewTaskSheet", {
+          screen: "NewTaskDraft",
+          params: {
+            environmentId: String(project.environmentId),
+            projectId: String(project.id),
+            title: project.title,
+          },
+        });
+      }}
       onStartNewTask={() => navigation.navigate("NewTaskSheet", { screen: "NewTask" })}
-    >
-      <>
-        {/* Restore the header after leaving split view; screen options are
-            shallow-merged. The brand slot also doubles as the connection
-            status surface while an environment reconnects. */}
+      pendingTasks={pendingTasks}
+      projectGroupingMode={listOptions.projectGroupingMode}
+      projects={projects}
+      projectSortOrder={listOptions.projectSortOrder}
+      savedConnectionsById={savedConnectionsById}
+      searchQuery={searchQuery}
+      selectedEnvironmentId={selectedEnvironmentId}
+      selectedProjectKey={selectedProjectKey}
+      sessionFilter={listOptions.sessionFilter}
+      hideAutomation={listOptions.hideAutomation}
+      threads={threads}
+    />
+  );
+  if (catalogState.hasConnections) {
+    return (
+      <PhoneWorkspace
+        header={header}
+        environments={environments}
+        threads={threads}
+        onSelectThread={handleSelectThread}
+      >
+        {list}
+      </PhoneWorkspace>
+    );
+  }
+  return (
+    <>
+      {Platform.OS === "ios" ? (
         <NativeStackScreenOptions
           optionsVersion={windowWidth}
           options={{
@@ -212,94 +324,9 @@ export function HomeRouteScreen() {
             headerShown: true,
           }}
         />
-        <HomeHeader
-          onSessionFilterChange={setSessionFilter}
-          environments={environments}
-          projects={projectFilterOptions}
-          searchQuery={searchQuery}
-          selectedEnvironmentId={selectedEnvironmentId}
-          selectedProjectKey={selectedProjectKey}
-          sessionFilter={listOptions.sessionFilter}
-          sessionFilterCounts={sessionFilterCounts}
-          onArrange={openThreadArrangement}
-          hideAutomation={listOptions.hideAutomation}
-          onHideAutomationChange={setHideAutomation}
-          onEnvironmentChange={setSelectedEnvironmentId}
-          onProjectChange={setSelectedProjectKey}
-          onOpenEnvironments={() =>
-            navigation.navigate("SettingsSheet", {
-              screen: "SettingsContent",
-              params: { screen: "SettingsEnvironments" },
-            })
-          }
-          onOpenSettings={() =>
-            navigation.navigate("SettingsSheet", {
-              screen: "SettingsContent",
-              params: { screen: "Settings" },
-            })
-          }
-          onSearchQueryChange={setSearchQuery}
-          onStartNewTask={() => navigation.navigate("NewTaskSheet", { screen: "NewTask" })}
-        />
-
-        <HomeScreen
-          catalogState={catalogState}
-          environments={environments}
-          onAddConnection={() =>
-            navigation.navigate("SettingsSheet", {
-              screen: "SettingsContent",
-              params: { screen: "SettingsEnvironmentNew" },
-            })
-          }
-          onArchiveThread={archiveThread}
-          onDeleteThread={confirmDeleteThread}
-          onSettleThread={settleThread}
-          onSnoozeThread={snoozeThread}
-          onUnsnoozeThread={unsnoozeThread}
-          onUnsettleThread={unsettleThread}
-          onPinThread={pinThread}
-          onUnpinThread={unpinThread}
-          onSetThreadAutoSettle={setThreadAutoSettle}
-          onMoveThread={moveThread}
-          onRenameThread={renameThread}
-          onRegenerateThreadTitle={regenerateThreadTitle}
-          onEnvironmentChange={setSelectedEnvironmentId}
-          onProjectChange={setSelectedProjectKey}
-          onOpenSettings={() =>
-            navigation.navigate("SettingsSheet", {
-              screen: "SettingsContent",
-              params: { screen: "Settings" },
-            })
-          }
-          onSearchQueryChange={setSearchQuery}
-          onSelectThread={handleSelectThread}
-          onSelectPendingTask={openPendingTask}
-          onDeletePendingTask={confirmDeletePendingTask}
-          onNewThreadOnBranch={handleNewThreadOnBranch}
-          onNewThreadInProject={(project) => {
-            navigation.navigate("NewTaskSheet", {
-              screen: "NewTaskDraft",
-              params: {
-                environmentId: String(project.environmentId),
-                projectId: String(project.id),
-                title: project.title,
-              },
-            });
-          }}
-          onStartNewTask={() => navigation.navigate("NewTaskSheet", { screen: "NewTask" })}
-          pendingTasks={pendingTasks}
-          projectGroupingMode={listOptions.projectGroupingMode}
-          projects={projects}
-          projectSortOrder={listOptions.projectSortOrder}
-          savedConnectionsById={savedConnectionsById}
-          searchQuery={searchQuery}
-          selectedEnvironmentId={selectedEnvironmentId}
-          selectedProjectKey={selectedProjectKey}
-          sessionFilter={listOptions.sessionFilter}
-          hideAutomation={listOptions.hideAutomation}
-          threads={threads}
-        />
-      </>
-    </AndroidHomeFabLayout>
+      ) : null}
+      <HomeHeader {...header} />
+      {list}
+    </>
   );
 }

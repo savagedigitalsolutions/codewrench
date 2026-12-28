@@ -24,6 +24,13 @@ function workspaceConnectionStatusLabel(state: WorkspaceState): string {
   if (state.connectingEnvironments.length > 1) {
     return `Reconnecting ${state.connectingEnvironments.length} environments`;
   }
+  const expired = state.pairingExpiredEnvironments ?? [];
+  if (expired.length === 1) {
+    return `Pairing expired for ${expired[0]!.environmentLabel}`;
+  }
+  if (expired.length > 1) {
+    return `${expired.length} pairings expired`;
+  }
   if (state.connectionError !== null) return state.connectionError;
   if (state.hasPendingShellSnapshot) {
     return state.hasLoadedShellSnapshot ? "Syncing threads..." : "Loading threads...";
@@ -68,12 +75,16 @@ export function withLastUpdated(
 }
 
 /**
- * The status as it reads in a narrow header slot (iPhone Home, beside four buttons): reconnect
+ * The status as it reads in a narrow header slot (iPhone Home): reconnect and pairing-expired
  * labels drop the environment name or count, which still reach VoiceOver through the full label
  * and show in Environments when the status is tapped. Other labels are already short.
  */
 export function compactWorkspaceConnectionLabel(label: string): string {
   if (label.startsWith("Reconnecting")) return "Reconnecting";
+  if (label.startsWith("Pairing expired") || /^\d+ pairings expired/.test(label)) {
+    const updated = /· updated (.+)$/.exec(label);
+    return updated ? `Pairing expired · ${updated[1]}` : "Pairing expired";
+  }
   // "You are offline · updated 12m ago" keeps its age in the narrow slot: "Offline · 12m ago".
   const updated = /^You are offline · updated (.+)$/.exec(label);
   return updated ? `Offline · ${updated[1]}` : label;

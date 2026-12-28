@@ -69,7 +69,7 @@ export interface AgentBoardView {
 }
 
 /** The agent board shown on Home and on the Agents screen. */
-export function useAgentBoard(): AgentBoardView {
+export function useAgentBoard(nowMs?: number): AgentBoardView {
   const environments = useAtomValue(agentBoardEnvironmentsAtom);
   const live = useAtomValue(liveAgentBoardEnvironmentsAtom);
   useEffect(() => {
@@ -90,9 +90,9 @@ export function useAgentBoard(): AgentBoardView {
   const threads = useThreadShells();
   return useMemo(
     () => ({
-      entries: buildEnvironmentsAgentBoard(environments, threads),
+      entries: buildEnvironmentsAgentBoard(environments, threads, nowMs),
       loaded: environments.length > 0,
     }),
-    [environments, threads],
+    [environments, threads, nowMs],
   );
 }

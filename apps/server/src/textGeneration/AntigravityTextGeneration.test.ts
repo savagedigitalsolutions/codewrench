@@ -676,4 +676,17 @@ it.layer(NodeServices.layer)("AntigravityTextGeneration", (it) => {
       yield* blankFixture.assertCleaned;
     }).pipe(Effect.scoped),
   );
+
+  it.effect("answers a call in a session it cleans up", () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeFixture({ outputs: ['{"reply":"Two items are waiting."}'] });
+      const answer = yield* fixture.textGeneration.answerCall!({
+        system: "Answer the caller.",
+        user: "What is waiting?",
+        modelSelection,
+      });
+      expect(answer).toEqual({ reply: "Two items are waiting." });
+      yield* fixture.assertCleaned;
+    }).pipe(Effect.scoped),
+  );
 });

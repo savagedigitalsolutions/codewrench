@@ -162,5 +162,191 @@
     "text": "Continue.",
     "final": true,
     "expected": "A B Keep this. Continue now. Yes. Yes. Short. Next. Sealed corrected. Continue."
+  },
+  {
+    "segmentId": "5",
+    "revision": 1,
+    "text": "Keep.",
+    "startMs": 0,
+    "endMs": 1000,
+    "expected": "A B Keep this. Continue now. Yes. Yes. Short. Next. Sealed corrected. Continue. Keep."
+  },
+  {
+    "segmentId": "5",
+    "revision": 2,
+    "text": "Send.",
+    "startMs": 1800,
+    "endMs": 2400,
+    "expected": "A B Keep this. Continue now. Yes. Yes. Short. Next. Sealed corrected. Continue. Keep. Send."
+  },
+  {
+    "segmentId": "5",
+    "revision": 3,
+    "text": "Keep. Send.",
+    "startMs": 0,
+    "endMs": 2400,
+    "expected": "A B Keep this. Continue now. Yes. Yes. Short. Next. Sealed corrected. Continue. Keep. Send."
+  },
+  {
+    "segmentId": "5",
+    "revision": 4,
+    "text": "Send now.",
+    "startMs": 1800,
+    "endMs": 3000,
+    "expected": "A B Keep this. Continue now. Yes. Yes. Short. Next. Sealed corrected. Continue. Keep. Send now."
+  },
+  {
+    "segmentId": "5",
+    "revision": 5,
+    "text": "Keep. Send now please.",
+    "startMs": 1,
+    "endMs": 3200,
+    "expected": "A B Keep this. Continue now. Yes. Yes. Short. Next. Sealed corrected. Continue. Keep. Send now please."
+  },
+  {
+    "segmentId": "5",
+    "revision": 6,
+    "text": "Send now please.",
+    "expected": "A B Keep this. Continue now. Yes. Yes. Short. Next. Sealed corrected. Continue. Keep. Send now please."
+  },
+  {
+    "segmentId": "6",
+    "revision": 1,
+    "text": "Save my first sentence.",
+    "startMs": 0,
+    "endMs": 1000,
+    "expected": "A B Keep this. Continue now. Yes. Yes. Short. Next. Sealed corrected. Continue. Keep. Send now please. Save my first sentence.",
+    "pause": true
+  },
+  {
+    "segmentId": "6",
+    "revision": 2,
+    "text": "Now",
+    "startMs": 0,
+    "endMs": 1700,
+    "expected": "A B Keep this. Continue now. Yes. Yes. Short. Next. Sealed corrected. Continue. Keep. Send now please. Save my first sentence. Now"
+  },
+  {
+    "segmentId": "6",
+    "revision": 3,
+    "text": "Now continue.",
+    "startMs": 0,
+    "endMs": 2150,
+    "expected": "A B Keep this. Continue now. Yes. Yes. Short. Next. Sealed corrected. Continue. Keep. Send now please. Save my first sentence. Now continue."
+  },
+  {
+    "segmentId": "6",
+    "revision": 4,
+    "text": "Save my first sentence. Now continue.",
+    "startMs": 0,
+    "endMs": 2150,
+    "expected": "A B Keep this. Continue now. Yes. Yes. Short. Next. Sealed corrected. Continue. Keep. Send now please. Save my first sentence. Now continue."
+  },
+  {
+    "segmentId": "7",
+    "revision": 1,
+    "text": "Hello I was checking",
+    "expected": "A B Keep this. Continue now. Yes. Yes. Short. Next. Sealed corrected. Continue. Keep. Send now please. Save my first sentence. Now continue. Hello I was checking",
+    "pause": true
+  },
+  {
+    "segmentId": "7",
+    "revision": 2,
+    "text": "I was checking the notes",
+    "expected": "A B Keep this. Continue now. Yes. Yes. Short. Next. Sealed corrected. Continue. Keep. Send now please. Save my first sentence. Now continue. Hello I was checking the notes",
+    "pause": true
+  },
+  {
+    "segmentId": "7",
+    "revision": 3,
+    "text": "I was checking the notes before",
+    "expected": "A B Keep this. Continue now. Yes. Yes. Short. Next. Sealed corrected. Continue. Keep. Send now please. Save my first sentence. Now continue. Hello I was checking the notes before",
+    "pause": true
+  },
+  {
+    "segmentId": "7",
+    "revision": 4,
+    "text": "I was checking the notes before lunch.",
+    "expected": "A B Keep this. Continue now. Yes. Yes. Short. Next. Sealed corrected. Continue. Keep. Send now please. Save my first sentence. Now continue. Hello I was checking the notes before lunch.",
+    "final": true
+  },
+  {
+    "segmentId": "8",
+    "revision": 1,
+    "text": "Hi. Could you please",
+    "expected": "A B Keep this. Continue now. Yes. Yes. Short. Next. Sealed corrected. Continue. Keep. Send now please. Save my first sentence. Now continue. Hello I was checking the notes before lunch. Hi. Could you please",
+    "startMs": 0,
+    "endMs": 1500,
+    "pause": true
+  },
+  {
+    "segmentId": "8",
+    "revision": 2,
+    "text": "could you please send it",
+    "expected": "A B Keep this. Continue now. Yes. Yes. Short. Next. Sealed corrected. Continue. Keep. Send now please. Save my first sentence. Now continue. Hello I was checking the notes before lunch. Hi. Could you please send it",
+    "startMs": 750,
+    "endMs": 2200,
+    "pause": true
+  },
+  {
+    "segmentId": "8",
+    "revision": 3,
+    "text": "Could you please send it tomorrow?",
+    "expected": "A B Keep this. Continue now. Yes. Yes. Short. Next. Sealed corrected. Continue. Keep. Send now please. Save my first sentence. Now continue. Hello I was checking the notes before lunch. Hi. Could you please send it tomorrow?",
+    "startMs": 0,
+    "endMs": 3400,
+    "final": true
+  },
+  {
+    "segmentId": "9",
+    "revision": 1,
+    "text": "Again, one more time.",
+    "expected": "A B Keep this. Continue now. Yes. Yes. Short. Next. Sealed corrected. Continue. Keep. Send now please. Save my first sentence. Now continue. Hello I was checking the notes before lunch. Hi. Could you please send it tomorrow? Again, one more time.",
+    "startMs": 0,
+    "endMs": 1400,
+    "pause": true
+  },
+  {
+    "segmentId": "9",
+    "revision": 2,
+    "text": "One more time.",
+    "expected": "A B Keep this. Continue now. Yes. Yes. Short. Next. Sealed corrected. Continue. Keep. Send now please. Save my first sentence. Now continue. Hello I was checking the notes before lunch. Hi. Could you please send it tomorrow? Again, one more time. One more time.",
+    "startMs": 2100,
+    "endMs": 3800,
+    "final": true
+  },
+  {
+    "segmentId": "10",
+    "revision": 1,
+    "text": "Today we are checking",
+    "expected": "A B Keep this. Continue now. Yes. Yes. Short. Next. Sealed corrected. Continue. Keep. Send now please. Save my first sentence. Now continue. Hello I was checking the notes before lunch. Hi. Could you please send it tomorrow? Again, one more time. One more time. Today we are checking",
+    "startMs": 0,
+    "endMs": 1200,
+    "pause": true
+  },
+  {
+    "segmentId": "10",
+    "revision": 2,
+    "text": "we are checking the editor for",
+    "expected": "A B Keep this. Continue now. Yes. Yes. Short. Next. Sealed corrected. Continue. Keep. Send now please. Save my first sentence. Now continue. Hello I was checking the notes before lunch. Hi. Could you please send it tomorrow? Again, one more time. One more time. Today we are checking the editor for",
+    "pause": true
+  },
+  {
+    "segmentId": "10",
+    "revision": 3,
+    "text": "we are checking the editor for repeated words",
+    "expected": "A B Keep this. Continue now. Yes. Yes. Short. Next. Sealed corrected. Continue. Keep. Send now please. Save my first sentence. Now continue. Hello I was checking the notes before lunch. Hi. Could you please send it tomorrow? Again, one more time. One more time. Today we are checking the editor for repeated words",
+    "startMs": 300,
+    "endMs": 2700,
+    "pause": true
+  },
+  {
+    "segmentId": "10",
+    "revision": 4,
+    "text": "we are checking the editor for repeated words today.",
+    "expected": "A B Keep this. Continue now. Yes. Yes. Short. Next. Sealed corrected. Continue. Keep. Send now please. Save my first sentence. Now continue. Hello I was checking the notes before lunch. Hi. Could you please send it tomorrow? Again, one more time. One more time. Today we are checking the editor for repeated words today.",
+    "startMs": 300,
+    "endMs": 3100,
+    "final": true
   }
 ]

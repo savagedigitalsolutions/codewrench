@@ -9,12 +9,13 @@
  * access is intentionally named as such so environment-sensitive consumers
  * cannot silently read the wrong server's settings.
  */
-import { useCallback, useMemo, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
 import { useAtomValue } from "@effect/atom-react";
 import {
   DEFAULT_SERVER_SETTINGS,
   type EnvironmentId,
   type ProviderInstanceMutation,
+  type ServerConfig,
   ServerSettings,
   type ServerSettingsPatch,
 } from "@t3tools/contracts";
@@ -23,6 +24,7 @@ import {
   type ClientSettings,
   DEFAULT_CLIENT_SETTINGS,
   type EnvironmentIdentificationMode,
+  type SidebarProjectGroupingMode,
   type SidebarProjectSortOrder,
   type SidebarTextSize,
   type SidebarThreadOrder,
@@ -30,6 +32,7 @@ import {
   type UnifiedSettings,
 } from "@t3tools/contracts/settings";
 import { safeErrorLogAttributes } from "@t3tools/client-runtime/errors";
+import type { ProjectGroupingSettings } from "@t3tools/client-runtime/state/project-grouping";
 import {
   filterSharedServerPatch,
   splitSharedServerPatch,
@@ -45,6 +48,7 @@ import {
   themeAllowsSidebarArtwork,
 } from "~/themePalette";
 import * as Struct from "effect/Struct";
+import { AsyncResult } from "effect/unstable/reactivity";
 import { toastManager } from "~/components/ui/toast";
 import { isHostedStaticApp } from "~/hostedPairing";
 import { primaryServerSettingsAtom, serverEnvironment } from "~/state/server";
@@ -65,6 +69,7 @@ let clientSettingsHydrationPromise: Promise<void> | null = null;
 let clientSettingsHydrationGeneration = 0;
 let clientSettingsPersistenceQueue: Promise<void> = Promise.resolve();
 let deferredClientSettingsPatchCount = 0;
+const seededSharedSidebarPreferences = new Set<string>();
 
 function emitClientSettingsChange() {
   for (const listener of clientSettingsListeners) {
@@ -235,7 +240,7 @@ export async function persistClientSettingsUpdate(
   });
 }
 
-// ── Key sets for routing patches ─────────────────────────────────────
+// ── Key sets for routing patches ─────────────────────────────────────────
 
 const SERVER_SETTINGS_KEYS = new Set<string>(Struct.keys(ServerSettings.fields));
 
@@ -258,7 +263,7 @@ function splitPatch(patch: UnifiedSettingsPatch): {
   };
 }
 
-// ── Hooks ────────────────────────────────────────────────────────────
+// ── Hooks ────────────────────────────────────────────────────────────────
 
 /**
  * Non-hook accessor for the current merged client settings snapshot.
@@ -416,24 +421,101 @@ export function usePrimarySettings<T = UnifiedSettings>(
   return useMergedSettings(useAtomValue(primaryServerSettingsAtom), selector);
 }
 
+export type SharedPreferenceCapabilityKey = keyof Pick<
+  ServerConfig["environment"]["capabilities"],
+  "sidebarTextSize" | "sidebarThreadOrder" | "sidebarProjectGroupingMode"
+>;
+
+export interface SharedPreferenceSourceCandidate {
+  readonly environmentId: EnvironmentId;
+  readonly connection: { readonly phase: string };
+  readonly serverConfig: ServerConfig | null;
+}
+
 /**
- * Settings for a shared preference (see `SHARED_SERVER_SETTING_KEYS`). Shared keys are copied
- * to every synced server, so where there is no primary (the hosted app) the first connected
- * environment holds the user's value instead of the schema default.
+ * Picks the environment a shared sidebar preference should read from:
+ * - While any server is connected, connected servers that support `capability` and explicitly
+ *   store a value outrank untouched servers so an untouched first/primary server never hides an
+ *   explicit choice stored on another connected server.
+ * - A disconnected primary server yields to connected capable servers instead of reading stale
+ *   cached settings or hiding an active remote server's preference.
+ * - When only older non-capable servers are connected, picks a connected server so `serverStoresIt`
+ *   evaluates `false` and the device's local fallback applies instead of leaking a disconnected
+ *   server's cached config.
+ * - Before any server connects (cold start), cached capable configs stand in.
+ */
+export function pickSharedPreferenceSource<T extends SharedPreferenceSourceCandidate>(input: {
+  readonly environments: readonly T[];
+  readonly primaryEnvironmentId: EnvironmentId | null;
+  readonly fallbackEnvironmentId: EnvironmentId | null;
+  readonly capability: SharedPreferenceCapabilityKey;
+  readonly hasExplicitValue: (settings: ServerSettings) => boolean;
+}): T | null {
+  const preferCandidate = (candidates: readonly T[]): T | null => {
+    if (candidates.length === 0) return null;
+    if (input.primaryEnvironmentId !== null) {
+      const primary = candidates.find(
+        (candidate) => candidate.environmentId === input.primaryEnvironmentId,
+      );
+      if (primary) return primary;
+    }
+    if (input.fallbackEnvironmentId !== null) {
+      const fallback = candidates.find(
+        (candidate) => candidate.environmentId === input.fallbackEnvironmentId,
+      );
+      if (fallback) return fallback;
+    }
+    return candidates[0] ?? null;
+  };
+
+  const isCapable = (candidate: T) =>
+    candidate.serverConfig?.environment.capabilities[input.capability] === true;
+  const isExplicit = (candidate: T) =>
+    candidate.serverConfig !== null && input.hasExplicitValue(candidate.serverConfig.settings);
+
+  const connected = input.environments.filter(
+    (candidate) => candidate.connection.phase === "connected",
+  );
+  if (connected.length > 0) {
+    const capableConnected = connected.filter(isCapable);
+    if (capableConnected.length > 0) {
+      const explicitCapableConnected = capableConnected.filter(isExplicit);
+      return preferCandidate(
+        explicitCapableConnected.length > 0 ? explicitCapableConnected : capableConnected,
+      );
+    }
+    return preferCandidate(connected);
+  }
+
+  const capableCached = input.environments.filter(isCapable);
+  if (capableCached.length > 0) {
+    const explicitCapableCached = capableCached.filter(isExplicit);
+    return preferCandidate(
+      explicitCapableCached.length > 0 ? explicitCapableCached : capableCached,
+    );
+  }
+  return preferCandidate(input.environments);
+}
+
+/**
+ * Settings for a shared preference (see `SHARED_SERVER_SETTING_KEYS`). Reads the chosen source
+ * environment's live settings atom so an explicit choice on a connected secondary server or
+ * hosted remote environment is respected directly.
  */
 function useSharedPreferenceSettings<T = UnifiedSettings>(
-  fallbackEnvironmentId: EnvironmentId | null,
+  sourceEnvironmentId: EnvironmentId | null,
+  fallbackServerSettings: ServerSettings = DEFAULT_SERVER_SETTINGS,
   selector?: (settings: UnifiedSettings) => T,
 ): T {
-  const primaryEnvironment = usePrimaryEnvironment();
-  const primary = useAtomValue(primaryServerSettingsAtom);
-  const fallback = useAtomValue(
-    fallbackEnvironmentId === null
+  const serverSettings = useAtomValue(
+    sourceEnvironmentId === null
       ? primaryServerSettingsAtom
-      : serverEnvironment.settingsValueAtom(fallbackEnvironmentId),
+      : serverEnvironment.settingsValueAtom(sourceEnvironmentId),
   );
   return useMergedSettings(
-    primaryEnvironment !== null ? primary : (fallback ?? DEFAULT_SERVER_SETTINGS),
+    sourceEnvironmentId === null
+      ? fallbackServerSettings
+      : (serverSettings ?? fallbackServerSettings),
     selector,
   );
 }
@@ -454,19 +536,186 @@ export function resolveSidebarTextSize(
     : settings.localSidebarTextSize;
 }
 
-/** The sidebar text size from the same server `useSharedPreferenceSettings` reads. */
+const hasExplicitServerSidebarTextSize = (
+  settings: Pick<ServerSettings, "sidebarTextSize">,
+): boolean => settings.sidebarTextSize !== DEFAULT_SERVER_SETTINGS.sidebarTextSize;
+
+const hasExplicitServerSidebarThreadOrder = (
+  settings: Pick<ServerSettings, "sidebarThreadOrder" | "sidebarThreadSortRecent">,
+): boolean =>
+  settings.sidebarThreadOrder !== DEFAULT_SERVER_SETTINGS.sidebarThreadOrder ||
+  settings.sidebarThreadSortRecent !== undefined;
+
+const hasExplicitServerSidebarHideAutomation = (
+  settings: Pick<ServerSettings, "sidebarHideAutomation">,
+): boolean => settings.sidebarHideAutomation !== undefined;
+
+const hasExplicitServerSidebarGroupByProject = (
+  settings: Pick<ServerSettings, "sidebarGroupByProject">,
+): boolean => settings.sidebarGroupByProject !== undefined;
+
+const hasExplicitServerSidebarProjectSortOrder = (
+  settings: Pick<ServerSettings, "sharedSidebarProjectSortOrder">,
+): boolean => settings.sharedSidebarProjectSortOrder !== undefined;
+
+const hasExplicitServerSidebarProjectGroupingMode = (
+  settings: Pick<ServerSettings, "sharedSidebarProjectGroupingMode">,
+): boolean => settings.sharedSidebarProjectGroupingMode !== undefined;
+
+/** The sidebar text size from the same server `pickSharedPreferenceSource` selects. */
 export function useSidebarTextSize(fallbackEnvironmentId: EnvironmentId | null): SidebarTextSize {
   const primaryEnvironment = usePrimaryEnvironment();
   const { environments } = useEnvironments();
-  const settings = useSharedPreferenceSettings(fallbackEnvironmentId);
-  const source =
-    primaryEnvironment ??
-    environments.find((environment) => environment.environmentId === fallbackEnvironmentId) ??
-    null;
+  const source = pickSharedPreferenceSource({
+    environments,
+    primaryEnvironmentId: primaryEnvironment?.environmentId ?? null,
+    fallbackEnvironmentId,
+    capability: "sidebarTextSize",
+    hasExplicitValue: hasExplicitServerSidebarTextSize,
+  });
+  const settings = useSharedPreferenceSettings(
+    source?.environmentId ?? null,
+    source?.serverConfig?.settings ?? DEFAULT_SERVER_SETTINGS,
+  );
   return resolveSidebarTextSize(
     settings,
     source?.serverConfig?.environment.capabilities.sidebarTextSize === true,
   );
+}
+
+/**
+ * One-way seeding of a shared sidebar preference onto a server that has never stored it.
+ * A server is untouched only when the key is absent (or, for the thread order, still the schema
+ * default with no recent flag), so an explicit choice made on that server is never overwritten.
+ * A local value that equals the default is not seeded: it would mark the server as chosen and
+ * hide a different value another client cached on this user's behalf.
+ */
+export function sidebarThreadOrderSeedPatch(
+  serverSettings: Pick<ServerSettings, "sidebarThreadOrder" | "sidebarThreadSortRecent">,
+  localOrder: SidebarThreadOrder,
+): ServerSettingsPatch | null {
+  if (
+    serverSettings.sidebarThreadOrder !== DEFAULT_SERVER_SETTINGS.sidebarThreadOrder ||
+    serverSettings.sidebarThreadSortRecent !== undefined ||
+    localOrder === DEFAULT_SERVER_SETTINGS.sidebarThreadOrder
+  ) {
+    return null;
+  }
+  return {
+    sidebarThreadOrder: localOrder === "recent" ? "attention" : localOrder,
+    sidebarThreadSortRecent: localOrder === "recent",
+  };
+}
+
+/** The Hide automation toggle defaults to on locally, so only a local "off" is worth seeding. */
+export function sidebarHideAutomationSeedPatch(
+  serverSettings: Pick<ServerSettings, "sidebarHideAutomation">,
+  localHideAutomation: boolean,
+): ServerSettingsPatch | null {
+  if (serverSettings.sidebarHideAutomation !== undefined || localHideAutomation) return null;
+  return { sidebarHideAutomation: false };
+}
+
+/** The Group by project toggle defaults to off locally, so only a local "on" is worth seeding. */
+export function sidebarGroupByProjectSeedPatch(
+  serverSettings: Pick<ServerSettings, "sidebarGroupByProject">,
+  localGroupByProject: boolean,
+): ServerSettingsPatch | null {
+  if (serverSettings.sidebarGroupByProject !== undefined || !localGroupByProject) return null;
+  return { sidebarGroupByProject: true };
+}
+
+export function sidebarProjectSortOrderSeedPatch(
+  serverSettings: Pick<ServerSettings, "sharedSidebarProjectSortOrder">,
+  localSortOrder: SidebarProjectSortOrder,
+): ServerSettingsPatch | null {
+  if (
+    serverSettings.sharedSidebarProjectSortOrder !== undefined ||
+    localSortOrder === DEFAULT_CLIENT_SETTINGS.sidebarProjectSortOrder
+  ) {
+    return null;
+  }
+  return { sharedSidebarProjectSortOrder: localSortOrder };
+}
+
+export function sidebarProjectGroupingModeSeedPatch(
+  serverSettings: Pick<ServerSettings, "sharedSidebarProjectGroupingMode">,
+  localGroupingMode: SidebarProjectGroupingMode,
+): ServerSettingsPatch | null {
+  if (
+    serverSettings.sharedSidebarProjectGroupingMode !== undefined ||
+    localGroupingMode === DEFAULT_CLIENT_SETTINGS.sidebarProjectGroupingMode
+  ) {
+    return null;
+  }
+  return { sharedSidebarProjectGroupingMode: localGroupingMode };
+}
+
+export function shouldAttemptSharedPreferenceSeed(input: {
+  readonly preferenceKey: string;
+  readonly environmentId: EnvironmentId | null;
+  readonly settingsHydrated: boolean;
+  readonly serverReady: boolean;
+  readonly patch: ServerSettingsPatch | null;
+  readonly seededKeys?: ReadonlySet<string>;
+}): string | null {
+  if (
+    !input.settingsHydrated ||
+    input.environmentId === null ||
+    !input.serverReady ||
+    input.patch === null
+  ) {
+    return null;
+  }
+  const seedKey = `${input.preferenceKey}:${input.environmentId}`;
+  if ((input.seededKeys ?? seededSharedSidebarPreferences).has(seedKey)) {
+    return null;
+  }
+  return seedKey;
+}
+
+/**
+ * Writes `patch` to exactly one connected server, once per server and preference across the
+ * entire app. Uses module-level deduplication so multiple mounted consumers do not fire
+ * redundant RPCs, and releases the key on failure so transient connection errors retry.
+ */
+function useSeedUntouchedServer(
+  preferenceKey: string,
+  environmentId: EnvironmentId | null,
+  serverReady: boolean,
+  patch: ServerSettingsPatch | null,
+) {
+  const settingsHydrated = useClientSettingsHydrated();
+  const persistServerSettings = useAtomCommand(
+    serverEnvironment.updateSettings,
+    "shared sidebar preference seed",
+  );
+  useEffect(() => {
+    const seedKey = shouldAttemptSharedPreferenceSeed({
+      preferenceKey,
+      environmentId,
+      settingsHydrated,
+      serverReady,
+      patch,
+    });
+    if (seedKey === null || environmentId === null || patch === null) return;
+    seededSharedSidebarPreferences.add(seedKey);
+    void Promise.resolve(persistServerSettings({ environmentId, input: { patch } })).then(
+      (result) => {
+        if (
+          result &&
+          typeof result === "object" &&
+          "_tag" in result &&
+          AsyncResult.isFailure(result)
+        ) {
+          seededSharedSidebarPreferences.delete(seedKey);
+        }
+      },
+      () => {
+        seededSharedSidebarPreferences.delete(seedKey);
+      },
+    );
+  }, [environmentId, patch, persistServerSettings, preferenceKey, serverReady, settingsHydrated]);
 }
 
 export function resolveSidebarThreadOrder(
@@ -495,22 +744,43 @@ export function useSidebarThreadOrder(
 ): readonly [SidebarThreadOrder, (order: SidebarThreadOrder) => void] {
   const primaryEnvironment = usePrimaryEnvironment();
   const { environments } = useEnvironments();
-  const settings = useSharedPreferenceSettings(fallbackEnvironmentId);
-  const source =
-    primaryEnvironment ??
-    environments.find((environment) => environment.environmentId === fallbackEnvironmentId) ??
-    null;
-  const value = resolveSidebarThreadOrder(
-    settings,
-    source?.serverConfig?.environment.capabilities.sidebarThreadOrder === true,
+  const source = pickSharedPreferenceSource({
+    environments,
+    primaryEnvironmentId: primaryEnvironment?.environmentId ?? null,
+    fallbackEnvironmentId,
+    capability: "sidebarThreadOrder",
+    hasExplicitValue: hasExplicitServerSidebarThreadOrder,
+  });
+  const settings = useSharedPreferenceSettings(
+    source?.environmentId ?? null,
+    source?.serverConfig?.settings ?? DEFAULT_SERVER_SETTINGS,
   );
-  const anyServerStoresIt = environments.some(
-    (environment) => environment.serverConfig?.environment.capabilities.sidebarThreadOrder === true,
+  const serverStoresIt = source?.serverConfig?.environment.capabilities.sidebarThreadOrder === true;
+  const value = resolveSidebarThreadOrder(settings, serverStoresIt);
+  const anyConnectedServerStoresIt = environments.some(
+    (environment) =>
+      environment.connection.phase === "connected" &&
+      environment.serverConfig?.environment.capabilities.sidebarThreadOrder === true,
   );
-  const updateShared = useUpdateSettingsTarget(source?.environmentId ?? null);
+  const connectedSourceId = source?.connection.phase === "connected" ? source.environmentId : null;
+  const updateShared = useUpdateSettingsTarget(connectedSourceId);
+  const serverSettings = source?.serverConfig?.settings;
+  const seedPatch = useMemo(
+    () =>
+      serverSettings
+        ? sidebarThreadOrderSeedPatch(serverSettings, settings.localSidebarThreadOrder)
+        : null,
+    [serverSettings, settings.localSidebarThreadOrder],
+  );
+  useSeedUntouchedServer(
+    "threadOrder",
+    source?.environmentId ?? null,
+    serverStoresIt && source?.connection.phase === "connected",
+    seedPatch,
+  );
   const setValue = useCallback(
     (order: SidebarThreadOrder) => {
-      if (anyServerStoresIt) {
+      if (anyConnectedServerStoresIt) {
         updateShared({
           sidebarThreadOrder: order === "recent" ? "attention" : order,
           sidebarThreadSortRecent: order === "recent",
@@ -520,7 +790,7 @@ export function useSidebarThreadOrder(
         void persistClientSettingsPatch({ localSidebarThreadOrder: order });
       }
     },
-    [anyServerStoresIt, updateShared],
+    [anyConnectedServerStoresIt, updateShared],
   );
   return [value, setValue] as const;
 }
@@ -550,30 +820,118 @@ export function useSidebarHideAutomation(
       ? fallbackEnvironmentId
       : (environments.find((environment) => environment.connection.phase === "connected")
           ?.environmentId ?? null);
-  const settings = useSharedPreferenceSettings(effectiveFallbackId);
+  const source = pickSharedPreferenceSource({
+    environments,
+    primaryEnvironmentId: primaryEnvironment?.environmentId ?? null,
+    fallbackEnvironmentId: effectiveFallbackId,
+    capability: "sidebarThreadOrder",
+    hasExplicitValue: hasExplicitServerSidebarHideAutomation,
+  });
+  const settings = useSharedPreferenceSettings(
+    source?.environmentId ?? null,
+    source?.serverConfig?.settings ?? DEFAULT_SERVER_SETTINGS,
+  );
   const localHideAutomation = useUiStateStore((store) => store.sidebarHideAutomation);
   const setLocalHideAutomation = useUiStateStore((store) => store.setSidebarHideAutomation);
-  const source =
-    primaryEnvironment ??
-    environments.find((environment) => environment.environmentId === effectiveFallbackId) ??
-    null;
-  const value = resolveSidebarHideAutomation(
-    settings,
-    localHideAutomation,
-    source?.serverConfig?.environment.capabilities.sidebarThreadOrder === true,
+  const serverStoresIt = source?.serverConfig?.environment.capabilities.sidebarThreadOrder === true;
+  const value = resolveSidebarHideAutomation(settings, localHideAutomation, serverStoresIt);
+  const anyConnectedServerStoresIt = environments.some(
+    (environment) =>
+      environment.connection.phase === "connected" &&
+      environment.serverConfig?.environment.capabilities.sidebarThreadOrder === true,
   );
-  const anyServerStoresIt = environments.some(
-    (environment) => environment.serverConfig?.environment.capabilities.sidebarThreadOrder === true,
+  const connectedSourceId = source?.connection.phase === "connected" ? source.environmentId : null;
+  const updateShared = useUpdateSettingsTarget(connectedSourceId);
+  const serverSettings = source?.serverConfig?.settings;
+  const seedPatch = useMemo(
+    () =>
+      serverSettings ? sidebarHideAutomationSeedPatch(serverSettings, localHideAutomation) : null,
+    [serverSettings, localHideAutomation],
   );
-  const updateShared = useUpdateSettingsTarget(source?.environmentId ?? null);
+  useSeedUntouchedServer(
+    "hideAutomation",
+    source?.environmentId ?? null,
+    serverStoresIt && source?.connection.phase === "connected",
+    seedPatch,
+  );
   const setValue = useCallback(
     (hide: boolean) => {
       setLocalHideAutomation(hide);
-      if (anyServerStoresIt) {
+      if (anyConnectedServerStoresIt) {
         updateShared({ sidebarHideAutomation: hide });
       }
     },
-    [anyServerStoresIt, setLocalHideAutomation, updateShared],
+    [anyConnectedServerStoresIt, setLocalHideAutomation, updateShared],
+  );
+  return [value, setValue] as const;
+}
+
+export function resolveSidebarGroupByProject(
+  settings: Pick<ServerSettings, "sidebarGroupByProject">,
+  localGroupByProject: boolean,
+  serverStoresIt: boolean,
+): boolean {
+  return serverStoresIt && settings.sidebarGroupByProject !== undefined
+    ? settings.sidebarGroupByProject
+    : localGroupByProject;
+}
+
+/**
+ * The sidebar's Group by project toggle and its setter. Persists locally in
+ * `uiStateStore` and syncs across signed-in clients through server settings.
+ */
+export function useSidebarGroupByProject(
+  fallbackEnvironmentId?: EnvironmentId | null,
+): readonly [boolean, (grouped: boolean) => void] {
+  const primaryEnvironment = usePrimaryEnvironment();
+  const { environments } = useEnvironments();
+  const effectiveFallbackId =
+    fallbackEnvironmentId !== undefined
+      ? fallbackEnvironmentId
+      : (environments.find((environment) => environment.connection.phase === "connected")
+          ?.environmentId ?? null);
+  const source = pickSharedPreferenceSource({
+    environments,
+    primaryEnvironmentId: primaryEnvironment?.environmentId ?? null,
+    fallbackEnvironmentId: effectiveFallbackId,
+    capability: "sidebarThreadOrder",
+    hasExplicitValue: hasExplicitServerSidebarGroupByProject,
+  });
+  const settings = useSharedPreferenceSettings(
+    source?.environmentId ?? null,
+    source?.serverConfig?.settings ?? DEFAULT_SERVER_SETTINGS,
+  );
+  const localGroupByProject = useUiStateStore((store) => store.sidebarGroupByProject);
+  const setLocalGroupByProject = useUiStateStore((store) => store.setSidebarGroupByProject);
+  const serverStoresIt = source?.serverConfig?.environment.capabilities.sidebarThreadOrder === true;
+  const value = resolveSidebarGroupByProject(settings, localGroupByProject, serverStoresIt);
+  const anyConnectedServerStoresIt = environments.some(
+    (environment) =>
+      environment.connection.phase === "connected" &&
+      environment.serverConfig?.environment.capabilities.sidebarThreadOrder === true,
+  );
+  const connectedSourceId = source?.connection.phase === "connected" ? source.environmentId : null;
+  const updateShared = useUpdateSettingsTarget(connectedSourceId);
+  const serverSettings = source?.serverConfig?.settings;
+  const seedPatch = useMemo(
+    () =>
+      serverSettings ? sidebarGroupByProjectSeedPatch(serverSettings, localGroupByProject) : null,
+    [serverSettings, localGroupByProject],
+  );
+  useSeedUntouchedServer(
+    "groupByProject",
+    source?.environmentId ?? null,
+    serverStoresIt && source?.connection.phase === "connected",
+    seedPatch,
+  );
+  const setValue = useCallback(
+    (grouped: boolean) => {
+      setLocalGroupByProject(grouped);
+      if (anyConnectedServerStoresIt) {
+        updateShared({ sidebarGroupByProject: grouped });
+      }
+    },
+    [anyConnectedServerStoresIt, setLocalGroupByProject, updateShared],
   );
   return [value, setValue] as const;
 }
@@ -601,22 +959,43 @@ export function useSidebarProjectSortOrder(
       ? fallbackEnvironmentId
       : (environments.find((environment) => environment.connection.phase === "connected")
           ?.environmentId ?? null);
-  const settings = useSharedPreferenceSettings(effectiveFallbackId);
-  const source =
-    primaryEnvironment ??
-    environments.find((environment) => environment.environmentId === effectiveFallbackId) ??
-    null;
-  const value = resolveSidebarProjectSortOrder(
-    settings,
-    source?.serverConfig?.environment.capabilities.sidebarThreadOrder === true,
+  const source = pickSharedPreferenceSource({
+    environments,
+    primaryEnvironmentId: primaryEnvironment?.environmentId ?? null,
+    fallbackEnvironmentId: effectiveFallbackId,
+    capability: "sidebarThreadOrder",
+    hasExplicitValue: hasExplicitServerSidebarProjectSortOrder,
+  });
+  const settings = useSharedPreferenceSettings(
+    source?.environmentId ?? null,
+    source?.serverConfig?.settings ?? DEFAULT_SERVER_SETTINGS,
   );
-  const anyServerStoresIt = environments.some(
-    (environment) => environment.serverConfig?.environment.capabilities.sidebarThreadOrder === true,
+  const serverStoresIt = source?.serverConfig?.environment.capabilities.sidebarThreadOrder === true;
+  const value = resolveSidebarProjectSortOrder(settings, serverStoresIt);
+  const anyConnectedServerStoresIt = environments.some(
+    (environment) =>
+      environment.connection.phase === "connected" &&
+      environment.serverConfig?.environment.capabilities.sidebarThreadOrder === true,
   );
-  const updateShared = useUpdateSettingsTarget(source?.environmentId ?? null);
+  const connectedSourceId = source?.connection.phase === "connected" ? source.environmentId : null;
+  const updateShared = useUpdateSettingsTarget(connectedSourceId);
+  const serverSettings = source?.serverConfig?.settings;
+  const seedPatch = useMemo(
+    () =>
+      serverSettings
+        ? sidebarProjectSortOrderSeedPatch(serverSettings, settings.sidebarProjectSortOrder)
+        : null,
+    [serverSettings, settings.sidebarProjectSortOrder],
+  );
+  useSeedUntouchedServer(
+    "projectSortOrder",
+    source?.environmentId ?? null,
+    serverStoresIt && source?.connection.phase === "connected",
+    seedPatch,
+  );
   const setValue = useCallback(
     (sortOrder: SidebarProjectSortOrder) => {
-      if (anyServerStoresIt) {
+      if (anyConnectedServerStoresIt) {
         updateShared({
           sharedSidebarProjectSortOrder: sortOrder,
           sidebarProjectSortOrder: sortOrder,
@@ -625,9 +1004,108 @@ export function useSidebarProjectSortOrder(
         void persistClientSettingsPatch({ sidebarProjectSortOrder: sortOrder });
       }
     },
-    [anyServerStoresIt, updateShared],
+    [anyConnectedServerStoresIt, updateShared],
   );
   return [value, setValue] as const;
+}
+
+export function resolveSidebarProjectGroupingMode(
+  settings: {
+    readonly sharedSidebarProjectGroupingMode?: SidebarProjectGroupingMode | undefined;
+    readonly sidebarProjectGroupingMode: SidebarProjectGroupingMode;
+  },
+  serverStoresIt: boolean,
+): SidebarProjectGroupingMode {
+  return serverStoresIt && settings.sharedSidebarProjectGroupingMode !== undefined
+    ? settings.sharedSidebarProjectGroupingMode
+    : settings.sidebarProjectGroupingMode;
+}
+
+/**
+ * The sidebar's global project grouping mode and its setter. Reads the synced
+ * server value when supported and set, falling back to this device's local
+ * `sidebarProjectGroupingMode`.
+ */
+function useSidebarProjectGroupingMode(
+  fallbackEnvironmentId?: EnvironmentId | null,
+): readonly [SidebarProjectGroupingMode, (groupingMode: SidebarProjectGroupingMode) => void] {
+  const primaryEnvironment = usePrimaryEnvironment();
+  const { environments } = useEnvironments();
+  const effectiveFallbackId =
+    fallbackEnvironmentId !== undefined
+      ? fallbackEnvironmentId
+      : (environments.find((environment) => environment.connection.phase === "connected")
+          ?.environmentId ?? null);
+  const source = pickSharedPreferenceSource({
+    environments,
+    primaryEnvironmentId: primaryEnvironment?.environmentId ?? null,
+    fallbackEnvironmentId: effectiveFallbackId,
+    capability: "sidebarProjectGroupingMode",
+    hasExplicitValue: hasExplicitServerSidebarProjectGroupingMode,
+  });
+  const settings = useSharedPreferenceSettings(
+    source?.environmentId ?? null,
+    source?.serverConfig?.settings ?? DEFAULT_SERVER_SETTINGS,
+  );
+  const serverStoresIt =
+    source?.serverConfig?.environment.capabilities.sidebarProjectGroupingMode === true;
+  const value = resolveSidebarProjectGroupingMode(settings, serverStoresIt);
+  const anyConnectedServerStoresIt = environments.some(
+    (environment) =>
+      environment.connection.phase === "connected" &&
+      environment.serverConfig?.environment.capabilities.sidebarProjectGroupingMode === true,
+  );
+  const connectedSourceId = source?.connection.phase === "connected" ? source.environmentId : null;
+  const updateShared = useUpdateSettingsTarget(connectedSourceId);
+  const serverSettings = source?.serverConfig?.settings;
+  const seedPatch = useMemo(
+    () =>
+      serverSettings
+        ? sidebarProjectGroupingModeSeedPatch(serverSettings, settings.sidebarProjectGroupingMode)
+        : null,
+    [serverSettings, settings.sidebarProjectGroupingMode],
+  );
+  useSeedUntouchedServer(
+    "projectGroupingMode",
+    source?.environmentId ?? null,
+    serverStoresIt && source?.connection.phase === "connected",
+    seedPatch,
+  );
+  const setValue = useCallback(
+    (groupingMode: SidebarProjectGroupingMode) => {
+      if (anyConnectedServerStoresIt) {
+        updateShared({
+          sharedSidebarProjectGroupingMode: groupingMode,
+          sidebarProjectGroupingMode: groupingMode,
+        });
+      } else {
+        void persistClientSettingsPatch({ sidebarProjectGroupingMode: groupingMode });
+      }
+    },
+    [anyConnectedServerStoresIt, updateShared],
+  );
+  return [value, setValue] as const;
+}
+
+/**
+ * Effective project grouping settings for the sidebar and logical-project consumers:
+ * combines the synced global `sidebarProjectGroupingMode` with device-local per-project
+ * `sidebarProjectGroupingOverrides`.
+ */
+export function useProjectGroupingSettings(
+  fallbackEnvironmentId?: EnvironmentId | null,
+): ProjectGroupingSettings {
+  const [sidebarProjectGroupingMode] = useSidebarProjectGroupingMode(fallbackEnvironmentId);
+  const sidebarProjectGroupingOverrides = useClientSettings(
+    (settings) => settings.sidebarProjectGroupingOverrides,
+  );
+  return useMemo(
+    () => ({
+      sidebarProjectGroupingMode,
+      sidebarProjectGroupingOverrides,
+    }),
+    [sidebarProjectGroupingMode, sidebarProjectGroupingOverrides],
+  );
 }
 
 /**
@@ -786,6 +1264,7 @@ export function __resetClientSettingsPersistenceForTests(): void {
   deferredClientSettingsPatchCount = 0;
   clientSettingsListeners.clear();
   clientSettingsHydrationListeners.clear();
+  seededSharedSidebarPreferences.clear();
 }
 
 export function __setClientSettingsForTests(settings: ClientSettings): void {
@@ -793,6 +1272,7 @@ export function __setClientSettingsForTests(settings: ClientSettings): void {
   clientSettingsSnapshot = settings;
   clientSettingsHydrationStatus = "ready";
   clientSettingsHydrationPromise = null;
+  seededSharedSidebarPreferences.clear();
 }
 
 /** Days a waiting question sits in Needs You before it moves to the Older fold. */

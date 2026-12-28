@@ -1,4 +1,5 @@
 import {
+  type AssetResource,
   type DeviceListInput,
   AuthAccessReadScope,
   AuthAccessWriteScope,
@@ -292,6 +293,10 @@ export const requiredScopeForDeviceList = (input: DeviceListInput): AuthEnvironm
   input.retryHostId || input.updateTool
     ? AuthOrchestrationOperateScope
     : AuthOrchestrationReadScope;
+
+/** Most asset links need only read access. An image from a diff needs what the diff itself needs. */
+export const requiredScopeForAssetUrl = (resource: AssetResource): AuthEnvironmentScope =>
+  resource._tag === "review-image" ? AuthReviewWriteScope : AuthOrchestrationReadScope;
 
 /**
  * Whether a session belongs to this environment's owner. Only the owner's computers may register

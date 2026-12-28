@@ -1,6 +1,7 @@
 import {
   ORCHESTRATION_V2_WS_METHODS,
   type EnvironmentId,
+  type OrchestrationV2SettledCountsByProject,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ShellStreamItem,
   type ServerConfig,
@@ -35,6 +36,8 @@ export interface EnvironmentShellState {
   readonly snapshot: Option.Option<OrchestrationV2ShellSnapshot>;
   readonly status: EnvironmentShellStatus;
   readonly error: Option.Option<string>;
+  /** True once this environment holds a full (non-unsettledOnly) authoritative snapshot. */
+  readonly snapshotHasSettled?: boolean;
 }
 
 const EMPTY_SHELL_STATE: EnvironmentShellState = {
@@ -67,9 +70,14 @@ export class SettledThreadsOnDemand extends Context.Service<
 }
 
 const SHELL_SYNCHRONIZATION_ERROR_MESSAGE = "Could not synchronize environment data.";
-const SHELL_WAKE_REFRESH_DELAY = "1 second";
+interface ShellRefreshOptions {
+  /** Give the visible thread a head start after a successful socket probe. */
+  readonly wakeDelayMs?: number;
+}
 
-export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")(function* () {
+export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")(function* (
+  options?: ShellRefreshOptions,
+) {
   const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
   const cache = yield* Persistence.EnvironmentCacheStore;
   const snapshotLoader = yield* ShellSnapshotLoader.ShellSnapshotLoader;
@@ -191,7 +199,10 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
     const initial = yield* SubscriptionRef.get(state);
     let waiting = yield* Ref.get(awaitingCompletion);
     let next = initial;
+    const currentRequestedSettled = yield* Ref.get(requestedSettled);
+    const priorSnapshotHasSettled = yield* Ref.get(snapshotHasSettled);
     let receivedSnapshot = false;
+    let receivedAuthoritativeSnapshot = false;
     for (const item of items) {
       if (item.kind === "synchronized") {
         waiting = false;
@@ -220,10 +231,15 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
             });
       if (nextSnapshot === null) continue;
       receivedSnapshot ||= item.kind === "snapshot";
+      receivedAuthoritativeSnapshot ||=
+        item.kind === "snapshot" && item.resolvedRepositoryIdentityRoots === undefined;
       next = {
         snapshot: Option.some(nextSnapshot),
         status: waiting ? "synchronizing" : "live",
         error: Option.none(),
+        snapshotHasSettled: receivedAuthoritativeSnapshot
+          ? currentRequestedSettled
+          : (next.snapshotHasSettled ?? priorSnapshotHasSettled),
       };
     }
     yield* Ref.set(awaitingCompletion, waiting);
@@ -231,11 +247,13 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
     if (Option.isSome(next.snapshot)) {
       yield* Ref.set(latestLiveSnapshot, next.snapshot);
     }
-    yield* SubscriptionRef.set(state, next);
     if (receivedSnapshot) {
       yield* Ref.set(hasAuthoritativeSnapshot, true);
-      yield* Ref.set(snapshotHasSettled, yield* Ref.get(requestedSettled));
+      if (receivedAuthoritativeSnapshot) {
+        yield* Ref.set(snapshotHasSettled, currentRequestedSettled);
+      }
     }
+    yield* SubscriptionRef.set(state, next);
     if (next.snapshot !== initial.snapshot && Option.isSome(next.snapshot)) {
       yield* Queue.offer(persistence, next.snapshot.value);
     }
@@ -243,7 +261,7 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
 
   // After the open thread's own refresh, so a returning user sees that first.
   const foregroundResubscriptions = supervisor.wakeConfirmed.pipe(
-    Stream.mapEffect(() => Effect.sleep(SHELL_WAKE_REFRESH_DELAY)),
+    Stream.mapEffect(() => Effect.sleep(options?.wakeDelayMs ?? 1000)),
   );
   const settledRequests = Option.match(settledOnDemand, {
     onNone: () => Stream.empty,
@@ -348,10 +366,10 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
   return state;
 });
 
-function shellStateChanges(environmentId: EnvironmentId) {
+function shellStateChanges(environmentId: EnvironmentId, options?: ShellRefreshOptions) {
   return followStreamInEnvironment(
     environmentId,
-    Stream.unwrap(makeEnvironmentShellState().pipe(Effect.map(SubscriptionRef.changes))),
+    Stream.unwrap(makeEnvironmentShellState(options).pipe(Effect.map(SubscriptionRef.changes))),
   );
 }
 
@@ -468,9 +486,10 @@ export function createEnvironmentShellAtoms<R, E>(
     | R,
     E
   >,
+  options?: ShellRefreshOptions,
 ) {
   const stateAtom = Atom.family((environmentId: EnvironmentId) =>
-    runtime.atom(shellStateChanges(environmentId), {
+    runtime.atom(shellStateChanges(environmentId, options), {
       initialValue: EMPTY_SHELL_STATE,
     }),
   );
@@ -481,10 +500,95 @@ export function createEnvironmentShellAtoms<R, E>(
     ).pipe(Atom.withLabel(`environment-shell-state-value:${environmentId}`)),
   );
 
+  const settledCountsByEnvironmentAtom = Atom.family(
+    (catalogValueAtom: Atom.Atom<EnvironmentCatalogState>) =>
+      createEnvironmentSettledCountsAtom({
+        catalogValueAtom,
+        shellStateValueAtom: stateValueAtom,
+      }),
+  );
+
   return {
     stateAtom,
     stateValueAtom,
+    settledCountsByEnvironmentAtom,
   };
+}
+
+const EMPTY_SETTLED_COUNTS_BY_PROJECT: OrchestrationV2SettledCountsByProject = {};
+
+function settledCountsRecordsEqual(
+  left: OrchestrationV2SettledCountsByProject | null,
+  right: OrchestrationV2SettledCountsByProject | null,
+): boolean {
+  if (left === right) return true;
+  if (left === null || right === null) return false;
+  const leftKeys = Object.keys(left);
+  const rightKeys = Object.keys(right);
+  if (leftKeys.length !== rightKeys.length) return false;
+  for (const key of leftKeys) {
+    const leftEntry = left[key as keyof typeof left];
+    const rightEntry = right[key as keyof typeof right];
+    if (
+      leftEntry === undefined ||
+      rightEntry === undefined ||
+      leftEntry.total !== rightEntry.total ||
+      leftEntry.automation !== rightEntry.automation
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function settledCountsMapsEqual(
+  left: ReadonlyMap<EnvironmentId, OrchestrationV2SettledCountsByProject | null>,
+  right: ReadonlyMap<EnvironmentId, OrchestrationV2SettledCountsByProject | null>,
+): boolean {
+  if (left.size !== right.size) return false;
+  for (const [environmentId, leftValue] of left) {
+    if (!right.has(environmentId)) return false;
+    if (!settledCountsRecordsEqual(leftValue, right.get(environmentId) ?? null)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Per-environment map of omitted settled thread counts for clients that load
+ * settled threads on demand. Maps each loaded environment to:
+ * - `OrchestrationV2SettledCountsByProject` when `unsettledOnly` omitted counts are known
+ *   (or `{}` once the full snapshot including settled threads has loaded),
+ * - `null` when an environment holds a trimmed snapshot from an older server
+ *   that did not report `settledCountsByProject`.
+ * Environments without a loaded snapshot are omitted from the map.
+ */
+export function createEnvironmentSettledCountsAtom(input: {
+  readonly catalogValueAtom: Atom.Atom<EnvironmentCatalogState>;
+  readonly shellStateValueAtom: (environmentId: EnvironmentId) => Atom.Atom<EnvironmentShellState>;
+}): Atom.Atom<ReadonlyMap<EnvironmentId, OrchestrationV2SettledCountsByProject | null>> {
+  let previous: ReadonlyMap<EnvironmentId, OrchestrationV2SettledCountsByProject | null> =
+    new Map();
+  return Atom.make((get) => {
+    const next = new Map<EnvironmentId, OrchestrationV2SettledCountsByProject | null>();
+    for (const environmentId of enabledEnvironmentIds(get(input.catalogValueAtom))) {
+      const state = get(input.shellStateValueAtom(environmentId));
+      if (Option.isNone(state.snapshot)) continue;
+      if (state.snapshot.value.settledCountsByProject !== undefined) {
+        next.set(environmentId, state.snapshot.value.settledCountsByProject);
+      } else if (state.snapshotHasSettled === true) {
+        next.set(environmentId, EMPTY_SETTLED_COUNTS_BY_PROJECT);
+      } else {
+        next.set(environmentId, null);
+      }
+    }
+    if (settledCountsMapsEqual(previous, next)) {
+      return previous;
+    }
+    previous = next;
+    return next;
+  }).pipe(Atom.withLabel("environment-settled-counts"));
 }
 
 export * from "./models.ts";
@@ -492,3 +596,4 @@ export * from "./shellCommands.ts";
 export * from "./shellReducer.ts";
 export * as ShellSnapshotLoader from "./shellSnapshotHttp.ts";
 export * from "./snapshots.ts";
+export { createSessionRefresh } from "./sessionRefresh.ts";

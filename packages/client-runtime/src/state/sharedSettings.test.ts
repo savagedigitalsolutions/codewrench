@@ -539,3 +539,72 @@ describe("shared sidebar Hide automation and project sort order", () => {
     expect(filterSharedServerPatch(patch, undefined)).toEqual({});
   });
 });
+
+describe("shared sidebar project grouping mode", () => {
+  it.each(["repository", "repository_path", "separate"] as const)(
+    "gates sharedSidebarProjectGroupingMode (%s) behind sidebarProjectGroupingMode rather than sidebarThreadOrder",
+    (mode) => {
+      const patch = { sharedSidebarProjectGroupingMode: mode };
+      expect(splitSharedServerPatch(patch)).toEqual({
+        sharedPatch: patch,
+        localPatch: {},
+      });
+      expect(filterSharedServerPatch(patch, { sidebarProjectGroupingMode: true })).toEqual(patch);
+      for (const capabilities of [
+        undefined,
+        {},
+        { sidebarThreadOrder: true },
+        { sidebarThreadOrder: true, sidebarProjectGroupingMode: false },
+      ]) {
+        expect(filterSharedServerPatch(patch, capabilities)).toEqual({});
+        expect(
+          pickSharedServerSettings({ ...DEFAULT_SERVER_SETTINGS, ...patch }, capabilities),
+        ).not.toHaveProperty("sharedSidebarProjectGroupingMode");
+      }
+      expect(
+        pickSharedServerSettings(
+          { ...DEFAULT_SERVER_SETTINGS, ...patch },
+          { sidebarProjectGroupingMode: true },
+        ),
+      ).toMatchObject(patch);
+    },
+  );
+
+  it("does not report an older sidebarThreadOrder-only server as out of sync, and does once updated", () => {
+    const primaryCapabilities = {
+      ...currentCapabilities,
+      sidebarThreadOrder: true,
+      sidebarProjectGroupingMode: true,
+    };
+    const primarySettings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      sharedSidebarProjectGroupingMode: "separate" as const,
+    };
+    const olderThreadOrderServer = {
+      environmentId: boxId,
+      label: "older-server",
+      syncEligible: true,
+      settings: DEFAULT_SERVER_SETTINGS,
+      capabilities: {
+        ...currentCapabilities,
+        sidebarThreadOrder: true,
+      },
+    };
+    expect(
+      findSharedSettingsMismatches({
+        primaryEnvironmentId: primaryId,
+        primarySettings,
+        primaryCapabilities,
+        environments: [olderThreadOrderServer],
+      }),
+    ).toEqual([]);
+    expect(
+      findSharedSettingsMismatches({
+        primaryEnvironmentId: primaryId,
+        primarySettings,
+        primaryCapabilities,
+        environments: [{ ...olderThreadOrderServer, capabilities: primaryCapabilities }],
+      }),
+    ).toEqual([{ environmentId: boxId, label: "older-server" }]);
+  });
+});

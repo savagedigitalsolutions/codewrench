@@ -15,6 +15,7 @@ import type {
   DirectorItemId,
   Director2Settings,
   DirectorPriority,
+  ThreadId,
 } from "@t3tools/contracts";
 import * as NodeOS from "node:os";
 
@@ -34,17 +35,23 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as AgentGoals from "../agents/AgentGoals.ts";
 import * as AgentWorkspace from "../agents/AgentWorkspace.ts";
 import { ServerConfig } from "../config.ts";
+import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import { forkParked } from "../serverActivation.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
+import { isClaudeOnlyLane } from "./ClaudeOnlyLanes.ts";
+import { computeDailySplit, type DailySplitItem, type LaneOrgInfo } from "./DirectorCheckFold.ts";
 import { HEARTBEAT_MS, iso } from "./DirectorDecide.ts";
+import { readDirectorDigest } from "./DirectorDigest.ts";
 import * as DirectorDispatch from "./DirectorDispatch.ts";
 import * as DirectorSessions from "./DirectorSessions.ts";
 import * as DirectorStore from "./DirectorStore.ts";
+import { INTAKE_QUESTION_LIMIT } from "./DirectorUrgency.ts";
 import * as Evidence from "./Evidence.ts";
 import {
   DEFAULT_SCOUT_CAPS,
   isOpenItemState,
   laneFor,
+  scoutFindingJobKind,
   scoutRouteAgent,
   reconcileScout,
   recordOpened,
@@ -57,16 +64,23 @@ import {
   type ScoutSource,
 } from "./ScoutReconcile.ts";
 import {
+  GOAL_REPLAN_COOLDOWN_MS,
+  REVENUE_SUPPLY_COOLDOWN_MS,
   agentStateFindings,
   failureSpikeFindings,
   goalInitiatives,
   goalPlannerAsk,
+  departmentsWithWaitingRevenue,
+  goalsForRevenueSupply,
   goalsNeedingSteps,
+  hasReadyRevenueItem,
   healthProbeFinding,
+  isPrivateScoutGoal,
   leadProbeFinding,
   providerFindings,
   pullRequestFindings,
   pullRequestsWaitingOnOwner,
+  revenueSupplyAsk,
   scheduleFindings,
   stoppedThreadFindings,
   type ScoutGoalView,
@@ -92,7 +106,12 @@ const BOARD_ITEM_REF_RE = /\bitem_[a-zA-Z0-9_-]+\b/g;
 const reconcilableWaitingAcceptance = (
   item: DirectorItem,
 ): ReadonlyArray<DirectorEvidenceSpec> | null => {
-  if (item.state !== "needs_owner" || item.handlingReason || item.acceptance.length === 0) {
+  if (
+    item.state !== "needs_owner" ||
+    item.questionKind === "allow" ||
+    item.handlingReason ||
+    item.acceptance.length === 0
+  ) {
     return null;
   }
   const allReadOnly = item.acceptance.every(
@@ -150,13 +169,16 @@ const INTERVAL_MS: Record<string, number> = {
 /** Cap on what one scout item may spend before it asks Owner to keep going. */
 const ITEM_BUDGET_USD = 5;
 const ITEM_MAX_ATTEMPTS = 2;
-/** The digest is written on the first scan after this hour (UTC; 8 a.m. Eastern). */
-const DIGEST_HOUR_UTC = 12;
+const digestZone = DateTime.zoneMakeNamedUnsafe("America/New_York");
 /** Ledger rows for problems gone this long are dropped; the timeline keeps their story. */
 const LEDGER_KEEP_MS = 30 * 24 * 60 * 60_000;
+/** A queued item held unchanged this long no longer counts as its goal's open work. */
+const HELD_ITEM_STALE_MS = 24 * 60 * 60_000;
 
 const decodeGoalDetail = Schema.decodeUnknownOption(
-  Schema.fromJsonString(Schema.Struct({ goalId: Schema.String })),
+  Schema.fromJsonString(
+    Schema.Struct({ goalId: Schema.String, supplyFor: Schema.optional(Schema.String) }),
+  ),
 );
 
 const dayStart = (now: number) => `${iso(now).slice(0, 10)}T00:00:00.000Z`;
@@ -213,6 +235,7 @@ const DIGEST_QUESTIONS_LISTED = 5;
 
 /** The plain-words digest: what was done, what is in hand, and what needs Owner. */
 const composeDigest = (input: {
+  readonly day: string;
   readonly board: DirectorBoard;
   readonly now: number;
   readonly dryRun: boolean;
@@ -225,6 +248,12 @@ const composeDigest = (input: {
   readonly autoClosed?: ReadonlyArray<string>;
   /** Owners the account rebalance moved (or would move, in its dry run) in the last day. */
   readonly accountMoves?: ReadonlyArray<string>;
+  /** Previous Eastern calendar day (YYYY-MM-DD) covered by the daily split. */
+  readonly splitDay?: string;
+  /** All non-private items that became done during the previous Eastern calendar day. */
+  readonly doneItemsPrevDay?: ReadonlyArray<DailySplitItem>;
+  /** Agent lane org metadata for daily split bucketing. */
+  readonly laneOrgs?: ReadonlyMap<string, LaneOrgInfo>;
 }) => {
   const autoClosed = input.autoClosed ?? [];
   const accountMoves = input.accountMoves ?? [];
@@ -279,13 +308,31 @@ const composeDigest = (input: {
     ...(goals.length > 0 ? [`${goals.length} goal${goals.length === 1 ? "" : "s"} in hand.`] : []),
     ...(input.dryRun ? ["The scout is in its dry run: it lists what it would add."] : []),
   ];
+  const splitItems: ReadonlyArray<DailySplitItem> =
+    input.doneItemsPrevDay ??
+    done.map((item) => ({
+      title: item.title,
+      spec: item.spec,
+      laneAgentId: item.laneAgentId,
+      jobKind: item.jobKind,
+    }));
+  const dailySplit = computeDailySplit(splitItems, input.laneOrgs ?? new Map());
   return {
     summary: [
       parts.join(" "),
+      ...(dailySplit.total > 0 ? [dailySplit.line] : []),
       ...handling.map((item) => `${item.title} — ${handlingLine(item)}`),
     ].join("\n"),
     detail: {
-      day: iso(input.now).slice(0, 10),
+      day: input.day,
+      dailySplit: {
+        ...(input.splitDay === undefined ? {} : { day: input.splitDay }),
+        total: dailySplit.total,
+        actualPct: dailySplit.actualPct,
+        targetPct: dailySplit.targetPct,
+        checks: dailySplit.checks,
+        checkSharePct: dailySplit.checkSharePct,
+      },
       done: titles(done).slice(0, 20),
       doing: titles(doing).slice(0, 20),
       handling: handling.map((item) => ({
@@ -312,7 +359,7 @@ const composeDigest = (input: {
 };
 
 const make = Effect.gen(function* () {
-  const sessions = yield* DirectorSessions.DirectorSessions;
+  const threadManagement = yield* ThreadManagementService;
   const store = yield* DirectorStore.DirectorStore;
   const settings = yield* ServerSettingsService;
   const sql = yield* SqlClient.SqlClient;
@@ -336,7 +383,8 @@ const make = Effect.gen(function* () {
   let lastDeferred: ReadonlyArray<DirectorDeferredFinding> = [];
   let keepsComingBack: ReadonlyArray<string> = [];
   let waitingOnOwner: ReadonlyArray<DirectorWaitingPullRequest> | null = null;
-  let externalQuestions: ReadonlyArray<DirectorWaitingExternalQuestion> = [];
+  /** Null until a read succeeds: "not read yet" must not look like "none open". */
+  let externalQuestions: ReadonlyArray<DirectorWaitingExternalQuestion> | null = null;
   let lastGoals: ReadonlyArray<ScoutGoalView> = [];
   let warnedNoAgent = false;
 
@@ -354,6 +402,15 @@ const make = Effect.gen(function* () {
   const attempt = <A>(effect: Effect.Effect<A, ScoutWorld.ScoutReadError>) =>
     effect.pipe(Effect.result);
 
+  const ownership = (board: DirectorBoard) =>
+    Effect.gen(function* () {
+      return ScoutWorld.scoutPrivacy(
+        yield* agents.list,
+        yield* ScoutWorld.scheduleBindings(sql),
+        board,
+      );
+    });
+
   /** Reads every due part of every switched-on source. */
   const read = (on: Record<ScoutSource, boolean>, now: number, force: boolean) =>
     Effect.gen(function* () {
@@ -363,8 +420,20 @@ const make = Effect.gen(function* () {
         (on.threads &&
           (due("threads:conversations", now, force) || due("threads:pull-requests", now, force))) ||
         (on.health && due("health:failure-spike", now, force));
+      const privacy = yield* Effect.cached(
+        store.board.pipe(
+          Effect.flatMap(ownership),
+          Effect.mapError(
+            () => new ScoutWorld.ScoutReadError({ reason: "Could not verify ownership." }),
+          ),
+        ),
+      );
       const threads = needThreads
-        ? yield* attempt(world.threads)
+        ? yield* attempt(
+            Effect.zipWith(world.threads, privacy, (views, access) =>
+              views.filter(access.visibleThread),
+            ),
+          )
         : Result.succeed<ReadonlyArray<ScoutThreadView>>([]);
       const fromThreads = (
         source: ScoutSource,
@@ -402,7 +471,12 @@ const make = Effect.gen(function* () {
                 title: pr.title,
                 url: pr.url,
               }));
-              scans.push(pullRequestFindings(prs.success.views, now, prs.success.unreadable));
+              // A delayed site review is still checked by the kernel. Do not start
+              // another worker to finish it while the hold is in force.
+              const actionable = prs.success.views.filter(
+                (pr) => !pr.labels.some((label) => label.toLowerCase() === "held:impact-hold"),
+              );
+              scans.push(pullRequestFindings(actionable, now, prs.success.unreadable));
             }
           }
         }
@@ -430,7 +504,11 @@ const make = Effect.gen(function* () {
         }
         if (due("health:schedules", now, force)) {
           mark("health:schedules");
-          const tasks = yield* attempt(world.schedules);
+          const tasks = yield* attempt(
+            Effect.zipWith(world.schedules, privacy, (views, access) =>
+              views.filter(access.visibleSchedule),
+            ),
+          );
           scans.push(
             Result.isFailure(tasks)
               ? failed("health", "health:schedules", tasks.failure.reason)
@@ -536,14 +614,22 @@ const make = Effect.gen(function* () {
   const itemViews = (ids: ReadonlyArray<string>) =>
     ids.length === 0
       ? Effect.succeed(new Map<DirectorItemId, ScoutItemView>())
-      : sql<{ id: string; state: DirectorItem["state"]; updated_at: string }>`
-          SELECT id, state, updated_at FROM director_items WHERE id IN ${sql.in(ids)}`.pipe(
+      : sql<{ id: string; state: DirectorItem["state"]; updated_at: string; withdrawn: number }>`
+          SELECT id, state, updated_at, state = 'cancelled' AND EXISTS (
+            SELECT 1 FROM director_events WHERE item_id = i.id AND kind = 'item.source_cleared'
+              AND at = i.updated_at
+          ) AS withdrawn FROM director_items i WHERE id IN ${sql.in(ids)}`.pipe(
           Effect.map(
             (rows) =>
               new Map(
                 rows.map((row) => [
                   row.id as DirectorItemId,
-                  { id: row.id as DirectorItemId, state: row.state, updatedAt: row.updated_at },
+                  {
+                    id: row.id as DirectorItemId,
+                    state: row.state,
+                    updatedAt: row.updated_at,
+                    withdrawnBySource: row.withdrawn === 1,
+                  },
                 ]),
               ),
           ),
@@ -571,9 +657,14 @@ const make = Effect.gen(function* () {
   const dryRunPlan = (scans: ReadonlyArray<ScoutScan>, now: number, board: DirectorBoard) =>
     Effect.gen(function* () {
       const team = yield* routeAgents;
+      const privacy = yield* ownership(board);
       const plan = reconcileScout({
         scans,
-        ledger: [...dryLedger.values()],
+        openObjectives: board.items
+          .filter((item) => isOpenItemState(item.state))
+          .map((item) => item.acceptance),
+        openQuestions: board.items.filter((item) => item.state === "needs_owner").length,
+        ledger: [...dryLedger.values()].filter((row) => !privacy.privateSource(row.key)),
         items: dryItems,
         createdToday: new Map(),
         caps: DEFAULT_SCOUT_CAPS,
@@ -628,12 +719,18 @@ const make = Effect.gen(function* () {
   const livePlan = (scans: ReadonlyArray<ScoutScan>, now: number, board: DirectorBoard) =>
     Effect.gen(function* () {
       const at = iso(now);
-      const ledger = yield* readLedger;
+      const privacy = yield* ownership(board);
+      // Losing visibility is not evidence that an earlier finding has cleared.
+      const ledger = (yield* readLedger).filter((row) => !privacy.privateSource(row.key));
       const ids = ledger.flatMap((row) =>
         [row.itemId, row.reviewItemId].filter((id) => id !== null),
       );
       const plan = reconcileScout({
         scans,
+        openObjectives: board.items
+          .filter((item) => isOpenItemState(item.state))
+          .map((item) => item.acceptance),
+        openQuestions: board.items.filter((item) => item.state === "needs_owner").length,
         ledger,
         items: yield* itemViews(ids),
         createdToday: yield* createdToday(now),
@@ -651,15 +748,22 @@ const make = Effect.gen(function* () {
       yield* sql.withTransaction(
         Effect.forEach(plan.ledger, (row) => writeLedger(row, at), { discard: true }),
       );
-      for (const row of yield* clearedWaitingItems.pipe(Effect.orElseSucceed(() => [])))
+      for (const row of yield* clearedWaitingItems.pipe(Effect.orElseSucceed(() => []))) {
+        if (
+          privacy.privateItem(row.id) ||
+          (row.source_key && privacy.privateSource(row.source_key))
+        )
+          continue;
         yield* store
           .closeFromSource({
             itemId: row.id as DirectorItemId,
             reason: `the scout no longer finds it (${row.source_key ?? "an earlier scan"}).`,
           })
           .pipe(Effect.ignore);
+      }
       if (Option.isSome(evidence)) {
         for (const item of board.items) {
+          if (privacy.privateItem(item.id) || privacy.privateThread(item.threadId)) continue;
           const acceptance = reconcilableWaitingAcceptance(item);
           if (acceptance === null) continue;
           const result = yield* evidence.value
@@ -669,6 +773,7 @@ const make = Effect.gen(function* () {
             yield* store
               .closeFromSource({
                 itemId: item.id,
+                verifiedRevision: item.revision,
                 reason: result.value.detail || "its acceptance evidence now passes.",
               })
               .pipe(Effect.ignore);
@@ -685,6 +790,12 @@ const make = Effect.gen(function* () {
             .listCheckIns({ status: "pending", needsOwner: true, limit: 100 })
             .pipe(Effect.orElseSucceed(() => ({ checkIns: [] })));
           for (const checkIn of pending.checkIns) {
+            if (
+              isClaudeOnlyLane(checkIn.agentId) ||
+              privacy.privateGoal(checkIn.goalId) ||
+              privacy.privateThread(checkIn.threadId)
+            )
+              continue;
             const text = checkIn.needsFromOwner ?? "";
             const refs = [...new Set(text.match(BOARD_ITEM_REF_RE) ?? [])];
             if (refs.length === 0) continue;
@@ -739,15 +850,15 @@ const make = Effect.gen(function* () {
               const result = yield* store.command(
                 {
                   ...defaults,
-                  ...(finding.review || finding.source === "leads"
-                    ? { jobKind: "copy" as const }
-                    : {}),
+                  jobKind: scoutFindingJobKind(finding),
                   title: finding.title,
                   spec: finding.spec,
                   acceptance: [...finding.acceptance],
                   expectedMinutes: finding.expectedMinutes,
                 },
                 "system",
+                undefined,
+                finding.key,
               );
               const id = result.itemId!;
               const review = finding.review;
@@ -763,6 +874,8 @@ const make = Effect.gen(function* () {
                       dependsOn: [id],
                     },
                     "system",
+                    undefined,
+                    finding.key,
                   )).itemId!
                 : null;
               yield* writeLedger(recordOpened(row, id, now, reviewId), at);
@@ -788,7 +901,7 @@ const make = Effect.gen(function* () {
               ),
             ),
           );
-        created.push({ key: finding.key, title: finding.title, itemId });
+        if (itemId !== null) created.push({ key: finding.key, title: finding.title, itemId });
       }
       // Problems long gone leave the ledger; their story stays on the timeline.
       yield* sql`DELETE FROM director_scout_findings
@@ -796,10 +909,46 @@ const make = Effect.gen(function* () {
       return { plan, created };
     });
 
+  /** What the kernel checks before it starts each queued item, beyond the item itself. */
+  const startFacts = Effect.gen(function* () {
+    const rows = yield* sql<{
+      id: string;
+      approved: number;
+      outcome: string;
+      dependency: string | null;
+    }>`
+      SELECT i.id, i.owner_approved_at IS NOT NULL AS approved,
+        coalesce(a.status, 'active') AS outcome,
+        CASE WHEN d.value IS NULL THEN NULL ELSE coalesce(o.state, 'missing') END AS dependency
+      FROM director_items i
+      LEFT JOIN director_initiatives a ON a.id = i.initiative_id
+      LEFT JOIN json_each(i.depends_on_json) d
+      LEFT JOIN director_items o ON o.id = d.value
+      WHERE i.state = 'queued'`;
+    const facts = new Map<
+      string,
+      { approved: boolean; outcome: string; dependencies: Array<string> }
+    >();
+    for (const row of rows) {
+      const item = facts.get(row.id) ?? {
+        approved: row.approved === 1,
+        outcome: row.outcome,
+        dependencies: [],
+      };
+      if (row.dependency !== null) item.dependencies.push(row.dependency);
+      facts.set(row.id, item);
+    }
+    return facts;
+  });
+
   /** Each goal is one outcome on the board, in step with the goal; quiet goals get next steps. */
   const syncGoals = (board: DirectorBoard, dryRun: boolean, now: number) =>
     Effect.gen(function* () {
-      const goals = yield* world.goals;
+      const source = yield* world.goals;
+      const privacy = ScoutWorld.scoutPrivacy(yield* agents.list);
+      const goals = source.filter(
+        (goal) => !isPrivateScoutGoal(goal) && !privacy.privateGoal(goal.id),
+      );
       lastGoals = goals;
       const byGoal = new Map(
         board.initiatives.flatMap((initiative) =>
@@ -807,7 +956,8 @@ const make = Effect.gen(function* () {
         ),
       );
       const wanted = goalInitiatives(goals);
-      const wantedIds = new Set(wanted.map((goal) => goal.goalId));
+      // A hidden goal is still present. Never retire its existing outcome as deleted.
+      const wantedIds = new Set(source.map((goal) => goal.id));
       for (const goal of wanted) {
         const initiative = byGoal.get(goal.goalId);
         if (initiative === undefined) {
@@ -841,92 +991,251 @@ const make = Effect.gen(function* () {
       }
       // A deleted goal ends its outcome.
       for (const [goalId, initiative] of byGoal)
-        if (!wantedIds.has(goalId) && initiative.status === "active" && !dryRun)
+        if (
+          !privacy.privateGoal(goalId) &&
+          !wantedIds.has(goalId) &&
+          initiative.status === "active" &&
+          !dryRun
+        )
           yield* store.command(
             { _tag: "initiative.update", initiativeId: initiative.id, status: "done" },
             "system",
           );
 
-      // Next steps, once a day, for goals with nothing open. A new outcome is broken down by the
-      // kernel's own planner turn, so it counts as asked today.
+      if (!dryRun && (board.paused || board.hold !== null)) return;
+      // Proactive next-step replenishment on a 4-hour rolling cooldown for active goals with no
+      // queued/running/verifying work. Items parked in `needs_owner` do not starve replenishment,
+      // and a freshly created outcome counts as recently planned while its initial breakdown runs.
+      const replanSinceMs = now - GOAL_REPLAN_COOLDOWN_MS;
+      const replanSince = iso(replanSinceMs);
       const asked = yield* sql<{ detail_json: string | null }>`
         SELECT detail_json FROM director_events
-        WHERE kind = 'scout.goal_planned' AND at >= ${dayStart(now)}`;
-      const askedToday = new Set<string>();
+        WHERE kind = 'scout.goal_planned' AND at >= ${replanSince}`;
+      const askedRecently = new Set<string>();
       for (const row of asked) {
         const detail = row.detail_json === null ? Option.none() : decodeGoalDetail(row.detail_json);
-        if (Option.isSome(detail)) askedToday.add(detail.value.goalId);
+        if (Option.isSome(detail)) askedRecently.add(detail.value.goalId);
       }
       for (const [goalId, initiative] of byGoal)
-        if (Date.parse(initiative.createdAt) >= Date.parse(dayStart(now))) askedToday.add(goalId);
-      const openItems = new Map<string, number>();
+        if (Date.parse(initiative.createdAt) >= replanSinceMs) askedRecently.add(goalId);
+      // A goal's open work is work that can still move it. Queued items under a paused outcome,
+      // and queued items held unchanged for over a day, no longer keep the goal from new steps
+      // (2026-12-20); they stay on the board for the Director to close or restart.
+      const activeItems = new Map<string, number>();
       for (const item of board.items) {
-        if (!isOpenItemState(item.state) || item.initiativeId === null) continue;
+        if (
+          (item.state !== "queued" && item.state !== "running" && item.state !== "verifying") ||
+          item.initiativeId === null
+        )
+          continue;
         const initiative = board.initiatives.find((i) => i.id === item.initiativeId);
-        if (initiative?.goalId)
-          openItems.set(initiative.goalId, (openItems.get(initiative.goalId) ?? 0) + 1);
+        if (!initiative?.goalId) continue;
+        if (
+          item.state === "queued" &&
+          (initiative.status === "paused" ||
+            ((item.holdReason !== null || item.questionsHold === true) &&
+              now - Date.parse(item.updatedAt) > HELD_ITEM_STALE_MS))
+        )
+          continue;
+        activeItems.set(initiative.goalId, (activeItems.get(initiative.goalId) ?? 0) + 1);
       }
-      for (const goal of goalsNeedingSteps(goals, openItems, askedToday, now)) {
+      // A saturated server can still be waiting for a slot after the cooldown.
+      // Reconcile stranded retired-lane or completion-superseded queued planner
+      // runs first, then preserve the unheld-superseded guard across planner
+      // moves. Compare request times so a slow earlier turn finishing late
+      // cannot mask a fresh ask.
+      if (
+        !dryRun &&
+        board.directorAgentId !== null &&
+        Object.hasOwn(dispatch, "reconcileSupersededPlannerRuns") &&
+        dispatch.reconcileSupersededPlannerRuns !== undefined
+      ) {
+        yield* dispatch
+          .reconcileSupersededPlannerRuns({ directorAgentId: board.directorAgentId })
+          .pipe(Effect.ignore);
+      }
+      const pendingPlans = yield* sql<{
+        message_id: string;
+        requested_at: string;
+        replaceable: number;
+      }>`
+        SELECT json_extract(payload_json, '$.userMessageId') AS message_id, requested_at,
+          (status = 'queued' AND json_extract(payload_json, '$.admissionHoldReason') IS NULL) AS replaceable
+        FROM orchestration_v2_projection_runs
+        WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+          AND thread_id GLOB 'director-planner:*'
+          AND json_extract(payload_json, '$.userMessageId') GLOB 'director-planner:scout-goal:*'`;
+      const queued = new Map<string, string>();
+      let oldest = iso(now);
+      for (const plan of pendingPlans) {
+        const goalId = DirectorDispatch.plannerScoutGoalId(plan.message_id);
+        if (goalId === null || askedRecently.has(goalId)) continue;
+        if (!plan.replaceable || !plan.requested_at) askedRecently.add(goalId);
+        else if (!/:\d+$/.test(plan.message_id)) {
+          // Legacy daily-bucket (YYYY-MM-DD) unheld queued runs are never fresh asks from
+          // current 4-hour bucket replanning; if reconciliation could not cancel them, do not
+          // let them newly deadlock replanning.
+          continue;
+        } else {
+          if (plan.requested_at < oldest) oldest = plan.requested_at;
+          if (plan.requested_at > (queued.get(goalId) ?? "")) queued.set(goalId, plan.requested_at);
+        }
+      }
+      if (queued.size > 0) {
+        const completed = yield* sql<{ message_id: string; requested_at: string }>`
+          SELECT json_extract(payload_json, '$.userMessageId') AS message_id, requested_at
+          FROM orchestration_v2_projection_runs
+          WHERE status = 'completed' AND requested_at > ${oldest}
+            AND completed_at BETWEEN requested_at AND ${iso(now)}
+            AND thread_id GLOB 'director-planner:*'
+            AND json_extract(payload_json, '$.userMessageId') GLOB 'director-planner:scout-goal:*'`;
+        for (const plan of completed) {
+          const goalId = DirectorDispatch.plannerScoutGoalId(plan.message_id);
+          if (goalId === null) continue;
+          const pending = queued.get(goalId);
+          if (pending !== undefined && plan.requested_at > pending) queued.delete(goalId);
+        }
+        for (const goalId of queued.keys()) askedRecently.add(goalId);
+      }
+      // With no revenue item ready, each sales department is asked for its next one, at most once
+      // a day. The filing limits stay as they are, so nothing is asked while they would refuse it.
+      // A goal with no open work gets the ordinary ask for its next steps instead.
+      const plannable = goals.filter((goal) => byGoal.get(goal.id)?.status === "active");
+      const quiet = new Set(goalsNeedingSteps(plannable, activeItems, askedRecently, now));
+      const supply = new Set<string>();
+      if (
+        board.items.filter((item) => item.state === "needs_owner").length <=
+          INTAKE_QUESTION_LIMIT &&
+        !hasReadyRevenueItem(board, goals, yield* startFacts, now)
+      ) {
+        const rows = yield* sql<{ detail_json: string | null }>`
+          SELECT detail_json FROM director_events
+          WHERE kind = ${dryRun ? "scout.would_plan" : "scout.goal_planned"}
+            AND at > ${iso(now - REVENUE_SUPPLY_COOLDOWN_MS)}`;
+        const departments = new Set([
+          ...departmentsWithWaitingRevenue(board, goals),
+          ...[...quiet].map((goal) => goal.agentId),
+        ]);
+        for (const row of rows) {
+          const detail =
+            row.detail_json === null ? Option.none() : decodeGoalDetail(row.detail_json);
+          if (Option.isSome(detail) && detail.value.supplyFor !== undefined)
+            departments.add(detail.value.supplyFor);
+        }
+        const pausedLanes = new Set(board.lanes.filter((l) => l.paused).map((l) => l.agentId));
+        for (const goal of goalsForRevenueSupply(plannable, pausedLanes, {
+          goals: askedRecently,
+          departments,
+        }))
+          supply.add(goal.id);
+      }
+      const replanBucket = Math.floor(now / GOAL_REPLAN_COOLDOWN_MS);
+      for (const goal of plannable.filter((g) => quiet.has(g) || supply.has(g.id))) {
+        const forRevenue = supply.has(goal.id);
+        const detail = { goalId: goal.id, ...(forRevenue ? { supplyFor: goal.agentId } : {}) };
+        const what = forRevenue ? "next revenue item" : "next steps";
         const initiative = byGoal.get(goal.id);
         if (initiative === undefined || initiative.status !== "active") continue;
         if (dryRun) {
           yield* store.appendEvent({
             kind: "scout.would_plan",
             actor: "system",
-            summary: `Would ask the Director for the next steps on "${goal.title}".`,
+            summary: `Would ask the Director for the ${what} on "${goal.title}".`,
             initiativeId: initiative.id,
-            detail: { goalId: goal.id },
+            detail,
           });
           continue;
         }
         if (board.directorAgentId === null) continue;
+        const text = forRevenue
+          ? revenueSupplyAsk(goal, initiative.id)
+          : goalPlannerAsk(goal, initiative.id);
+        if (text === null) continue;
         const sent = yield* dispatch
           .askPlanner({
             directorAgentId: board.directorAgentId,
-            key: `scout-goal:${goal.id}:${iso(now).slice(0, 10)}`,
-            text: goalPlannerAsk(goal, initiative.id),
+            key: `scout-goal:${goal.id}:${replanBucket}`,
+            text,
           })
           .pipe(Effect.orElseSucceed(() => false));
         if (sent)
           yield* store.appendEvent({
             kind: "scout.goal_planned",
             actor: "system",
-            summary: `Asked the Director for the next steps on "${goal.title}".`,
+            summary: `Asked the Director for the ${what} on "${goal.title}".`,
             initiativeId: initiative.id,
-            detail: { goalId: goal.id },
+            detail,
           });
       }
     });
 
   const maybeDigest = (dryRun: boolean, now: number, scanned: number) =>
     Effect.gen(function* () {
-      if (Number(iso(now).slice(11, 13)) < DIGEST_HOUR_UTC) return false;
-      const written = yield* sql<{ n: number }>`
-        SELECT COUNT(*) AS n FROM director_events WHERE kind = 'digest.daily' AND at >= ${dayStart(now)}`;
-      if ((written[0]?.n ?? 0) > 0) return false;
+      const eastern = DateTime.makeZonedUnsafe(now, { timeZone: digestZone });
+      if (DateTime.toParts(eastern).hour < 7) return false;
+      const day = DateTime.formatIsoDate(eastern);
+      const todayStartEastern = DateTime.startOf(eastern, "day");
+      const prevDayStartEastern = DateTime.startOf(
+        DateTime.subtract(todayStartEastern, { days: 1 }),
+        "day",
+      );
+      const splitDay = DateTime.formatIsoDate(prevDayStartEastern);
+      const splitWindowStartUtc = DateTime.formatIso(DateTime.toUtc(prevDayStartEastern));
+      const splitWindowEndUtc = DateTime.formatIso(DateTime.toUtc(todayStartEastern));
+      // Use the wake date even when a late scan finishes writing after midnight.
+      const written = yield* sql`
+        SELECT 1 FROM director_events WHERE kind = 'digest.daily'
+        AND at >= ${DateTime.formatIso(DateTime.startOf(eastern, "day"))}
+        AND COALESCE(json_extract(detail_json, '$.day'), ${day}) = ${day} LIMIT 1`;
+      if (written.length > 0) return false;
       const board = yield* store.board;
+      const privacy = yield* ownership(board);
       // Questions the settlement sweep closed unanswered (StaleRequests.ts) in the last day.
-      const autoClosed = yield* sql<{ readonly title: string | null }>`
-        SELECT json_extract(t.payload_json, '$.title') AS title
+      const autoClosed = yield* sql<{
+        id: string;
+        root: string | null;
+        parent: string | null;
+        title: string | null;
+      }>`
+        SELECT t.thread_id AS id, json_extract(t.payload_json, '$.lineage.rootThreadId') AS root,
+          json_extract(t.payload_json, '$.lineage.parentThreadId') AS parent,
+          json_extract(t.payload_json, '$.title') AS title
         FROM orchestration_v2_projection_runtime_requests r
         JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
         WHERE r.resolved_at >= ${iso(now - 24 * 60 * 60_000)}
           AND json_extract(r.payload_json, '$.closedReason') LIKE 'Closed: No Answer%'
         ORDER BY r.resolved_at`.pipe(
-        Effect.map((rows) => rows.map((row) => row.title ?? "Untitled thread")),
+        Effect.map((rows) =>
+          rows
+            .filter(
+              (row) =>
+                !privacy.privateThread(row.id) &&
+                !privacy.privateThread(row.root) &&
+                !privacy.privateThread(row.parent),
+            )
+            .map((row) => row.title ?? "Untitled thread"),
+        ),
         Effect.orElseSucceed(() => [] as ReadonlyArray<string>),
       );
       // Owners the account rebalance moved between accounts (AccountRebalance.ts).
-      const accountMoves = yield* sql<{ readonly summary: string }>`
-        SELECT summary FROM director_events
+      const accountMoves = yield* sql<{ lane_agent_id: string | null; summary: string }>`
+        SELECT lane_agent_id, summary FROM director_events
         WHERE kind IN ('rebalance.moved', 'rebalance.would_move')
           AND at >= ${iso(now - 24 * 60 * 60_000)}
         ORDER BY sequence`.pipe(
-        Effect.map((rows) => rows.map((row) => row.summary)),
+        Effect.map((rows) =>
+          rows.filter((row) => !isClaudeOnlyLane(row.lane_agent_id)).map((row) => row.summary),
+        ),
         Effect.orElseSucceed(() => [] as ReadonlyArray<string>),
       );
       const current = yield* settings.getSettings;
       const ledger = yield* readLedger;
+      // Legacy findings may have been filed in a different department.
+      const privateSources = new Set(
+        ledger.flatMap((row) =>
+          privacy.privateSource(row.key) ? [row.itemId, row.reviewItemId] : [],
+        ),
+      );
       const open = new Set(ledger.flatMap((row) => [row.itemId, row.reviewItemId]));
       const room =
         DEFAULT_SCOUT_CAPS.open -
@@ -939,39 +1248,124 @@ const make = Effect.gen(function* () {
         DEFAULT_SCOUT_CAPS.perDay - today,
         DEFAULT_SCOUT_CAPS.perScan - scanned,
       );
+      // The sweep takes its own snapshot and may resume work before returning titles.
+      // A local layer prevents reuse of the unfiltered service from the server.
       const sessionLines = current.director2.scoutThreads
-        ? yield* sessions
-            .sweep(
-              board,
-              now,
-              limit,
-              dryRun ||
-                current.director2.scoutDryRun ||
-                current.director2.sessionSweep.mode === "dry_run" ||
-                !current.director2.enabled ||
-                current.director2.shadow ||
-                board.paused ||
-                board.hold !== null,
-              current.staleRequestExpireAfterDays,
-            )
-            .pipe(Effect.catch(() => Effect.succeed(["Session sweep unavailable"])))
+        ? yield* DirectorSessions.DirectorSessions.pipe(
+            Effect.flatMap((sessions) =>
+              sessions.sweep(
+                board,
+                now,
+                limit,
+                dryRun ||
+                  current.director2.scoutDryRun ||
+                  current.director2.sessionSweep.mode === "dry_run" ||
+                  !current.director2.enabled ||
+                  current.director2.shadow ||
+                  board.paused ||
+                  board.hold !== null,
+                current.staleRequestExpireAfterDays,
+              ),
+            ),
+            Effect.provide(DirectorSessions.layer, { local: true }),
+            Effect.provideService(ThreadManagementService, {
+              ...threadManagement,
+              getShellSnapshot: (options) =>
+                threadManagement.getShellSnapshot(options).pipe(
+                  Effect.map((snapshot) => ({
+                    ...snapshot,
+                    threads: snapshot.threads.filter(privacy.visibleThread),
+                  })),
+                ),
+            }),
+            Effect.catch(() => Effect.succeed(["Session sweep unavailable"])),
+          )
         : [];
+      const laneOrgs = new Map<string, LaneOrgInfo>(
+        (yield* agents.list.pipe(Effect.orElseSucceed(() => []))).map((agent) => [
+          agent.profile.id,
+          {
+            key: agent.profile.id,
+            department: agent.profile.org?.department ?? null,
+          },
+        ]),
+      );
+      const doneItemsPrevDay = yield* sql<{
+        id: DirectorItemId;
+        title: string;
+        spec: string;
+        lane_agent_id: string | null;
+        requested_by_agent_id: string | null;
+        thread_id: ThreadId | null;
+        job_kind: DirectorItem["jobKind"];
+      }>`
+        SELECT i.id, i.title, i.spec, i.lane_agent_id, i.requested_by_agent_id, i.thread_id, i.job_kind
+        FROM director_items i
+        JOIN director_events e ON e.item_id = i.id
+        WHERE i.state = 'done'
+          AND (
+            e.kind = 'item.complete'
+            OR (e.kind = 'item.source_cleared' AND json_extract(e.detail_json, '$.to') = 'done')
+            OR (e.kind = 'item.director_answered' AND json_extract(e.detail_json, '$.decision') = 'approve')
+            OR (
+              e.kind = 'item.answered'
+              AND json_extract(e.detail_json, '$.decision') = 'approve'
+              AND (
+                json_extract(e.detail_json, '$.kind') = 'confirm_done'
+                OR (i.source_cleared_at IS NOT NULL AND e.at >= i.source_cleared_at)
+              )
+            )
+          )
+        GROUP BY i.id
+        HAVING MIN(e.at) >= ${splitWindowStartUtc} AND MIN(e.at) < ${splitWindowEndUtc}`.pipe(
+        Effect.map((rows) =>
+          rows
+            .filter(
+              (row) =>
+                !privateSources.has(row.id) &&
+                !privacy.privateItem(row.id) &&
+                !privacy.privateThread(row.thread_id) &&
+                !isClaudeOnlyLane(row.lane_agent_id) &&
+                !isClaudeOnlyLane(row.requested_by_agent_id),
+            )
+            .map((row): DailySplitItem => ({
+              title: row.title,
+              spec: row.spec,
+              laneAgentId: row.lane_agent_id,
+              jobKind: row.job_kind,
+            })),
+        ),
+        Effect.orElseSucceed(() => [] as ReadonlyArray<DailySplitItem>),
+      );
+      const supplement = yield* Effect.promise(() => readDirectorDigest(day, now));
       const digest = composeDigest({
+        splitDay,
+        doneItemsPrevDay,
+        laneOrgs,
+        day,
         sessionLines,
         accountMoves,
         autoClosed,
-        board,
+        board: {
+          ...board,
+          items: board.items.filter(
+            (item) =>
+              !privateSources.has(item.id) &&
+              !privacy.privateItem(item.id) &&
+              !privacy.privateThread(item.threadId),
+          ),
+        },
         now,
         dryRun,
         deferred: lastDeferred.length,
-        keepsComingBack,
+        keepsComingBack: keepsComingBack.filter((key) => !privacy.privateSource(key)),
         pullRequestsWaitingOnOwner: waitingOnOwner === null ? null : waitingOnOwner.length,
-        goals: lastGoals,
+        goals: lastGoals.filter((goal) => !privacy.privateGoal(goal.id)),
       });
       yield* store.appendEvent({
         kind: "digest.daily",
         actor: "system",
-        summary: digest.summary,
+        summary: supplement === null ? digest.summary : `${digest.summary}\n${supplement}`,
         detail: digest.detail,
       });
       return true;
@@ -1051,7 +1445,7 @@ const make = Effect.gen(function* () {
       }
       yield* store.setWaitingOnYou({
         pullRequests: waitingOnOwner,
-        ...(externalQuestions.length > 0 ? { externalQuestions } : {}),
+        ...(externalQuestions === null ? {} : { externalQuestions }),
         deferred: lastDeferred,
         caps: DEFAULT_SCOUT_CAPS,
         scannedAt: iso(now),

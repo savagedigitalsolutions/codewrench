@@ -211,6 +211,7 @@ import { measureRestingComposerControls } from "./restingComposerControlsMeasure
 import { type ComposerPromptEditorHandle, ComposerPromptEditor } from "../ComposerPromptEditor";
 import {
   ComposerContextActionsContext,
+  type ComposerDraftContextRecords,
   composerContextRecordsFromDraft,
   uploadedContextRecordFromDraft,
 } from "../composerContextPresentation";
@@ -235,6 +236,7 @@ import {
   previewAnnotationContextId,
   previewAnnotationContextRecord,
   previewAnnotationFromRecord,
+  isPullRequestSummaryContext,
   mediaAnnotationContextId,
   reviewCommentContextId,
   reviewCommentContextReference,
@@ -418,6 +420,7 @@ const COMPOSER_PULL_REQUEST_RESULT_LIMIT = 12;
 const EMPTY_PULL_REQUEST_LIST_TARGETS: ReadonlyArray<EnvironmentQueryTarget<PullRequestListInput>> =
   [];
 
+const NO_CONTEXT_RECORDS: ComposerDraftContextRecords = new Map();
 const COMPOSER_SCROLL_COLLAPSE_THRESHOLD_PX = 24;
 const COMPOSER_SCROLL_GESTURE_RESET_MS = 120;
 const COMPOSER_RESTING_TRANSITION_CLEANUP_BUFFER_MS = 50;
@@ -1142,6 +1145,7 @@ import { usePanelAnimationSettings } from "../../panelAnimations";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { serverEnvironment } from "../../state/server";
 import { isAutoSelection } from "../workbench/routingForecast.logic";
+import { ReviewDraft, type ReviewWork } from "./ReviewDraft";
 import type { ReviewCommentContext } from "../../reviewCommentContext";
 
 const WORKSPACE_SNAPSHOT_RETRY_COOLDOWN_MS = 10_000;
@@ -1511,6 +1515,7 @@ export interface ChatComposerHandle {
 // --------------------------------------------------------------------------
 
 export interface ChatComposerProps {
+  reviewWork?: ReviewWork;
   accessoryActions?: React.ReactNode;
   composerDraftTarget: ScopedThreadRef | DraftId;
   environmentId: EnvironmentId;
@@ -1860,6 +1865,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const composerTerminalContexts = composerDraft.terminalContexts;
   const composerPreviewAnnotations = composerDraft.previewAnnotations;
   const composerReviewComments = composerDraft.reviewComments;
+  const editReviewNote = useComposerDraftStore((store) => store.editReviewNote);
   const composerThreadContexts = composerDraft.threadContexts;
   const composerMediaAnnotations = composerDraft.mediaAnnotations;
   const pendingSnapShotAnimations = useSyncExternalStore(
@@ -2350,6 +2356,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     selectedModelSelection,
     settings.routingMode,
   ]);
+  const reviewRecipient =
+    routeKind === "draft" && multipleModelSelections !== null
+      ? multipleModelSelections
+          .map(({ instanceId, model }) => `${instanceId} / ${model}`)
+          .join(", ")
+      : noProviderAvailable
+        ? ""
+        : modelPickerAuto?.selected
+          ? "Auto Routing"
+          : `${selectedInstanceId} / ${selectedModel}`;
   // Instance-keyed option list so the picker can show each configured
   // instance (built-in + custom) as a first-class sidebar entry. The
   // options are server-reported models plus that exact instance's
@@ -2874,6 +2890,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   );
 
   const isComposerApprovalState = activePendingApproval !== null;
+  const isAnsweringAgent = isComposerApprovalState || pendingUserInputs.length > 0;
+  const composerReviewNoteCount =
+    composerPreviewAnnotations.length +
+    composerReviewComments.filter((comment) => !isPullRequestSummaryContext(comment)).length;
   const composerSuggestionsVisible = composerMenuOpen && !isComposerApprovalState;
   const composerSuggestionListVisible = composerSuggestionsVisible && composerMenuItems.length > 0;
   const activePendingUserInput = pendingUserInputs[0] ?? null;
@@ -3059,6 +3079,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     environmentUnavailable !== null ||
     (!composerSendState.hasSendableContent && !showResumeAction);
   const collapsedComposerPrimaryActionLabel = showResumeAction ? "Resume thread" : "Send message";
+  const showCollapsedPlanActions =
+    showCollapsedMobilePromptRow &&
+    showPlanFollowUpPrompt &&
+    !showResumeAction &&
+    !composerSendState.hasSendableContent;
   const showMobilePendingAnswerActions =
     isMobileViewport && !isComposerCollapsedMobile && pendingPrimaryAction !== null;
 
@@ -4580,6 +4605,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       prompt: promptRef.current,
     });
     if (key === "Tab" && event.shiftKey && submissionIntent === null) {
+      // An agent is waiting on an answer: plan mode has no bearing on it, and the choices sit right
+      // before the editor in tab order.
+      if (pendingUserInputs.length > 0 || isComposerApprovalState) return false;
       const planShortcut = resolveComposerPlanShortcut({
         planModeEnabled: settings.planModeEnabled,
         provider: selectedProviderStatus,
@@ -4598,7 +4626,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     if (key === "Escape") {
       if (event.isComposing || event.keyCode === 229) return false;
       if (!menuIsActive) {
-        if (replySuggestion === null) return false;
+        if (replySuggestion === null) {
+          // Shift+Tab changes Plan mode here, so Escape is the keyboard's way out of the editor.
+          if (event.target instanceof HTMLElement) event.target.blur();
+          return false;
+        }
         dismissReplySuggestion();
         return true;
       }
@@ -6769,7 +6801,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         if (isInsideCollapsedComposerControls(target)) return;
         if (!(target instanceof Element)) return;
         const isInteractive = Boolean(
-          target.closest('button, a, input, select, [role="button"], [role="menuitem"]'),
+          target.closest(
+            'button, a, input, textarea, summary, select, [role="button"], [role="menuitem"]',
+          ),
         );
         if (isInteractive) return;
 
@@ -6966,7 +7000,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                               {activePendingProgress?.customAnswer || "Write Custom Answer"}
                             </button>
                           ) : null}
-                          {activePendingProgress?.activeQuestion?.multiSelect ? (
+                          {/* Choosing one option moves on by itself, except on the last question. */}
+                          {activePendingProgress?.activeQuestion?.multiSelect ||
+                          activePendingProgress?.isLastQuestion ? (
                             <ComposerPrimaryActions
                               compact
                               pendingAction={pendingPrimaryAction}
@@ -7079,33 +7115,63 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                         : "Ask anything...")}
                 </button>
                 {collapsedComposerImagePreviews}
-                <button
-                  type="button"
-                  data-chat-composer-transition-actions="true"
-                  className="flex size-8 shrink-0 items-center justify-center rounded-full bg-message-action text-message-action-foreground hover:bg-message-action-hover disabled:opacity-64"
-                  disabled={collapsedComposerPrimaryActionDisabled}
-                  aria-label={collapsedComposerPrimaryActionLabel}
-                  onPointerDown={(event) => event.preventDefault()}
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    if (showResumeAction) onResume();
-                    else submitComposer();
-                  }}
-                >
-                  {showResumeAction ? (
-                    <PlayIcon className="size-4 fill-current" aria-hidden="true" />
-                  ) : (
-                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                      <path
-                        d="M8 3L8 13M8 3L4 7M8 3L12 7"
-                        stroke="currentColor"
-                        strokeWidth="2"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                      />
-                    </svg>
-                  )}
-                </button>
+                {showCollapsedPlanActions ? (
+                  <ComposerPrimaryActions
+                    compact
+                    pendingAction={null}
+                    isRunning={false}
+                    canInterrupt={false}
+                    showPlanFollowUpPrompt
+                    promptHasText={false}
+                    isSendBusy={isSendBusy}
+                    sendDisabledReason={sendDisabledReason}
+                    isConnecting={isConnecting}
+                    isEnvironmentUnavailable={
+                      environmentUnavailable !== null ||
+                      noProviderAvailable ||
+                      projectSelectionRequired
+                    }
+                    isPreparingWorktree={false}
+                    hasSendableContent={false}
+                    preserveComposerFocusOnPointerDown
+                    onInterrupt={handleInterruptPrimaryAction}
+                    onImplementPlanInNewThread={handleImplementPlanInNewThreadPrimaryAction}
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    data-chat-composer-transition-actions="true"
+                    className="flex size-8 shrink-0 items-center justify-center rounded-full bg-message-action text-message-action-foreground hover:bg-message-action-hover disabled:opacity-64"
+                    disabled={collapsedComposerPrimaryActionDisabled}
+                    aria-label={collapsedComposerPrimaryActionLabel}
+                    onPointerDown={(event) => event.preventDefault()}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      if (showResumeAction) onResume();
+                      else submitComposer();
+                    }}
+                  >
+                    {showResumeAction ? (
+                      <PlayIcon className="size-4 fill-current" aria-hidden="true" />
+                    ) : (
+                      <svg
+                        width="16"
+                        height="16"
+                        viewBox="0 0 16 16"
+                        fill="none"
+                        aria-hidden="true"
+                      >
+                        <path
+                          d="M8 3L8 13M8 3L4 7M8 3L12 7"
+                          stroke="currentColor"
+                          strokeWidth="2"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                      </svg>
+                    )}
+                  </button>
+                )}
               </div>
             ) : null}
 
@@ -7574,6 +7640,32 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     </DialogPopup>
                   </Dialog>
                 ) : null}
+                {props.reviewWork &&
+                  composerReviewNoteCount > 0 &&
+                  (isAnsweringAgent ? (
+                    <p className="mb-2 text-xs text-muted-foreground">
+                      {composerReviewNoteCount === 1
+                        ? "1 review note is saved. It goes with your next message, not with this answer."
+                        : `${composerReviewNoteCount} review notes are saved. They go with your next message, not with this answer.`}
+                    </p>
+                  ) : (
+                    <ReviewDraft
+                      key={activeThreadId}
+                      {...props.reviewWork}
+                      recipient={`${activeThread?.title || "New Thread"} · ${reviewRecipient || "No Model Selected"}`}
+                      annotations={composerPreviewAnnotations}
+                      comments={composerReviewComments}
+                      onEdit={(kind, id, text) =>
+                        editReviewNote(composerDraftTarget, kind, id, text)
+                      }
+                      onOpenTab={(tabId) =>
+                        useRightPanelStore.getState().openBrowser(routeThreadRef, tabId)
+                      }
+                      onOpenFile={(path, line) =>
+                        useRightPanelStore.getState().openFile(routeThreadRef, path, line)
+                      }
+                    />
+                  ))}
                 <ComposerContextActionsContext value={composerContextActions}>
                   <ComposerPromptEditor
                     ariaLabel="Message"
@@ -7596,7 +7688,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                           : prompt
                     }
                     cursor={composerCursor}
-                    contextRecords={composerContextRecords}
+                    contextRecords={
+                      isAnsweringAgent && !activePendingProgress?.customAnswer
+                        ? NO_CONTEXT_RECORDS
+                        : composerContextRecords
+                    }
                     buildContextClipboardFragment={buildContextClipboardFragment}
                     importContextFragment={importContextFragment}
                     skills={selectedProviderSkills}

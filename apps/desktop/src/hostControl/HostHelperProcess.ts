@@ -96,11 +96,17 @@ export function startHostHelper(options: {
       () => fail(new HostHelperError("unsupported", "The host control helper did not start.")),
       READY_TIMEOUT_MS,
     );
-    const failPending = (error: Error) => {
+    /** These were sent already, so the helper may have done them before it stopped. */
+    const failPending = () => {
       for (const [id, entry] of pending) {
         clearTimeout(entry.timer);
         pending.delete(id);
-        entry.reject(error);
+        entry.reject(
+          new HostHelperError(
+            "outcome_unknown",
+            `The helper stopped before it answered ${entry.op}.`,
+          ),
+        );
       }
     };
     const fail = (error: Error) => {
@@ -108,7 +114,7 @@ export function startHostHelper(options: {
       closed = true;
       clearTimeout(readyTimer);
       child.kill();
-      failPending(error);
+      failPending();
       if (ready) options.onExit(error);
       else reject(error);
     };
@@ -161,7 +167,7 @@ export function startHostHelper(options: {
                 if (closed) return;
                 closed = true;
                 child.kill();
-                failPending(new HostHelperError("unsupported", "The host control helper stopped."));
+                failPending();
               },
             });
           } else if (ready && !closed) {
@@ -190,7 +196,7 @@ export function startHostHelper(options: {
         else
           entry.reject(
             new HostHelperError(
-              "invalid_request",
+              "outcome_unknown",
               `The helper's ${entry.op} answer was unreadable.`,
             ),
           );

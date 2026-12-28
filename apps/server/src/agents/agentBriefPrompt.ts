@@ -92,11 +92,17 @@ export function headlineTaskOf(
   };
 }
 
-/** What the headline and the brief are counted from. Read by `collectBriefFacts`. */
-export interface BriefFacts {
+interface HeadlineFacts {
   readonly shells: ReadonlyArray<OrchestrationV2ThreadShell>;
   /** Threads an agent owns: its primary thread and the threads it lists. */
   readonly agentThreadIds: ReadonlySet<string>;
+  readonly checkIns: ReadonlyArray<{ readonly id: string }>;
+  readonly uncertainRuns: ReadonlyArray<{ readonly id: string }>;
+}
+
+/** Only the shared brief gets text and schedule eligibility from `collectBriefFacts`. */
+export interface BriefFacts extends HeadlineFacts {
+  readonly includeSchedule: (task: ScheduledTask) => boolean;
   /** Goal check-ins waiting for the person. */
   readonly checkIns: ReadonlyArray<{
     readonly id: string;
@@ -107,7 +113,7 @@ export interface BriefFacts {
   readonly uncertainRuns: ReadonlyArray<{ readonly id: string; readonly title: string }>;
 }
 
-export function headlineTasks(facts: BriefFacts, nowMs: number): ReadonlyArray<HeadlineTask> {
+export function headlineTasks(facts: HeadlineFacts, nowMs: number): ReadonlyArray<HeadlineTask> {
   const threads = facts.shells.flatMap((shell) => {
     const task = headlineTaskOf(shell, nowMs, facts.agentThreadIds.has(shell.id));
     return task === null ? [] : [task];
@@ -203,6 +209,7 @@ export function briefInputs(input: {
   const scheduledToday = input.tasks
     .filter((task) => {
       if (!task.enabled || task.nextRunAt === null || task.id === AGENT_BRIEF_TASK_ID) return false;
+      if (!input.facts.includeSchedule(task)) return false;
       const at = Date.parse(task.nextRunAt);
       return at >= input.nowMs && at <= input.endOfDayMs;
     })

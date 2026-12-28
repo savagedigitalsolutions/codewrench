@@ -4250,6 +4250,87 @@ describe("scheduledRunAccount for a board item on a usage hold (onlyWhenHeld)", 
         expect(pick?.selection).toEqual(astra);
       }),
   );
+
+  effectIt.effect(
+    "with balanceSameDriver in manual mode, balances across healthier same-driver accounts without changing model, and falls back only when all same-driver accounts are held",
+    () =>
+      Effect.gen(function* () {
+        const windowAt = (usedPercent: number) => ({
+          checkedAt: DateTime.formatIso(DateTime.makeUnsafe(now - 60_000)),
+          windows: [
+            {
+              id: "weekly",
+              kind: "weekly" as const,
+              label: "Weekly",
+              usedPercent,
+              resetsAt: "2026-10-12T00:00:00.000Z",
+            },
+          ],
+        });
+        const busyClaude1 = provider({
+          ...claude1,
+          usageLimits: windowAt(70),
+        });
+        const roomyClaude2 = provider({
+          ...claude2,
+          usageLimits: windowAt(20),
+        });
+        const roomyCodex = provider({
+          ...codex,
+          usageLimits: windowAt(5),
+        });
+        const askBalanced = (
+          providersList: ReadonlyArray<ServerProvider>,
+          holds: Readonly<Record<string, ProviderQuotaStore.QuotaEligibility>>,
+        ) =>
+          Effect.gen(function* () {
+            yield* TestClock.setTime(now);
+            return yield* (yield* RoutingService.RoutingService).scheduledRunAccount({
+              current: fable,
+              fallback: astra,
+              what: "this item",
+              balanceSameDriver: true,
+            });
+          }).pipe(
+            Effect.provide(
+              routingLayerWith({ settings: { routingMode: "manual" } }).pipe(
+                Layer.provide(
+                  Layer.mock(ProviderQuotaStore.ProviderQuotaStore)({
+                    inspect: (target) =>
+                      Effect.succeed(holds[target.instanceId] ?? { blocked: false, resetAt: null }),
+                  }),
+                ),
+                Layer.provide(
+                  Layer.succeed(
+                    ProviderRegistry.ProviderRegistry,
+                    mockRegistry([...providersList]),
+                  ),
+                ),
+              ),
+            ),
+          );
+
+        // 1. Healthy claude1 (30% left) vs claude2 (80% left) in manual mode -> moves to claude2 keeping exact model.
+        const balanced = yield* askBalanced([busyClaude1, roomyClaude2, roomyCodex], {});
+        expect(balanced?.selection).toEqual({
+          ...fable,
+          instanceId: claude2.instanceId,
+        });
+
+        // 2. Healthy claude1 (30% left) with claude2 held -> stays on claude1 (never switches to codex fallback while healthy).
+        const staysHealthy = yield* askBalanced([busyClaude1, roomyClaude2, roomyCodex], {
+          "claude-2": fableHold,
+        });
+        expect(staysHealthy).toBeNull();
+
+        // 3. Both claude accounts held -> falls back to codex fallback even in manual mode.
+        const fallback = yield* askBalanced([busyClaude1, roomyClaude2, roomyCodex], {
+          claudeAgent: fableHold,
+          "claude-2": fableHold,
+        });
+        expect(fallback?.selection).toEqual(astra);
+      }),
+  );
 });
 
 describe("background stale quota refresh in autoPilotPool", () => {
@@ -4793,5 +4874,500 @@ describe("skill candidate ranking and Claude skillOverrides enforcement", () => 
           Effect.provideService(ProviderRegistry.ProviderRegistry, mockRegistry([claude])),
         );
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+});
+
+describe("quota_stale same-driver dispatch and failover recovery", () => {
+  const model = (slug: string) => ({ slug, name: slug, isCustom: false, capabilities: null });
+  const staleAt = DateTime.formatIso(DateTime.makeUnsafe(now - 10 * 60_000));
+  const futureReset = "2026-10-12T00:00:00.000Z";
+  const rm2Id = ProviderInstanceId.make("antigravity_antigravity_rm_2");
+  const rmId = ProviderInstanceId.make("antigravity_antigravity_rm");
+
+  const makeAntigravity = (
+    instanceId: ProviderInstanceId,
+    profileId: string,
+    checkedAt: string,
+    usedPercent: number,
+  ) =>
+    provider({
+      instanceId,
+      driver: ProviderDriverKind.make("antigravity"),
+      displayName: instanceId,
+      auth: { status: "authenticated", profileId },
+      models: [model("gemini-4-neon")],
+      usageLimits: {
+        checkedAt,
+        windows: [
+          {
+            id: "gemini",
+            kind: "weekly",
+            label: "Gemini",
+            usedPercent,
+            resetsAt: futureReset,
+            windowDurationMins: 10_080,
+          },
+        ],
+      },
+    });
+
+  effectIt.effect(
+    "scheduledRunAccount moves off a held primary when a same-driver alternate starts quota_stale and bounded refresh succeeds",
+    () =>
+      Effect.gen(function* () {
+        const heldPrimary = makeAntigravity(rm2Id, "profile-rm-2", timestamp, 100);
+        let alternate = makeAntigravity(rmId, "profile-rm", staleAt, 20);
+        const refreshed: Array<string> = [];
+
+        const registry = ProviderRegistry.ProviderRegistry.of({
+          ...mockRegistry([heldPrimary, alternate]),
+          getProviders: Effect.sync(() => [heldPrimary, alternate]),
+          refreshInstance: (instanceId) =>
+            Effect.sync(() => {
+              refreshed.push(instanceId);
+              if (instanceId === rmId) {
+                alternate = makeAntigravity(rmId, "profile-rm", timestamp, 15);
+              }
+            }).pipe(Effect.as([heldPrimary, alternate])),
+        });
+
+        yield* Effect.gen(function* () {
+          yield* TestClock.setTime(now);
+          const routing = yield* RoutingService.RoutingService;
+          const moved = yield* routing.scheduledRunAccount({
+            current: { instanceId: rm2Id, model: "gemini-4-neon" },
+            what: "platform-engineering scheduled run",
+            onlyWhenHeld: true,
+          });
+          expect(refreshed).toEqual([rmId]);
+          expect(moved?.selection).toEqual({ instanceId: rmId, model: "gemini-4-neon" });
+        }).pipe(
+          Effect.provide(
+            routingLayerWith({ settings: { routingMode: "manual" } }).pipe(
+              Layer.provide(
+                Layer.mock(ProviderQuotaStore.ProviderQuotaStore)({
+                  inspect: (target) =>
+                    Effect.succeed(
+                      target.instanceId === rm2Id
+                        ? { blocked: true, resetAt: futureReset, scope: ["gemini"] }
+                        : { blocked: false, resetAt: null },
+                    ),
+                }),
+              ),
+              Layer.provide(Layer.succeed(ProviderRegistry.ProviderRegistry, registry)),
+            ),
+          ),
+        );
+      }),
+  );
+
+  effectIt.effect(
+    "scheduledRunAccount prefers an unblocked quota_stale same-driver alternate over returning null when bounded refresh times out or fails",
+    () =>
+      Effect.gen(function* () {
+        const heldPrimary = makeAntigravity(rm2Id, "profile-rm-2", timestamp, 100);
+        const staleAlternate = makeAntigravity(rmId, "profile-rm", staleAt, 25);
+
+        // Case 1: bounded refresh hangs and times out (onlyWhenHeld: true).
+        const timeoutRefreshed: Array<string> = [];
+        const hangingRegistry = ProviderRegistry.ProviderRegistry.of({
+          ...mockRegistry([heldPrimary, staleAlternate]),
+          getProviders: Effect.succeed([heldPrimary, staleAlternate]),
+          refreshInstance: (instanceId) =>
+            Effect.sync(() => {
+              timeoutRefreshed.push(instanceId);
+            }).pipe(Effect.andThen(Effect.never)),
+        });
+
+        yield* Effect.gen(function* () {
+          yield* TestClock.setTime(now);
+          const routing = yield* RoutingService.RoutingService;
+          const fiber = yield* Effect.forkChild(
+            routing.scheduledRunAccount({
+              current: { instanceId: rm2Id, model: "gemini-4-neon" },
+              what: "this scheduled run",
+              onlyWhenHeld: true,
+            }),
+          );
+          yield* TestClock.adjust("4 seconds");
+          const moved = yield* Fiber.join(fiber);
+          expect(timeoutRefreshed).toEqual([rmId]);
+          expect(moved?.selection).toEqual({ instanceId: rmId, model: "gemini-4-neon" });
+          expect(moved?.reason).toContain("while its quota snapshot refreshes");
+        }).pipe(
+          Effect.provide(
+            routingLayerWith({ settings: { routingMode: "manual" } }).pipe(
+              Layer.provide(
+                Layer.mock(ProviderQuotaStore.ProviderQuotaStore)({
+                  inspect: (target) =>
+                    Effect.succeed(
+                      target.instanceId === rm2Id
+                        ? { blocked: true, resetAt: futureReset, scope: ["gemini"] }
+                        : { blocked: false, resetAt: null },
+                    ),
+                }),
+              ),
+              Layer.provide(Layer.succeed(ProviderRegistry.ProviderRegistry, hangingRegistry)),
+            ),
+          ),
+        );
+
+        // Case 2: bounded refresh fails in automatic routing mode (without onlyWhenHeld).
+        const errorRefreshed: Array<string> = [];
+        const failingRegistry = ProviderRegistry.ProviderRegistry.of({
+          ...mockRegistry([heldPrimary, staleAlternate]),
+          getProviders: Effect.succeed([heldPrimary, staleAlternate]),
+          refreshInstance: (instanceId) =>
+            Effect.sync(() => {
+              errorRefreshed.push(instanceId);
+            }).pipe(Effect.andThen(Effect.die("probe failed"))),
+        });
+
+        yield* Effect.gen(function* () {
+          yield* TestClock.setTime(now);
+          const routing = yield* RoutingService.RoutingService;
+          const moved = yield* routing.scheduledRunAccount({
+            current: { instanceId: rm2Id, model: "gemini-4-neon" },
+            what: "this scheduled run",
+          });
+          expect(errorRefreshed).toEqual([rmId]);
+          expect(moved?.selection).toEqual({ instanceId: rmId, model: "gemini-4-neon" });
+        }).pipe(
+          Effect.provide(
+            routingLayerWith({ settings: { routingMode: "automatic" } }).pipe(
+              Layer.provide(
+                Layer.mock(ProviderQuotaStore.ProviderQuotaStore)({
+                  inspect: (target) =>
+                    Effect.succeed(
+                      target.instanceId === rm2Id
+                        ? { blocked: true, resetAt: futureReset, scope: ["gemini"] }
+                        : { blocked: false, resetAt: null },
+                    ),
+                }),
+              ),
+              Layer.provide(Layer.succeed(ProviderRegistry.ProviderRegistry, failingRegistry)),
+            ),
+          ),
+        );
+      }),
+  );
+
+  effectIt.effect(
+    "failoverTarget selects an unblocked same-driver alternate instead of logging routing.failover.no-target when quota is stale",
+    () =>
+      Effect.gen(function* () {
+        const heldPrimary = makeAntigravity(rm2Id, "profile-rm-2", timestamp, 100);
+
+        const makeLogger = (sink: Array<string>) =>
+          Logger.make(({ logLevel, message }) => {
+            if (logLevel === "Info" || logLevel === "Debug") {
+              const text = Array.isArray(message) ? message.map(String).join(" ") : String(message);
+              if (text.includes("routing.failover.no-target")) {
+                sink.push(text);
+              }
+            }
+          });
+
+        // Case 1: bounded refresh succeeds and brings the alternate fresh.
+        let refreshableAlt = makeAntigravity(rmId, "profile-rm", staleAt, 30);
+        const refreshedSuccess: Array<string> = [];
+        const noTargetSuccess: Array<string> = [];
+        const successRegistry = ProviderRegistry.ProviderRegistry.of({
+          ...mockRegistry([heldPrimary, refreshableAlt]),
+          getProviders: Effect.sync(() => [heldPrimary, refreshableAlt]),
+          refreshInstance: (instanceId) =>
+            Effect.sync(() => {
+              refreshedSuccess.push(instanceId);
+              if (instanceId === rmId) {
+                refreshableAlt = makeAntigravity(rmId, "profile-rm", timestamp, 10);
+              }
+            }).pipe(Effect.as([heldPrimary, refreshableAlt])),
+        });
+
+        yield* Effect.gen(function* () {
+          yield* TestClock.setTime(now);
+          const routing = yield* RoutingService.RoutingService;
+          const target = yield* routing.failoverTarget({
+            commandId: "cmd-stale-failover-success",
+            threadId: "thread-stale-failover-success",
+            messageId: "msg-stale-failover-success",
+            current: { instanceId: rm2Id, model: "gemini-4-neon" },
+          });
+          expect(refreshedSuccess).toEqual([rmId]);
+          expect(target?.selection).toEqual({ instanceId: rmId, model: "gemini-4-neon" });
+          expect(noTargetSuccess).toHaveLength(0);
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              routingLayerWith({
+                settings: { routingMode: "manual", autoPilotFailover: true },
+              }).pipe(
+                Layer.provide(
+                  Layer.mock(ProviderQuotaStore.ProviderQuotaStore)({
+                    inspect: (target) =>
+                      Effect.succeed(
+                        target.instanceId === rm2Id
+                          ? { blocked: true, resetAt: futureReset, scope: ["gemini"] }
+                          : { blocked: false, resetAt: null },
+                      ),
+                  }),
+                ),
+                Layer.provide(Layer.succeed(ProviderRegistry.ProviderRegistry, successRegistry)),
+              ),
+              Logger.layer([makeLogger(noTargetSuccess)]),
+            ),
+          ),
+        );
+
+        // Case 2: bounded refresh times out and alternate stays quota_stale (unblocked).
+        const staleAlt = makeAntigravity(rmId, "profile-rm", staleAt, 30);
+        const refreshedTimeout: Array<string> = [];
+        const noTargetTimeout: Array<string> = [];
+        const hangingRegistry = ProviderRegistry.ProviderRegistry.of({
+          ...mockRegistry([heldPrimary, staleAlt]),
+          getProviders: Effect.succeed([heldPrimary, staleAlt]),
+          refreshInstance: (instanceId) =>
+            Effect.sync(() => {
+              refreshedTimeout.push(instanceId);
+            }).pipe(Effect.andThen(Effect.never)),
+        });
+
+        yield* Effect.gen(function* () {
+          yield* TestClock.setTime(now);
+          const routing = yield* RoutingService.RoutingService;
+          const fiber = yield* Effect.forkChild(
+            routing.failoverTarget({
+              commandId: "cmd-stale-failover-timeout",
+              threadId: "thread-stale-failover-timeout",
+              messageId: "msg-stale-failover-timeout",
+              current: { instanceId: rm2Id, model: "gemini-4-neon" },
+            }),
+          );
+          yield* TestClock.adjust("4 seconds");
+          const target = yield* Fiber.join(fiber);
+          expect(refreshedTimeout).toEqual([rmId]);
+          expect(target?.selection).toEqual({ instanceId: rmId, model: "gemini-4-neon" });
+          expect(noTargetTimeout).toHaveLength(0);
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              routingLayerWith({
+                settings: { routingMode: "manual", autoPilotFailover: true },
+              }).pipe(
+                Layer.provide(
+                  Layer.mock(ProviderQuotaStore.ProviderQuotaStore)({
+                    inspect: (target) =>
+                      Effect.succeed(
+                        target.instanceId === rm2Id
+                          ? { blocked: true, resetAt: futureReset, scope: ["gemini"] }
+                          : { blocked: false, resetAt: null },
+                      ),
+                  }),
+                ),
+                Layer.provide(Layer.succeed(ProviderRegistry.ProviderRegistry, hangingRegistry)),
+              ),
+              Logger.layer([makeLogger(noTargetTimeout)]),
+            ),
+          ),
+        );
+      }),
+  );
+
+  effectIt.effect(
+    "never selects a blocked same-driver alternate, never violates onlyInstanceIds, and never changes models when mayChangeModel is false",
+    () =>
+      Effect.gen(function* () {
+        const heldPrimary = makeAntigravity(rm2Id, "profile-rm-2", timestamp, 100);
+        const blockedStaleAlt = makeAntigravity(rmId, "profile-rm", staleAt, 20);
+
+        // 1. Initially blocked in ProviderQuotaStore (even though snapshot is stale).
+        const blockedRegistry = ProviderRegistry.ProviderRegistry.of({
+          ...mockRegistry([heldPrimary, blockedStaleAlt]),
+          getProviders: Effect.succeed([heldPrimary, blockedStaleAlt]),
+          refreshInstance: () => Effect.succeed([heldPrimary, blockedStaleAlt]),
+        });
+
+        yield* Effect.gen(function* () {
+          yield* TestClock.setTime(now);
+          const routing = yield* RoutingService.RoutingService;
+          expect(
+            yield* routing.scheduledRunAccount({
+              current: { instanceId: rm2Id, model: "gemini-4-neon" },
+              onlyWhenHeld: true,
+            }),
+          ).toBeNull();
+          expect(
+            yield* routing.failoverTarget({
+              commandId: "cmd-blocked-stale-1",
+              threadId: "thread-blocked-stale-1",
+              messageId: "msg-blocked-stale-1",
+              current: { instanceId: rm2Id, model: "gemini-4-neon" },
+            }),
+          ).toBeNull();
+        }).pipe(
+          Effect.provide(
+            routingLayerWith({
+              settings: { routingMode: "manual", autoPilotFailover: true },
+            }).pipe(
+              Layer.provide(
+                Layer.mock(ProviderQuotaStore.ProviderQuotaStore)({
+                  inspect: () =>
+                    Effect.succeed({ blocked: true, resetAt: futureReset, scope: ["gemini"] }),
+                }),
+              ),
+              Layer.provide(Layer.succeed(ProviderRegistry.ProviderRegistry, blockedRegistry)),
+            ),
+          ),
+        );
+
+        // 2. Initially unblocked + stale, but bounded refresh reveals it is blocked.
+        let revealedAlt = makeAntigravity(rmId, "profile-rm", staleAt, 20);
+        let altBlocked = false;
+        const revealRegistry = ProviderRegistry.ProviderRegistry.of({
+          ...mockRegistry([heldPrimary, revealedAlt]),
+          getProviders: Effect.sync(() => [heldPrimary, revealedAlt]),
+          refreshInstance: (instanceId) =>
+            Effect.sync(() => {
+              if (instanceId === rmId) {
+                revealedAlt = makeAntigravity(rmId, "profile-rm", timestamp, 100);
+                altBlocked = true;
+              }
+            }).pipe(Effect.as([heldPrimary, revealedAlt])),
+        });
+
+        yield* Effect.gen(function* () {
+          yield* TestClock.setTime(now);
+          const routing = yield* RoutingService.RoutingService;
+          expect(
+            yield* routing.scheduledRunAccount({
+              current: { instanceId: rm2Id, model: "gemini-4-neon" },
+              onlyWhenHeld: true,
+            }),
+          ).toBeNull();
+          expect(
+            yield* routing.failoverTarget({
+              commandId: "cmd-revealed-blocked-1",
+              threadId: "thread-revealed-blocked-1",
+              messageId: "msg-revealed-blocked-1",
+              current: { instanceId: rm2Id, model: "gemini-4-neon" },
+            }),
+          ).toBeNull();
+        }).pipe(
+          Effect.provide(
+            routingLayerWith({
+              settings: { routingMode: "manual", autoPilotFailover: true },
+            }).pipe(
+              Layer.provide(
+                Layer.mock(ProviderQuotaStore.ProviderQuotaStore)({
+                  inspect: (target) =>
+                    Effect.succeed(
+                      target.instanceId === rm2Id || (target.instanceId === rmId && altBlocked)
+                        ? { blocked: true, resetAt: futureReset, scope: ["gemini"] }
+                        : { blocked: false, resetAt: null },
+                    ),
+                }),
+              ),
+              Layer.provide(Layer.succeed(ProviderRegistry.ProviderRegistry, revealRegistry)),
+            ),
+          ),
+        );
+
+        // 3. Respects onlyInstanceIds (Claude-only lane guard) and mayChangeModel === false.
+        const claude1 = provider({
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          driver: ProviderDriverKind.make("claudeAgent"),
+          auth: { status: "authenticated", profileId: "profile-c1" },
+          models: [model("claude-opus-5-5")],
+          usageLimits: {
+            checkedAt: timestamp,
+            windows: [
+              {
+                id: "weekly",
+                kind: "weekly",
+                label: "Weekly",
+                usedPercent: 100,
+                resetsAt: futureReset,
+                windowDurationMins: 10_080,
+              },
+            ],
+          },
+        });
+        const claude2Stale = provider({
+          instanceId: ProviderInstanceId.make("claude-2"),
+          driver: ProviderDriverKind.make("claudeAgent"),
+          auth: { status: "authenticated", profileId: "profile-c2" },
+          models: [model("claude-opus-5-5")],
+          usageLimits: {
+            checkedAt: staleAt,
+            windows: [
+              {
+                id: "weekly",
+                kind: "weekly",
+                label: "Weekly",
+                usedPercent: 10,
+                resetsAt: futureReset,
+                windowDurationMins: 10_080,
+              },
+            ],
+          },
+        });
+        const claude3WrongModelStale = provider({
+          instanceId: ProviderInstanceId.make("claude-3"),
+          driver: ProviderDriverKind.make("claudeAgent"),
+          auth: { status: "authenticated", profileId: "profile-c3" },
+          models: [model("claude-sonnet-5")],
+          usageLimits: {
+            checkedAt: staleAt,
+            windows: [
+              {
+                id: "weekly",
+                kind: "weekly",
+                label: "Weekly",
+                usedPercent: 10,
+                resetsAt: futureReset,
+                windowDurationMins: 10_080,
+              },
+            ],
+          },
+        });
+        const claudeRegistry = ProviderRegistry.ProviderRegistry.of({
+          ...mockRegistry([claude1, claude2Stale, claude3WrongModelStale]),
+          getProviders: Effect.succeed([claude1, claude2Stale, claude3WrongModelStale]),
+          refreshInstance: () => Effect.succeed([claude1, claude2Stale, claude3WrongModelStale]),
+        });
+
+        yield* Effect.gen(function* () {
+          yield* TestClock.setTime(now);
+          const routing = yield* RoutingService.RoutingService;
+          // claude-2 is excluded by onlyInstanceIds -> must NOT be chosen.
+          expect(
+            yield* routing.failoverTarget({
+              commandId: "cmd-lane-guard-1",
+              threadId: "thread-lane-guard-1",
+              messageId: "msg-lane-guard-1",
+              current: { instanceId: claude1.instanceId, model: "claude-opus-5-5" },
+              onlyInstanceIds: [claude1.instanceId, claude3WrongModelStale.instanceId],
+            }),
+          ).toBeNull();
+        }).pipe(
+          Effect.provide(
+            routingLayerWith({
+              settings: { routingMode: "manual", autoPilotFailover: true },
+            }).pipe(
+              Layer.provide(
+                Layer.mock(ProviderQuotaStore.ProviderQuotaStore)({
+                  inspect: (target) =>
+                    Effect.succeed(
+                      target.instanceId === claude1.instanceId
+                        ? { blocked: true, resetAt: futureReset }
+                        : { blocked: false, resetAt: null },
+                    ),
+                }),
+              ),
+              Layer.provide(Layer.succeed(ProviderRegistry.ProviderRegistry, claudeRegistry)),
+            ),
+          ),
+        );
+      }),
   );
 });

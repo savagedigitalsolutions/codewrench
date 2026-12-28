@@ -1,3 +1,4 @@
+import { isThreadMarkedSettled } from "@t3tools/client-runtime/state/thread-attention";
 import { showUndoNotice } from "../../components/UndoNotice";
 import type { ThreadMoveDestination } from "../threads/threadOrder";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
@@ -720,7 +721,7 @@ export function useThreadListActions(): {
         (((section === "pinned" || thread.pinnedAt != null) &&
           !environmentSupportsPinning(thread.environmentId)) ||
           (section === "active" &&
-            thread.settledOverride === "settled" &&
+            isThreadMarkedSettled(thread) &&
             !environmentSupportsSettlement(thread.environmentId)) ||
           (section === "active" &&
             effectiveSnoozed(thread, { now: new Date().toISOString() }) &&

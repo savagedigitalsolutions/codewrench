@@ -18,6 +18,7 @@ import {
   dedupeShellEnrichment,
   shellStreamItemFromEnrichmentRefresh,
   shellStreamItemFromThreadShell,
+  toShellApplicationEvent,
   shellStreamItemsFromInitialSnapshot,
   shellStreamItemsFromResumeSnapshot,
 } from "./ShellStream.ts";
@@ -70,6 +71,34 @@ describe("buildActiveShellSnapshot", () => {
       projects: [],
       threads: [active],
       archivedThreads: [],
+    });
+  });
+
+  it("forwards settledCountsByProject when present on an unsettledOnly thread snapshot", () => {
+    const projectId = shellFixture({}).projectId;
+    expect(
+      buildActiveShellSnapshot({
+        projects: [],
+        threads: {
+          schemaVersion: 1,
+          snapshotSequence: 4,
+          threads: [],
+          archivedThreads: [],
+          settledCountsByProject: {
+            [projectId]: { total: 5, automation: 2 },
+          },
+        },
+        snapshotSequence: 7,
+      }),
+    ).toEqual({
+      schemaVersion: 1,
+      snapshotSequence: 7,
+      projects: [],
+      threads: [],
+      archivedThreads: [],
+      settledCountsByProject: {
+        [projectId]: { total: 5, automation: 2 },
+      },
     });
   });
 });
@@ -492,4 +521,169 @@ describe("dedupeShellEnrichment", () => {
         ).toEqual([marked, delta, resolved, marked]);
       }),
   );
+});
+
+describe("shellStreamItemFromThreadShell omitted settled tracking", () => {
+  it("attaches removedSettled when an active settled thread is archived or deleted", () => {
+    const settledArchivedShell = shellFixture({
+      id: ThreadId.make("thread-settled-archived"),
+      projectId: ProjectId.make("project-a"),
+      archivedAt: "2026-07-30T01:00:00.000Z" as never,
+      deletedAt: null,
+      pinnedAt: null,
+      snoozedUntil: null,
+      settledAt: "2026-07-30T00:30:00.000Z" as never,
+      settledOverride: "settled",
+      activeRunId: null,
+      latestRunId: null,
+      activeProviderThreadId: null,
+      status: "idle",
+      origin: "user",
+      createdBy: "user",
+      creationSource: "web",
+      lineage: {
+        rootThreadId: ThreadId.make("thread-settled-archived"),
+        parentThreadId: null,
+        relationshipToParent: null,
+      },
+      manualUnreadAt: null,
+      lastVisitedAt: "2026-07-30T00:30:00.000Z" as never,
+      updatedAt: "2026-07-30T00:30:00.000Z" as never,
+    });
+
+    const archivedEvent = toShellApplicationEvent({
+      sequence: 11,
+      event: {
+        threadId: settledArchivedShell.id,
+        type: "thread.archived",
+        payload: { projectId: settledArchivedShell.projectId },
+      },
+    } as unknown as ApplicationStoredEvent);
+
+    expect(
+      shellStreamItemFromThreadShell({
+        stored: archivedEvent as Extract<typeof archivedEvent, { readonly event: unknown }>,
+        shell: settledArchivedShell,
+      }),
+    ).toEqual({
+      kind: "thread.removed",
+      sequence: 11,
+      location: "active",
+      threadId: settledArchivedShell.id,
+      removedSettled: {
+        projectId: settledArchivedShell.projectId,
+        isAutomation: false,
+      },
+    });
+
+    const deletedEvent = toShellApplicationEvent({
+      sequence: 12,
+      event: {
+        threadId: ThreadId.make("thread-settled-deleted"),
+        type: "thread.deleted",
+        payload: {
+          projectId: settledArchivedShell.projectId,
+          archivedAt: null,
+          deletedAt: "2026-07-30T02:00:00.000Z",
+          pinnedAt: null,
+          settledAt: "2026-07-30T00:30:00.000Z",
+          settledOverride: null,
+          origin: "scheduled",
+          createdBy: "user",
+          creationSource: "scheduler",
+          lineage: {
+            rootThreadId: ThreadId.make("thread-settled-deleted"),
+            parentThreadId: null,
+            relationshipToParent: "root",
+          },
+        },
+      },
+    } as unknown as ApplicationStoredEvent);
+
+    expect(
+      shellStreamItemFromThreadShell({
+        stored: deletedEvent as Extract<typeof deletedEvent, { readonly event: unknown }>,
+        shell: null,
+      }),
+    ).toEqual({
+      kind: "thread.removed",
+      sequence: 12,
+      location: "active",
+      threadId: ThreadId.make("thread-settled-deleted"),
+      removedSettled: {
+        projectId: settledArchivedShell.projectId,
+        isAutomation: true,
+      },
+    });
+  });
+
+  it("marks newly created or unarchived threads with enteredActive and skips removedSettled if deleted from archive", () => {
+    const unarchivedShell = shellFixture({
+      id: ThreadId.make("thread-unarchived"),
+      projectId: ProjectId.make("project-a"),
+      archivedAt: null,
+      settledAt: null,
+      settledOverride: "active",
+    });
+    const unarchiveEvent = toShellApplicationEvent({
+      sequence: 20,
+      event: {
+        threadId: unarchivedShell.id,
+        type: "thread.unarchived",
+        payload: {},
+      },
+    } as unknown as ApplicationStoredEvent);
+
+    expect(
+      shellStreamItemFromThreadShell({
+        stored: unarchiveEvent as Extract<typeof unarchiveEvent, { readonly event: unknown }>,
+        shell: unarchivedShell,
+      }),
+    ).toEqual({
+      kind: "thread.updated",
+      sequence: 20,
+      location: "active",
+      thread: unarchivedShell,
+      enteredActive: true,
+    });
+
+    const deletedFromArchive = toShellApplicationEvent({
+      sequence: 21,
+      event: {
+        threadId: ThreadId.make("thread-archived-deleted"),
+        type: "thread.deleted",
+        payload: {
+          projectId: unarchivedShell.projectId,
+          archivedAt: "2026-07-30T00:10:00.000Z",
+          deletedAt: "2026-07-30T02:00:00.000Z",
+          pinnedAt: null,
+          settledAt: "2026-07-30T00:05:00.000Z",
+          settledOverride: "settled",
+          origin: "interactive",
+          createdBy: "user",
+          creationSource: "composer",
+          lineage: {
+            rootThreadId: ThreadId.make("thread-archived-deleted"),
+            parentThreadId: null,
+            relationshipToParent: "root",
+          },
+        },
+      },
+    } as unknown as ApplicationStoredEvent);
+
+    expect(
+      shellStreamItemFromThreadShell({
+        stored: deletedFromArchive as Extract<
+          typeof deletedFromArchive,
+          { readonly event: unknown }
+        >,
+        shell: null,
+      }),
+    ).toEqual({
+      kind: "thread.removed",
+      sequence: 21,
+      location: "active",
+      threadId: ThreadId.make("thread-archived-deleted"),
+    });
+  });
 });

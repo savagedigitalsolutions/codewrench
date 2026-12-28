@@ -16,6 +16,7 @@ function workspaceState(overrides: Partial<WorkspaceState> = {}): WorkspaceState
     hasReadyEnvironment: true,
     hasConnectingEnvironment: false,
     connectingEnvironments: [],
+    pairingExpiredEnvironments: [],
     connectionState: "connected",
     connectionError: null,
     shellSnapshotError: null,
@@ -45,7 +46,7 @@ describe("workspace connection status", () => {
       connectingEnvironments: [
         {
           environmentId: "environment-1" as never,
-          environmentLabel: "Julius’s Mac mini",
+          environmentLabel: "Julius\u2019s Mac mini",
           displayUrl: "",
           isRelayManaged: false,
           isEnabled: true,
@@ -57,20 +58,65 @@ describe("workspace connection status", () => {
     });
 
     expect(workspaceConnectionStatusPresentation(state)).toEqual({
-      label: "Reconnecting to Julius’s Mac mini",
+      label: "Reconnecting to Julius\u2019s Mac mini",
       showsProgress: true,
+    });
+  });
+
+  it("surfaces expired pairings clearly instead of a raw error or generic disconnected state", () => {
+    const firstExpired = {
+      environmentId: "environment-1" as never,
+      environmentLabel: "Julius\u2019s Mac mini",
+      displayUrl: "",
+      isRelayManaged: false,
+      isEnabled: true,
+      connectionState: "error" as const,
+      connectionError: "Session token expired.",
+      connectionErrorTraceId: null,
+      credentialRejected: true,
+    };
+    const secondExpired = {
+      ...firstExpired,
+      environmentId: "environment-2" as never,
+      environmentLabel: "Studio Mac",
+    };
+
+    expect(
+      workspaceConnectionStatusPresentation(
+        workspaceState({
+          hasReadyEnvironment: false,
+          pairingExpiredEnvironments: [firstExpired],
+          connectionError: "Session token expired.",
+        }),
+      ),
+    ).toEqual({
+      label: "Pairing expired for Julius\u2019s Mac mini",
+      showsProgress: false,
+    });
+
+    expect(
+      workspaceConnectionStatusPresentation(
+        workspaceState({
+          hasReadyEnvironment: false,
+          pairingExpiredEnvironments: [firstExpired, secondExpired],
+          connectionError: "Session token expired.",
+        }),
+      ),
+    ).toEqual({
+      label: "2 pairings expired",
+      showsProgress: false,
     });
   });
 
   it("surfaces connection errors before the generic disconnected fallback", () => {
     const state = workspaceState({
-      connectionError: "Could not reach Julius’s Mac mini",
+      connectionError: "Could not reach Julius\u2019s Mac mini",
       hasLoadedShellSnapshot: false,
       hasReadyEnvironment: false,
     });
 
     expect(workspaceConnectionStatusPresentation(state)).toEqual({
-      label: "Could not reach Julius’s Mac mini",
+      label: "Could not reach Julius\u2019s Mac mini",
       showsProgress: false,
     });
   });
@@ -98,9 +144,13 @@ describe("workspace connection status", () => {
 });
 
 describe("compactWorkspaceConnectionLabel", () => {
-  it("shortens reconnect labels for a narrow header", () => {
+  it("shortens reconnect and expired-pairing labels for a narrow header", () => {
     expect(compactWorkspaceConnectionLabel("Reconnecting 3 environments")).toBe("Reconnecting");
     expect(compactWorkspaceConnectionLabel("Reconnecting to MacBook Air")).toBe("Reconnecting");
+    expect(compactWorkspaceConnectionLabel("Pairing expired for MacBook Air")).toBe(
+      "Pairing expired",
+    );
+    expect(compactWorkspaceConnectionLabel("2 pairings expired")).toBe("Pairing expired");
   });
 
   it("leaves other labels as they are", () => {
@@ -114,14 +164,17 @@ describe("withLastUpdated", () => {
   const now = Date.parse("2026-11-10T07:00:00Z");
   it("adds how old the list is to a status that is not reconnecting", () => {
     expect(withLastUpdated(offline, now - 12 * 60_000, now).label).toBe(
-      "You are offline · updated 12m ago",
+      "You are offline \u00b7 updated 12m ago",
     );
     expect(withLastUpdated(offline, now - 3 * 3_600_000, now).label).toBe(
-      "You are offline · updated 3h ago",
+      "You are offline \u00b7 updated 3h ago",
     );
-    expect(compactWorkspaceConnectionLabel("You are offline · updated 12m ago")).toBe(
-      "Offline · 12m ago",
+    expect(compactWorkspaceConnectionLabel("You are offline \u00b7 updated 12m ago")).toBe(
+      "Offline \u00b7 12m ago",
     );
+    expect(
+      compactWorkspaceConnectionLabel("Pairing expired for MacBook Air \u00b7 updated 12m ago"),
+    ).toBe("Pairing expired \u00b7 12m ago");
   });
 
   it("leaves a fresh drop, an unknown time and a reconnect as they are", () => {

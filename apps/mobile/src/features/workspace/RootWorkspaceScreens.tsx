@@ -46,7 +46,13 @@ export function TasksRootRouteScreen({
 export function DirectorRootRouteScreen({
   route,
 }: StaticScreenProps<
-  { environmentId?: string; focusDecisionKey?: string; focusNonce?: number | string } | undefined
+  | {
+      environmentId?: string;
+      focusDecisionKey?: string;
+      decisionKey?: string;
+      focusNonce?: number | string;
+    }
+  | undefined
 >) {
   const environmentId = route.params?.environmentId;
   const rawNonce = route.params?.focusNonce;
@@ -62,7 +68,8 @@ export function DirectorRootRouteScreen({
       initialEnvironmentId={environmentId ? EnvironmentId.make(environmentId) : undefined}
     >
       <DirectorRouteScreen
-        focusDecisionKey={route.params?.focusDecisionKey}
+        focusEnvironmentId={environmentId}
+        focusDecisionKey={(route.params?.focusDecisionKey ?? route.params?.decisionKey)?.trim()}
         focusNonce={parsedNonce}
       />
     </SettingsEnvironmentFilterProvider>

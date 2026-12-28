@@ -88,12 +88,18 @@ export interface EnvironmentConnectionSummary {
   readonly connectionState: EnvironmentConnectionPhase;
   readonly connectionError: string | null;
   readonly connectionErrorTraceId: string | null;
+  readonly credentialRejected?: boolean;
+  readonly openedThroughAccount?: boolean;
 }
 
 export function projectEnvironmentConnectionSummary(
   environmentId: EnvironmentId,
   environment: EnvironmentPresentation,
 ): EnvironmentConnectionSummary {
+  const openedThroughAccount =
+    Option.isSome(environment.entry.profile) &&
+    environment.entry.profile.value._tag === "BearerConnectionProfile" &&
+    environment.entry.profile.value.openedWith === "account";
   return {
     environmentId,
     environmentLabel: environment.entry.target.label,
@@ -103,6 +109,8 @@ export function projectEnvironmentConnectionSummary(
     connectionState: environment.connection.phase,
     connectionError: environment.connection.error,
     connectionErrorTraceId: environment.connection.traceId,
+    ...(environment.connection.credentialRejected ? { credentialRejected: true as const } : {}),
+    ...(openedThroughAccount ? { openedThroughAccount: true as const } : {}),
   };
 }
 
@@ -156,7 +164,9 @@ export function createEnvironmentSummaryAtoms(input: {
         previous.isEnabled === next.isEnabled &&
         previous.connectionState === next.connectionState &&
         previous.connectionError === next.connectionError &&
-        previous.connectionErrorTraceId === next.connectionErrorTraceId
+        previous.connectionErrorTraceId === next.connectionErrorTraceId &&
+        previous.credentialRejected === next.credentialRejected &&
+        previous.openedThroughAccount === next.openedThroughAccount
       )
         return previous;
       return next;

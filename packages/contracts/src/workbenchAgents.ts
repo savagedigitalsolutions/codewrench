@@ -139,6 +139,13 @@ export const AGENT_GOAL_MAX_COUNT = 20;
 export const AgentGoalTitle = TrimmedNonEmptyString.check(Schema.isMaxLength(200));
 export const AgentGoalOutcome = TrimmedNonEmptyString.check(Schema.isMaxLength(4_000));
 /**
+ * The Model Guide job a standing organization goal's wake runs as. Only these kinds have
+ * department wake fallbacks; set from the organization file, never by the agent.
+ */
+export const AgentGoalJobKind = Schema.Literals(["planning", "build", "copy", "research"]);
+export type AgentGoalJobKind = typeof AgentGoalJobKind.Type;
+
+/**
  * A standing goal: the agent gets a turn on `schedule` and must end it with a check-in.
  * Server-local state; the scheduled task that fires it is derived from the goal id.
  */
@@ -151,6 +158,7 @@ export const WorkbenchAgentGoal = Schema.Struct({
   status: AgentGoalStatus,
   scheduledTaskId: Schema.NullOr(ScheduledTaskId),
   pausedReason: Schema.optional(AgentGoalPausedReason),
+  jobKind: Schema.optional(AgentGoalJobKind),
   createdAt: text(80),
   updatedAt: text(80),
 });

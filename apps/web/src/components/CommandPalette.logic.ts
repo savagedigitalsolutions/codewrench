@@ -17,6 +17,7 @@ import { formatRelativeTimeLabel } from "../timestampFormat";
 import { type Project, type SidebarThreadSummary, type Thread } from "../types";
 
 export const RECENT_THREAD_LIMIT = 12;
+export const WAITING_THREAD_LIMIT = 5;
 export const ITEM_ICON_CLASS = "size-4 text-icon-muted";
 export const ADDON_ICON_CLASS = "size-4";
 
@@ -267,6 +268,7 @@ export function buildThreadActionItems<TThread extends BuildThreadActionItemsThr
   renderTrailingContent?: (thread: TThread) => ReactNode;
   /** Optional rich description (e.g. favicon + workspace icons). Falls back to text. */
   renderDescription?: (thread: TThread, meta: { projectTitle: string | undefined }) => ReactNode;
+  getAgentName?: (thread: TThread) => string | undefined;
   getContentMatch?: (thread: TThread) => CommandPaletteThreadContentMatch | undefined;
   runThread: (thread: Pick<SidebarThreadSummary, "environmentId" | "id">) => Promise<void>;
   limit?: number;
@@ -310,6 +312,7 @@ export function buildThreadActionItems<TThread extends BuildThreadActionItemsThr
           ...threadPullRequestSearchTerms(thread),
           projectTitle ?? ``,
           thread.branch ?? ``,
+          input.getAgentName?.(thread) ?? "",
           contentMatch?.snippet ?? ``,
           // Last so pasted IDs never outrank title matches for shared substrings.
           thread.id,
@@ -411,7 +414,10 @@ export function filterCommandPaletteGroups(input: {
   if (isActionsFilter) {
     baseGroups = baseGroups.filter((group) => group.value === "actions");
   } else if (!input.isInSubmenu) {
-    baseGroups = baseGroups.filter((group) => group.value !== "recent-threads");
+    // The thread search below covers every thread these two list.
+    baseGroups = baseGroups.filter(
+      (group) => group.value !== "recent-threads" && group.value !== "waiting-threads",
+    );
   }
 
   const searchableGroups = [...baseGroups];
@@ -541,18 +547,29 @@ export function getCommandPaletteMode(input: {
 }
 
 export function buildRootGroups(input: {
+  waitingThreadItems?: ReadonlyArray<CommandPaletteActionItem>;
+  openTabItems?: ReadonlyArray<CommandPaletteActionItem>;
   actionItems: ReadonlyArray<CommandPaletteActionItem | CommandPaletteSubmenuItem>;
   recentThreadItems: ReadonlyArray<CommandPaletteActionItem>;
 }): CommandPaletteGroup[] {
   const groups: CommandPaletteGroup[] = [];
+  const waiting = input.waitingThreadItems ?? [];
+  if (waiting.length > 0) {
+    groups.push({ value: "waiting-threads", label: "Waiting for You", items: waiting });
+  }
+  if (input.openTabItems && input.openTabItems.length > 0) {
+    groups.push({ value: "open-tabs", label: "Open Tabs", items: input.openTabItems });
+  }
   if (input.actionItems.length > 0) {
     groups.push({ value: "actions", label: "Actions", items: input.actionItems });
   }
-  if (input.recentThreadItems.length > 0) {
+  const waitingValues = new Set(waiting.map(({ value }) => value));
+  const recent = input.recentThreadItems.filter(({ value }) => !waitingValues.has(value));
+  if (recent.length > 0) {
     groups.push({
       value: "recent-threads",
       label: "Recent Threads",
-      items: input.recentThreadItems,
+      items: recent,
     });
   }
   return groups;

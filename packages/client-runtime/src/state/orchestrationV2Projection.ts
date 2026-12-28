@@ -273,13 +273,23 @@ export function applyOrchestrationV2ProjectionEvent(
     case "thread.unpinned":
     case "thread.pin-reordered":
     case "thread.active-reordered":
-    case "thread.metadata-updated":
     case "thread.pull-request-synced":
     case "thread.runtime-mode-updated":
     case "thread.interaction-mode-updated":
     case "thread.model-selection-updated":
     case "thread.provider-switched":
       return { ...base, thread: event.payload };
+    // Reassigning a thread's project keeps thread.updatedAt unchanged; mirror that
+    // on projection.updatedAt while still bumping for renames and other updates.
+    case "thread.metadata-updated":
+      return {
+        ...projection,
+        thread: event.payload,
+        updatedAt:
+          event.payload.updatedAt === projection.thread.updatedAt
+            ? projection.updatedAt
+            : event.occurredAt,
+      };
     // Visited tracking is read state, not activity: skip the updatedAt bump.
     case "thread.visited":
     case "thread.marked-unread":

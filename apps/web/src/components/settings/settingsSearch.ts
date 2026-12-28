@@ -321,6 +321,12 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: ["hide fold running monitoring threads inbox sidebar shelf"],
   },
   {
+    id: "workspace-inbox",
+    title: "Inbox Home",
+    to: "/settings/general",
+    searchTerms: ["home start landing sessions needs decide failed working finished"],
+  },
+  {
     id: "auto-settle-inactive-threads",
     title: "Auto-settle inactive threads",
     to: "/settings/general",
@@ -389,6 +395,14 @@ export const SETTINGS_SEARCH_ITEMS = [
     ],
   },
   {
+    id: "mac-setup",
+    title: "Mac Setup",
+    to: "/settings/general",
+    desktopOnly: true,
+    macOnly: true,
+    searchTerms: ["mac control accessibility screen recording permissions voice shortcut"],
+  },
+  {
     id: "voice-key",
     title: "Voice key",
     to: "/settings/general",
@@ -396,6 +410,34 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [
       "voice command push to talk tap hold fn globe key right option microphone speech hotkey shortcut",
     ],
+  },
+  {
+    id: "local-director",
+    title: "Local Director",
+    to: "/settings/general",
+    targetId: "voice-input",
+    desktopOnly: true,
+    searchTerms: [
+      "local director textedit notepad voice editing dictation accessibility screen recording microphone permissions",
+    ],
+  },
+  {
+    id: "trust-this-computer",
+    title: "Trust This Computer",
+    to: "/settings/general",
+    targetId: "voice-input",
+    desktopOnly: true,
+    searchTerms: [
+      "computer control host allow approve approval dialog permission ask every time agents mouse keyboard",
+    ],
+  },
+  {
+    id: "local-director-shortcut",
+    title: "Local Director shortcut",
+    to: "/settings/general",
+    targetId: "voice-input",
+    desktopOnly: true,
+    searchTerms: ["local director shortcut hotkey voice editing alt shift d"],
   },
   {
     id: "voice-calls",

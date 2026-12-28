@@ -5,6 +5,7 @@ import { iso } from "./DirectorDecide.ts";
 import {
   DEFAULT_SCOUT_CAPS,
   laneFor,
+  scoutFindingJobKind,
   scoutRouteAgent,
   REOPEN_AFTER_DISMISSED_MS,
   REOPEN_AFTER_DONE_MS,
@@ -169,6 +170,25 @@ describe("reconcileScout", () => {
     expect(world.ledger.get("b")?.clearedAt).toBeNull();
     expect(world.ledger.get("a")?.clearedAt).not.toBeNull();
   });
+
+  it.each(["running", "verifying", "needs_owner", "cancelled", "failed"] as const)(
+    "keeps the previous %s item authoritative when a finding disappears and returns",
+    (state) => {
+      const world = new World();
+      const scan = [ok([finding("a")])];
+      world.scan(scan);
+      world.scan(scan);
+      const id = world.itemFor("a")!;
+      world.finish(id, "running");
+      world.scan([ok([])]);
+      world.scan([ok([])]);
+      world.finish(id, state);
+      world.scan(scan);
+      world.scan(scan);
+      expect(world.created).toEqual(["a"]);
+      expect(world.itemFor("a")).toBe(id);
+    },
+  );
 
   it("starts over when a cleared problem comes back", () => {
     const world = new World();
@@ -366,5 +386,35 @@ describe("laneFor", () => {
     });
     expect(gone.archived).toBe(true);
     expect(laneFor(pr, [gone], "director")).toBe("director");
+  });
+});
+
+describe("scoutFindingJobKind", () => {
+  it("always resolves a non-undefined jobKind for every scout source and fallback", () => {
+    expect(scoutFindingJobKind(finding("pr", { source: "threads" }))).toBe("build");
+    expect(scoutFindingJobKind(finding("sched", { source: "health" }))).toBe("build");
+    expect(scoutFindingJobKind(finding("lead", { source: "leads" }))).toBe("copy");
+    expect(scoutFindingJobKind(finding("goal", { source: "goals" }))).toBe("planning");
+    expect(
+      scoutFindingJobKind(
+        finding("reviewed", {
+          source: "health",
+          review: {
+            title: "Review",
+            spec: "Check it",
+            acceptance: [],
+            expectedMinutes: 15,
+          },
+        }),
+      ),
+    ).toBe("copy");
+    expect(
+      scoutFindingJobKind(finding("explicit", { source: "health", jobKind: "research" })),
+    ).toBe("research");
+    expect(
+      scoutFindingJobKind(
+        finding("future", { source: "unknown-future-source" as ScoutFinding["source"] }),
+      ),
+    ).toBe("build");
   });
 });

@@ -33,6 +33,7 @@ import {
   getThreadListV2OrderedSection,
   isThreadListV2ListItem,
   resolveThreadListV2SnoozeMenuSelection,
+  resolveUnloadedSettledCount,
   resolveThreadListV2SnoozeGateExpiryMs,
   resolveThreadListV2RowResult,
   threadStoppedByRestart,
@@ -3014,5 +3015,461 @@ describe("threadStoppedByRestart", () => {
   it("steps aside once the thread runs again or asks something", () => {
     expect(threadStoppedByRestart(cut, { isSpinning: true, needsInput: false })).toBe(false);
     expect(threadStoppedByRestart(cut, { isSpinning: false, needsInput: true })).toBe(false);
+  });
+});
+
+describe("desktop and mobile thread list parity", () => {
+  it("shelves auto-settled threads with settledAt and null settledOverride unless overridden to active", () => {
+    const autoSettled = makeThread({
+      id: ThreadId.make("auto-settled"),
+      title: "Auto settled",
+      settledAt: "2026-06-01T10:00:00.000Z",
+      settledOverride: null,
+      lastVisitedAt: "2026-06-01T11:00:00.000Z",
+      latestRun: {
+        runId: RunId.make("run-auto"),
+        status: "completed",
+        requestedAt: "2026-06-01T09:00:00.000Z",
+        startedAt: "2026-06-01T09:01:00.000Z",
+        completedAt: "2026-06-01T09:30:00.000Z",
+        assistantMessageId: null,
+      },
+    });
+    const activeOverride = makeThread({
+      ...autoSettled,
+      id: ThreadId.make("active-override"),
+      title: "Active override",
+      settledOverride: "active",
+    });
+
+    const result = buildThreadListV2Items({
+      threads: [autoSettled, activeOverride],
+      searchQuery: "",
+      environmentId: null,
+      selectedThreadKey: null,
+      attentionOrder: true,
+      sessionFilter: "all",
+      sortMode: "attention",
+      settledShelfExpanded: true,
+      now: NOW,
+    });
+
+    expect(result.items.map((item) => [item.thread.id, item.variant])).toEqual([
+      [ThreadId.make("active-override"), "card"],
+      [ThreadId.make("auto-settled"), "slim"],
+    ]);
+    expect(result.settledCount).toBe(1);
+  });
+
+  it("moves an explicitly snoozed pre-existing failure to Snoozed and wakes a snoozed completion into Active", () => {
+    const snoozedOldFailure = makeThread({
+      id: ThreadId.make("snoozed-old-failure"),
+      title: "Snoozed failure",
+      snoozedAt: "2026-06-01T12:00:00.000Z",
+      snoozedUntil: "2026-06-03T00:00:00.000Z",
+      runtime: {
+        providerInstanceId: ProviderInstanceId.make("provider-1"),
+        providerName: "Codex",
+        status: "failed",
+        activeRunId: null,
+        lastError: "boom",
+        updatedAt: "2026-06-01T10:00:00.000Z",
+      },
+      latestRun: {
+        runId: RunId.make("run-fail"),
+        status: "failed",
+        requestedAt: "2026-06-01T09:50:00.000Z",
+        startedAt: "2026-06-01T09:51:00.000Z",
+        completedAt: "2026-06-01T10:00:00.000Z",
+        assistantMessageId: null,
+      },
+    });
+    const wokenCompletion = makeThread({
+      id: ThreadId.make("woken-completion"),
+      title: "Woken completion",
+      snoozedAt: "2026-06-01T10:00:00.000Z",
+      snoozedUntil: "2026-06-03T00:00:00.000Z",
+      latestRun: {
+        runId: RunId.make("run-woke"),
+        status: "completed",
+        requestedAt: "2026-06-01T10:05:00.000Z",
+        startedAt: "2026-06-01T10:06:00.000Z",
+        completedAt: "2026-06-01T11:00:00.000Z",
+        assistantMessageId: null,
+      },
+    });
+
+    const result = buildThreadListV2Items({
+      threads: [snoozedOldFailure, wokenCompletion],
+      searchQuery: "",
+      environmentId: null,
+      selectedThreadKey: null,
+      attentionOrder: true,
+      sessionFilter: "all",
+      sortMode: "attention",
+      snoozedShelfExpanded: true,
+      now: NOW,
+    });
+
+    expect(result.items.map((item) => [item.thread.id, item.variant, item.snoozed])).toEqual([
+      [ThreadId.make("woken-completion"), "card", false],
+      [ThreadId.make("snoozed-old-failure"), "slim", true],
+    ]);
+    expect(result.snoozedCount).toBe(1);
+  });
+
+  it("excludes Director planner threads and keeps the selected automation thread visible when hideAutomation is on", () => {
+    const planner = makeThread({
+      id: ThreadId.make("director-planner:goal-1"),
+      title: "Planner",
+    });
+    const selectedBase = makeThread({
+      id: ThreadId.make("scheduled-selected"),
+      title: "Selected scheduled",
+      lastVisitedAt: NOW,
+    });
+    const selectedAuto = makeThread({
+      ...selectedBase,
+      source: { ...selectedBase.source, origin: "scheduled" },
+    });
+    const hiddenBase = makeThread({
+      id: ThreadId.make("scheduled-hidden"),
+      title: "Hidden scheduled",
+      lastVisitedAt: NOW,
+    });
+    const unselectedAuto = makeThread({
+      ...hiddenBase,
+      source: { ...hiddenBase.source, origin: "scheduled" },
+    });
+
+    const result = buildThreadListV2Items({
+      threads: [planner, selectedAuto, unselectedAuto],
+      searchQuery: "",
+      environmentId: null,
+      selectedThreadKey: `${environmentId}:scheduled-selected`,
+      attentionOrder: true,
+      sessionFilter: "all",
+      hideAutomation: true,
+      sortMode: "attention",
+      now: NOW,
+    });
+
+    expect(result.items.map((item) => item.thread.id)).toEqual([
+      ThreadId.make("scheduled-selected"),
+    ]);
+  });
+});
+
+describe("unloaded settled thread counts", () => {
+  it("shows the collapsed Settled shelf with the server-reported unloaded count and hides it when 0", () => {
+    const activeThread = makeThread({ id: ThreadId.make("active-1"), title: "Active" });
+    const layout = buildThreadListV2Items({
+      threads: [activeThread],
+      searchQuery: "",
+      environmentId: null,
+      selectedThreadKey: null,
+      attentionOrder: true,
+      sessionFilter: "all",
+      sortMode: "attention",
+      settledShelfExpanded: false,
+      now: NOW,
+    });
+
+    const withCount = buildThreadListV2ListItems({
+      items: layout.items,
+      pendingTasks: [],
+      snoozedCount: layout.snoozedCount,
+      snoozedShelfExpanded: false,
+      snoozedShelfHeaderIndex: layout.snoozedShelfHeaderIndex,
+      settledCount: layout.settledCount,
+      settledShelfExpanded: false,
+      settledShelfHeaderIndex: layout.settledShelfHeaderIndex,
+      snoozeLabelNow: NOW,
+      settledNotLoaded: true,
+      unloadedSettledCount: 7,
+    });
+    expect(withCount.find((entry) => entry.type === "v2-settled-shelf")).toEqual({
+      type: "v2-settled-shelf",
+      key: "v2-settled-shelf",
+      count: 7,
+      expanded: false,
+      disabled: false,
+    });
+
+    const withZero = buildThreadListV2ListItems({
+      items: layout.items,
+      pendingTasks: [],
+      snoozedCount: layout.snoozedCount,
+      snoozedShelfExpanded: false,
+      snoozedShelfHeaderIndex: layout.snoozedShelfHeaderIndex,
+      settledCount: layout.settledCount,
+      settledShelfExpanded: false,
+      settledShelfHeaderIndex: layout.settledShelfHeaderIndex,
+      snoozeLabelNow: NOW,
+      settledNotLoaded: true,
+      unloadedSettledCount: 0,
+    });
+    expect(withZero.find((entry) => entry.type === "v2-settled-shelf")).toBeUndefined();
+
+    const legacyNull = buildThreadListV2ListItems({
+      items: layout.items,
+      pendingTasks: [],
+      snoozedCount: layout.snoozedCount,
+      snoozedShelfExpanded: false,
+      snoozedShelfHeaderIndex: layout.snoozedShelfHeaderIndex,
+      settledCount: layout.settledCount,
+      settledShelfExpanded: false,
+      settledShelfHeaderIndex: layout.settledShelfHeaderIndex,
+      snoozeLabelNow: NOW,
+      settledNotLoaded: true,
+      unloadedSettledCount: null,
+    });
+    expect(legacyNull.find((entry) => entry.type === "v2-settled-shelf")).toEqual({
+      type: "v2-settled-shelf",
+      key: "v2-settled-shelf",
+      count: null,
+      expanded: false,
+      disabled: false,
+    });
+  });
+
+  it("adds live-settled threads onto unloadedSettledCount and keeps the shelf header mounted while expanding", () => {
+    const liveSettled = makeThread({
+      id: ThreadId.make("live-settled"),
+      title: "Just settled",
+      settledAt: "2026-06-01T10:00:00.000Z",
+      settledOverride: "settled",
+      lastVisitedAt: "2026-06-01T11:00:00.000Z",
+    });
+    const collapsedLayout = buildThreadListV2Items({
+      threads: [liveSettled],
+      searchQuery: "",
+      environmentId: null,
+      selectedThreadKey: null,
+      attentionOrder: true,
+      sessionFilter: "all",
+      sortMode: "attention",
+      settledShelfExpanded: false,
+      now: NOW,
+    });
+    const collapsedWithUnloaded = buildThreadListV2ListItems({
+      items: collapsedLayout.items,
+      pendingTasks: [],
+      snoozedCount: 0,
+      snoozedShelfExpanded: false,
+      snoozedShelfHeaderIndex: null,
+      settledCount: collapsedLayout.settledCount,
+      settledShelfExpanded: false,
+      settledShelfHeaderIndex: collapsedLayout.settledShelfHeaderIndex,
+      snoozeLabelNow: NOW,
+      settledNotLoaded: true,
+      unloadedSettledCount: 4,
+    });
+    expect(collapsedWithUnloaded.find((entry) => entry.type === "v2-settled-shelf")).toMatchObject({
+      count: 5,
+      expanded: false,
+    });
+
+    // Tapping expand flips settledNotLoaded -> false before the full snapshot arrives.
+    const expandingBeforeLoad = buildThreadListV2ListItems({
+      items: [],
+      pendingTasks: [],
+      snoozedCount: 0,
+      snoozedShelfExpanded: false,
+      snoozedShelfHeaderIndex: null,
+      settledCount: 0,
+      settledShelfExpanded: true,
+      settledShelfHeaderIndex: null,
+      snoozeLabelNow: NOW,
+      settledNotLoaded: false,
+      unloadedSettledCount: 4,
+    });
+    expect(expandingBeforeLoad).toEqual([
+      {
+        type: "v2-settled-shelf",
+        key: "v2-settled-shelf",
+        count: 4,
+        expanded: true,
+        disabled: false,
+      },
+    ]);
+  });
+
+  it("scopes unloaded settled counts by environment, project group, automation filter, and older-server fallback", () => {
+    const envA = EnvironmentId.make("env-a");
+    const envB = EnvironmentId.make("env-b");
+    const envOld = EnvironmentId.make("env-old");
+    const projA1 = ProjectId.make("proj-a1");
+    const projA2 = ProjectId.make("proj-a2");
+    const projB1 = ProjectId.make("proj-b1");
+
+    const countsMap = new Map([
+      [
+        envA,
+        {
+          [projA1]: { total: 5, automation: 2 },
+          [projA2]: { total: 3, automation: 3 },
+        },
+      ],
+      [
+        envB,
+        {
+          [projB1]: { total: 4, automation: 1 },
+        },
+      ],
+    ]);
+
+    expect(
+      resolveUnloadedSettledCount({
+        settledCountsByEnvironment: countsMap,
+        environmentId: null,
+        projectRefs: null,
+        sessionFilter: "all",
+        hideAutomation: false,
+      }),
+    ).toBe(12);
+
+    expect(
+      resolveUnloadedSettledCount({
+        settledCountsByEnvironment: countsMap,
+        environmentId: null,
+        projectRefs: null,
+        sessionFilter: "all",
+        hideAutomation: true,
+      }),
+    ).toBe(6);
+
+    expect(
+      resolveUnloadedSettledCount({
+        settledCountsByEnvironment: countsMap,
+        environmentId: null,
+        projectRefs: null,
+        sessionFilter: "automation",
+        hideAutomation: true,
+      }),
+    ).toBe(6);
+
+    // Scoped to a project group across environments where projA2 has only automation threads:
+    expect(
+      resolveUnloadedSettledCount({
+        settledCountsByEnvironment: countsMap,
+        environmentId: null,
+        projectRefs: [{ environmentId: envA, projectId: projA2 }],
+        sessionFilter: "all",
+        hideAutomation: true,
+      }),
+    ).toBe(0);
+
+    expect(
+      resolveUnloadedSettledCount({
+        settledCountsByEnvironment: countsMap,
+        environmentId: envB,
+        projectRefs: [
+          { environmentId: envA, projectId: projA1 },
+          { environmentId: envB, projectId: projB1 },
+        ],
+        sessionFilter: "all",
+        hideAutomation: false,
+      }),
+    ).toBe(4);
+
+    // Older server with settlement capability returns null fallback when in scope,
+    // unless its loaded config reports no settlement capability.
+    const withOldServer = new Map([...countsMap, [envOld, null]]);
+    expect(
+      resolveUnloadedSettledCount({
+        settledCountsByEnvironment: withOldServer,
+        settlementEnvironmentIds: new Set([envA, envB, envOld]),
+        knownConfigEnvironmentIds: new Set([envA, envB, envOld]),
+        environmentId: null,
+        projectRefs: null,
+      }),
+    ).toBeNull();
+
+    expect(
+      resolveUnloadedSettledCount({
+        settledCountsByEnvironment: withOldServer,
+        settlementEnvironmentIds: new Set([envA, envB]),
+        knownConfigEnvironmentIds: new Set([envA, envB, envOld]),
+        environmentId: null,
+        projectRefs: null,
+      }),
+    ).toBe(12);
+
+    // Filter menu counts include unloaded settled threads for all, done, and automation.
+    const active = makeThread({
+      id: ThreadId.make("active-only"),
+      environmentId: envA,
+      projectId: projA1,
+      title: "Active",
+    });
+    const filterCounts = countThreadListV2Filters({
+      threads: [active],
+      environmentId: envA,
+      projectRefs: [{ environmentId: envA, projectId: projA1 }],
+      now: Date.parse(NOW),
+      hideAutomation: true,
+      settledCountsByEnvironment: countsMap,
+      settlementEnvironmentIds: new Set([envA, envB]),
+      knownConfigEnvironmentIds: new Set([envA, envB]),
+    });
+    expect(filterCounts.all).toBe(4);
+    expect(filterCounts.done).toBe(3);
+    expect(filterCounts.automation).toBe(2);
+  });
+
+  it("counts only filter-matching loaded settled threads under the Automation filter", () => {
+    const manualSettled = makeThread({
+      id: ThreadId.make("manual-settled"),
+      title: "Manual settled",
+      settledAt: "2026-06-01T10:00:00.000Z",
+      settledOverride: "settled",
+      lastVisitedAt: NOW,
+    });
+    const autoBase = makeThread({
+      id: ThreadId.make("auto-settled"),
+      title: "Automation settled",
+      settledAt: "2026-06-01T10:00:00.000Z",
+      settledOverride: "settled",
+      lastVisitedAt: NOW,
+    });
+    const automationSettled = makeThread({
+      ...autoBase,
+      source: { ...autoBase.source, origin: "scheduled" },
+    });
+
+    const layout = buildThreadListV2Items({
+      threads: [manualSettled, automationSettled],
+      searchQuery: "",
+      environmentId: null,
+      selectedThreadKey: null,
+      attentionOrder: true,
+      sessionFilter: "automation",
+      sortMode: "attention",
+      settledShelfExpanded: false,
+      now: NOW,
+    });
+
+    expect(layout.settledCount).toBe(1);
+    const listWithZeroUnloaded = buildThreadListV2ListItems({
+      items: [],
+      pendingTasks: [],
+      settledCount: buildThreadListV2Items({
+        threads: [manualSettled],
+        searchQuery: "",
+        environmentId: null,
+        selectedThreadKey: null,
+        attentionOrder: true,
+        sessionFilter: "automation",
+        sortMode: "attention",
+        settledShelfExpanded: false,
+        now: NOW,
+      }).settledCount,
+      settledShelfExpanded: false,
+      settledShelfHeaderIndex: null,
+      settledNotLoaded: true,
+      unloadedSettledCount: 0,
+    });
+    expect(listWithZeroUnloaded.some((row) => row.type === "v2-settled-shelf")).toBe(false);
   });
 });

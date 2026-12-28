@@ -1,3 +1,4 @@
+import { isThreadMarkedSettled } from "@t3tools/client-runtime/state/thread-attention";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { countThreadsNeedingYou } from "@t3tools/shared/threadBadge";
 
@@ -24,7 +25,8 @@ export function appIconBadgeCount(
       | "runtime"
       | "latestRun"
       | "lastVisitedAt"
-    >
+    > &
+      Partial<Pick<EnvironmentThreadShell, "settledAt">>
   >,
   nowMs: number,
 ): number {
@@ -33,8 +35,7 @@ export function appIconBadgeCount(
       archived: thread.archivedAt !== null,
       subagent: thread.lineage.relationshipToParent === "subagent",
       putAway:
-        thread.settledOverride === "settled" ||
-        (epochMillisOrNull(thread.snoozedUntil) ?? 0) > nowMs,
+        isThreadMarkedSettled(thread) || (epochMillisOrNull(thread.snoozedUntil) ?? 0) > nowMs,
       waitingOnYou: thread.hasPendingApprovals || thread.hasPendingUserInput,
       failed: thread.runtime?.status === "failed",
       completedAtMs: epochMillisOrNull(thread.latestRun?.completedAt),

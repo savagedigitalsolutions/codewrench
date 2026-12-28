@@ -1,5 +1,13 @@
 /* oxlint-disable shadcn/no-unknown-classes -- workbench.css and session-watch.css define these feature classes. */
-import type { ScopedThreadRef } from "@t3tools/contracts";
+import { memo, useState } from "react";
+import {
+  canStopSession,
+  currentActivity,
+  workStatus,
+} from "@t3tools/client-runtime/voice-conversation/work-updates";
+import { useThreadShell } from "../../../state/entities";
+import { SessionStopButton } from "./SessionStopButton";
+import type { OrchestrationV2ThreadProjection, ScopedThreadRef } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import * as DateTime from "effect/DateTime";
 import { Link } from "@tanstack/react-router";
@@ -19,66 +27,64 @@ const activityFallback = {
 
 export function ItemTranscript({ target }: { target: ScopedThreadRef }) {
   const state = useEnvironmentThread(target.environmentId, target.threadId);
-  const thread = Option.getOrNull(state.data);
+  const data = Option.getOrNull(state.data);
+  const thread = data?.thread.id === target.threadId ? data : null;
+  const shell = useThreadShell(target);
   const error = Option.getOrNull(state.error);
+  const work = {
+    target,
+    projection: thread,
+    live: state.status === "live" && !error,
+    pendingAccess: !!shell?.source.pendingAccessRequest,
+  };
+  const status = workStatus(work);
+  const sessionKey = JSON.stringify([target.environmentId, target.threadId]);
   return (
     <section aria-label="Session Watch" className="calm-page calm-watch">
+      <div className="watch-head">
+        <div>
+          <h2 className="calm-heading">
+            {titleCaseLabel(calmText(thread?.thread.title, "Session"))}
+          </h2>
+          {thread && (
+            <p className="calm-summary" role="status" data-running={status === "Working"}>
+              {currentActivity(work) ?? (status === "Disconnected" ? "Saved Transcript" : status)}
+            </p>
+          )}
+        </div>
+        <div className="calm-actions">
+          {canStopSession(work, status) && <SessionStopButton key={sessionKey} target={target} />}
+          <Link
+            className="calm-link"
+            to="/$environmentId/$threadId"
+            params={buildThreadRouteParams(target)}
+            onClick={() => useWorkbenchStore.getState().setMode("thread")}
+          >
+            Full Transcript
+          </Link>
+        </div>
+      </div>
       {thread && (
         <>
-          <h2 className="calm-heading">
-            {titleCaseLabel(calmText(thread.thread.title, "Session"))}
-          </h2>
-          <p className="calm-summary">
-            {thread.runtimeRequests.some((request) => request.status === "pending")
-              ? "Waiting on You"
-              : thread.runs.some((run) => ["running", "starting", "preparing"].includes(run.status))
-                ? "Working"
-                : "No Work Running"}
-          </p>
-          <section className="calm-section" aria-label="Live Activity">
-            <div className="calm-section-head">
-              <h3>Live Activity</h3>
-            </div>
+          <section aria-label="Live Activity">
             {thread.messages.length === 0 ? (
-              <p className="calm-empty">No Messages Yet</p>
+              <p className="calm-summary">No Messages Yet</p>
             ) : (
-              <ol className="calm-list">
-                {thread.messages.slice(-6).map((message) => {
-                  const text = calmText(message.text, activityFallback[message.role]);
-                  const at = DateTime.toDateUtc(message.createdAt);
-                  return (
-                    <li className="calm-row" key={message.id}>
-                      <time
-                        className="calm-count"
-                        dateTime={at.toISOString()}
-                        aria-label={at.toLocaleString()}
-                      >
-                        {activityTime.format(at)}
-                      </time>
-                      <div className="calm-copy">
-                        <small>{text.length > 240 ? `${text.slice(0, 240)}…` : text}</small>
-                      </div>
-                    </li>
-                  );
-                })}
+              <ol className="watch-activity">
+                {thread.messages.slice(-3).map((message) => (
+                  <Activity key={message.id} message={message} />
+                ))}
               </ol>
             )}
           </section>
           <SessionWatchControls
-            key={`${target.environmentId}:${target.threadId}`}
+            key={sessionKey}
             target={target}
             projection={thread}
+            status={status}
           />
         </>
       )}
-      <Link
-        className="calm-link"
-        to="/$environmentId/$threadId"
-        params={buildThreadRouteParams(target)}
-        onClick={() => useWorkbenchStore.getState().setMode("thread")}
-      >
-        Full Transcript
-      </Link>
       {error && (
         <div role="alert">
           <p>This session could not be loaded.</p>
@@ -94,10 +100,47 @@ export function ItemTranscript({ target }: { target: ScopedThreadRef }) {
         </p>
       )}
       {thread && thread.messages.length > 0 && (
-        <details className="calm-section">
-          <summary>Technical Details</summary>
-          {thread.messages
-            .slice(-100)
+        <History key={sessionKey} messages={thread.messages} />
+      )}
+    </section>
+  );
+}
+
+type Messages = OrchestrationV2ThreadProjection["messages"];
+const Activity = memo(function Activity({ message }: { message: Messages[number] }) {
+  const text = calmText(message.text, activityFallback[message.role]);
+  const at = DateTime.toDateUtc(message.createdAt);
+  return (
+    <li>
+      <div className="watch-meta">
+        <strong>
+          {message.role === "user" ? "You" : message.role === "assistant" ? "Agent" : "System"}
+        </strong>
+        <time dateTime={at.toISOString()} aria-label={at.toLocaleString()}>
+          {activityTime.format(at)}
+        </time>
+      </div>
+      <p>{text.length > 360 ? text.slice(0, 360) + "…" : text}</p>
+    </li>
+  );
+});
+
+function History({ messages }: { messages: Messages }) {
+  const [open, setOpen] = useState(false);
+  const [count, setCount] = useState(12);
+  return (
+    <details
+      className="watch-history"
+      onToggle={(event) => {
+        setOpen(event.currentTarget.open);
+        if (!event.currentTarget.open) setCount(12);
+      }}
+    >
+      <summary>Technical Details</summary>
+      {open && (
+        <>
+          {messages
+            .slice(-count)
             .toReversed()
             .map((message) => (
               <article key={message.id} className="my-3">
@@ -105,8 +148,13 @@ export function ItemTranscript({ target }: { target: ScopedThreadRef }) {
                 <p className="whitespace-pre-wrap break-words">{message.text}</p>
               </article>
             ))}
-        </details>
+          {messages.length > count && (
+            <button type="button" onClick={() => setCount((n) => n + 12)}>
+              Show Earlier Messages
+            </button>
+          )}
+        </>
       )}
-    </section>
+    </details>
   );
 }

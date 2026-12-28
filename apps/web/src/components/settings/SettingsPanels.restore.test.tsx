@@ -5,6 +5,12 @@ import { reactHookHarness as hooks } from "../../test/reactHookHarness";
 
 const state = vi.hoisted(() => ({
   settings: null as UnifiedSettings | null,
+  groupingSupport: {
+    targetStoresIt: true,
+    mixed: false,
+    olderEnvironmentLabels: [] as string[],
+    hasUntouchedTarget: false,
+  },
   update: vi.fn(),
   confirm: vi.fn(),
 }));
@@ -48,6 +54,7 @@ vi.mock("./useScopedSettings", async (importOriginal) => ({
     mixed: false,
     olderEnvironmentLabels: [],
   }),
+  useScopedSidebarProjectGroupingModeSupport: () => state.groupingSupport,
   useUpdateScopedSettings: () => state.update,
 }));
 
@@ -62,6 +69,12 @@ beforeEach(() => {
   hooks.reset();
   vi.clearAllMocks();
   state.settings = { ...DEFAULT_UNIFIED_SETTINGS };
+  state.groupingSupport = {
+    targetStoresIt: true,
+    mixed: false,
+    olderEnvironmentLabels: [],
+    hasUntouchedTarget: false,
+  };
   state.confirm.mockResolvedValue(true);
 });
 
@@ -95,6 +108,47 @@ describe("restoring V2 settings", () => {
     expect(state.update.mock.calls[0]?.[0].maxConcurrentRuns).toBe(
       DEFAULT_UNIFIED_SETTINGS.maxConcurrentRuns,
     );
+  });
+
+  it("restores shared project grouping when it is the only changed setting", async () => {
+    state.settings = {
+      ...DEFAULT_UNIFIED_SETTINGS,
+      sharedSidebarProjectGroupingMode: "separate",
+    };
+    hooks.beginRender();
+    const restore = useSettingsRestore();
+
+    expect(restore.changedSettingLabels).toEqual(["Project Grouping"]);
+    await restore.restoreDefaults();
+
+    expect(state.update.mock.calls[0]?.[0]).toMatchObject({
+      sharedSidebarProjectGroupingMode: DEFAULT_UNIFIED_SETTINGS.sidebarProjectGroupingMode,
+      sidebarProjectGroupingMode: DEFAULT_UNIFIED_SETTINGS.sidebarProjectGroupingMode,
+    });
+  });
+
+  it("restores local project grouping fallback when an older server in scope uses it", async () => {
+    state.settings = {
+      ...DEFAULT_UNIFIED_SETTINGS,
+      sharedSidebarProjectGroupingMode: "repository",
+      sidebarProjectGroupingMode: "separate",
+    };
+    state.groupingSupport = {
+      targetStoresIt: true,
+      mixed: false,
+      olderEnvironmentLabels: ["older-server"],
+      hasUntouchedTarget: false,
+    };
+    hooks.beginRender();
+    const restore = useSettingsRestore();
+
+    expect(restore.changedSettingLabels).toEqual(["Project Grouping"]);
+    await restore.restoreDefaults();
+
+    expect(state.update.mock.calls[0]?.[0]).toMatchObject({
+      sharedSidebarProjectGroupingMode: DEFAULT_UNIFIED_SETTINGS.sidebarProjectGroupingMode,
+      sidebarProjectGroupingMode: DEFAULT_UNIFIED_SETTINGS.sidebarProjectGroupingMode,
+    });
   });
 
   it("does not reset settings after cancellation", async () => {

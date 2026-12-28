@@ -1,3 +1,4 @@
+import { createVoiceMeter } from "@t3tools/client-runtime/voice-conversation/meter";
 import {
   ThreadId,
   type DirectorBoard,
@@ -15,7 +16,7 @@ const env = vi.hoisted(() => ({
   board: null as unknown,
   error: null as string | null,
   retry: vi.fn(),
-  run: vi.fn(async () => ({ initiativeId: null, itemId: null, board: null })),
+  run: vi.fn(async (): Promise<unknown> => ({ initiativeId: null, itemId: null, board: null })),
   navigate: vi.fn(),
   aside: new Set<string>(),
   tasks: null as unknown,
@@ -24,6 +25,8 @@ const env = vi.hoisted(() => ({
 }));
 
 vi.mock("react-native", () => ({
+  KeyboardAvoidingView: (props: { children?: ReactNode }) => <div>{props.children}</div>,
+  Platform: { OS: "ios" },
   Modal: (props: { children?: ReactNode }) => <div>{props.children}</div>,
   View: (props: { children?: ReactNode }) => <div>{props.children}</div>,
   Text: "span",
@@ -50,6 +53,10 @@ vi.mock("react-native-safe-area-context", () => ({
   useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }),
 }));
 vi.mock("@react-navigation/native", () => ({ useNavigation: () => ({ navigate: env.navigate }) }));
+vi.mock("../voice/DirectorVoiceOrb", () => ({
+  DirectorVoiceOrb: () => createElement("div", { "data-testid": "director-orb" }),
+  DirectorMiniEqualizer: () => createElement("div", { "data-testid": "director-eq" }),
+}));
 vi.mock("../../components/AppText", () => ({
   AppText: (props: { children: ReactNode }) => <span>{props.children}</span>,
 }));
@@ -138,7 +145,12 @@ vi.mock("../settings/appearance/AppearancePreferencesProvider", () => ({
 }));
 vi.mock("./SessionsView", () => ({ SessionsView: () => <span>Sessions List</span> }));
 vi.mock("./useTodayTasks", () => ({
-  useTodayTasks: (_id: string, tasks = []) => ({ tasks, approvals: [], error: null }),
+  useTodayTasks: (_id: string, tasks = []) => ({
+    tasks,
+    approvals: [],
+    error: null,
+    refresh: vi.fn(),
+  }),
   otherDecisionHiddenKey: () => null,
 }));
 vi.mock("./CalmOtherDecision", () => ({
@@ -181,11 +193,12 @@ vi.mock("./useDirector", () => ({
 
 import { suggestionKey } from "@t3tools/shared/director2Board";
 import { taskItem } from "../tasks/taskFixtures.test-support";
-import { HomeDirectorRow } from "./HomeDirectorRow";
+import { DirectorCountSource, HomeDirectorRow } from "./HomeDirectorRow";
 import {
   MobileDirectorCallContext,
   type MobileDirectorCallContextValue,
 } from "../voice/mobileDirectorCallContext";
+import { extractDirectorNotificationTarget } from "../agent-awareness/notificationPayload";
 import { DirectorRouteScreen } from "./DirectorRouteScreen";
 
 const target = (enabled: boolean) => ({
@@ -209,6 +222,7 @@ afterEach(async () => {
   env.aside = new Set();
   env.tasks = null;
   env.tasksError = null;
+  env.retry.mockClear();
   env.run.mockClear();
   env.navigate.mockClear();
   vi.unstubAllGlobals();
@@ -241,6 +255,205 @@ const press = (label: string) =>
   );
 
 const itemId = (id: string) => id as DirectorItemId;
+
+describe("Director Notification Continuity", () => {
+  const link = extractDirectorNotificationTarget({
+    notification: {
+      request: {
+        content: { data: { deepLink: "/director/today?environmentId=home&decisionKey=q" } },
+      },
+    },
+  })!;
+  const question = makeItem({
+    id: itemId("q"),
+    title: "Choose a Cover",
+    question: "Which cover?",
+    state: "needs_owner",
+    threadId: ThreadId.make("cover"),
+  });
+  it("shows the exact recommendation and supporting checks on Home before submitting only once", async () => {
+    await render({
+      board: makeBoard({
+        items: [
+          {
+            ...question,
+            directorRecommendation: "Choose the lighter cover.",
+            directorChecked: "The darker one failed the contrast test.",
+          },
+        ],
+      }),
+    });
+    const session = { drafts: new Map<string, string>(), submitted: new Set<string>() };
+    await act(() =>
+      renderer!.update(
+        <DirectorCountSource
+          environmentId={"home" as never}
+          olderAfterDays={undefined}
+          session={session}
+          onChange={() => {}}
+        />,
+      ),
+    );
+    await press("Answer, Choose a Cover");
+    expect(text()).toContain("Choose the lighter cover.");
+    expect(text()).toContain("The darker one failed the contrast test.");
+    expect(env.run).not.toHaveBeenCalled();
+    const input = renderer!.root.find(
+      (node) => node.type === "input" && node.props["aria-label"] === "Your Answer",
+    );
+    await act(() => input.props.onChange({ target: { value: "The light cover" } }));
+    await press("Answer and Continue");
+    expect(env.run).toHaveBeenCalledWith(
+      expect.objectContaining({ _tag: "item.answer", itemId: "q", note: "The light cover" }),
+      expect.anything(),
+    );
+    expect(env.run).toHaveBeenCalledTimes(1);
+    expect(session.submitted.size).toBe(1);
+  });
+  async function update(nonce = 1) {
+    await act(() =>
+      renderer!.update(
+        <DirectorRouteScreen
+          focusEnvironmentId={link.environmentId}
+          focusDecisionKey={link.focusDecisionKey}
+          focusNonce={nonce}
+        />,
+      ),
+    );
+  }
+  it("opens evidence on the right server after reconnect and keeps the unsent answer", async () => {
+    await render({ board: makeBoard({ items: [question] }) });
+    env.targets = [{ ...target(true), environmentId: "other" }];
+    await update();
+    expect(text()).toContain("Reconnect or sign in");
+    expect(text()).not.toContain("Evidence");
+    env.targets = [target(true), ...env.targets];
+    await update();
+    expect(text().match(/Evidence/g)).toHaveLength(1);
+    const input = () =>
+      renderer!.root.find(
+        (node) =>
+          node.type === "input" && ["Your Answer", "Your Note"].includes(node.props["aria-label"]),
+      );
+    await act(() => input().props.onChange({ target: { value: "The blue cover" } }));
+    env.targets = [];
+    await update();
+    env.targets = [target(true)];
+    await update();
+    expect(input().props.value).toBe("The blue cover");
+    await press("Open Thread");
+    expect(env.navigate).toHaveBeenCalledWith("Thread", {
+      environmentId: "home",
+      threadId: "cover",
+    });
+    await update();
+    expect(text()).not.toContain("Evidence");
+    expect(env.run).not.toHaveBeenCalled();
+  });
+
+  it.each(["done", "cancelled"] as const)(
+    "shows a %s result outside today's list without answer controls",
+    async (state) => {
+      await render({
+        board: makeBoard({
+          items: [
+            {
+              ...question,
+              state,
+              updatedAt: "2025-01-01T00:00:00Z",
+              spec: "The print proof is ready.",
+            },
+          ],
+        }),
+      });
+      await update();
+      expect(text()).toContain("The print proof is ready.");
+      expect(text()).toContain("History");
+      expect(text()).not.toContain("Your Answer");
+      await press("Dismiss Sheet");
+      await update();
+      expect(text()).not.toContain("History");
+      expect(env.run).not.toHaveBeenCalled();
+    },
+  );
+
+  it("refreshes a missing decision without replaying it and honors dismissal", async () => {
+    await render({ error: "Access expired" });
+    await update();
+    await press("Try Again");
+    env.error = null;
+    env.board = makeBoard({ items: [] });
+    await update();
+    expect(text()).toContain("This decision is unavailable");
+    await press("Refresh");
+    expect(env.retry).toHaveBeenCalledTimes(2);
+    await press("Dismiss");
+    env.board = makeBoard({ items: [question] });
+    await update();
+    expect(text()).not.toContain("Evidence");
+    await update(2);
+    expect(text()).toContain("Evidence");
+    expect(env.run).not.toHaveBeenCalled();
+  });
+
+  it("keeps a failed answer editable and never retries it on reconnect", async () => {
+    await render({ board: makeBoard({ items: [question] }) });
+    await update();
+    const input = () =>
+      renderer!.root.find(
+        (node) => node.type === "input" && node.props["aria-label"] === "Your Answer",
+      );
+    await act(() => input().props.onChange({ target: { value: "The blue cover" } }));
+    env.run.mockResolvedValueOnce(null);
+    await press("Answer and Continue");
+    env.targets = [];
+    await update();
+    env.targets = [target(true)];
+    await update();
+    expect(input().props.value).toBe("The blue cover");
+    expect(env.run).toHaveBeenCalledTimes(1);
+    env.board = makeBoard({ items: [{ ...question, revision: 2, question: "Which paper?" }] });
+    await update();
+    expect(input().props.value).toBe("");
+  });
+
+  it("does not switch back to Today after the user chooses Work while disconnected", async () => {
+    await render({ board: makeBoard({ items: [question] }) });
+    env.targets = [];
+    await update();
+    await press("tab:Work");
+    env.targets = [target(true)];
+    await update();
+    expect(text()).not.toContain("History");
+    await press("tab:Today");
+    expect(text()).not.toContain("History");
+    expect(env.run).not.toHaveBeenCalled();
+  });
+
+  it("submits once across repeated taps and opens the updated result on a new tap", async () => {
+    await render({
+      board: makeBoard({ items: [{ ...question, questionChoices: ["Blue", "Red"] }] }),
+    });
+    await update();
+    const send = renderer!.root.find(
+      (node) => node.type === "button" && node.props["aria-label"] === "Blue",
+    ).props.onClick;
+    await act(async () => {
+      await Promise.all([send(), send()]);
+    });
+    expect(env.run).toHaveBeenCalledTimes(1);
+    env.targets = [];
+    await update();
+    env.targets = [target(true)];
+    await update(2);
+    expect(text()).toContain("Waiting for the board to update.");
+    expect(text()).not.toContain("Your Answer");
+    env.board = makeBoard({ items: [{ ...question, state: "done", spec: "Blue selected." }] });
+    await update(2);
+    expect(text()).toContain("Blue selected.");
+    expect(env.run).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe("DirectorRouteScreen", () => {
   it("says the Director is off when no server has it on", async () => {
@@ -482,8 +695,8 @@ describe("DirectorRouteScreen", () => {
             title: "Rollback check-in",
             detail: "Site down — approve rollback?",
             threadId: ThreadId.make("t-q1"),
-            itemRefs: ["item_741d524f"],
-            askText: "Site down — approve rollback? Board item item_741d524f tracks the rollback.",
+            itemRefs: ["item_5945912a"],
+            askText: "Site down — approve rollback? Board item item_5945912a tracks the rollback.",
           }),
         ],
         working: [],
@@ -499,7 +712,7 @@ describe("DirectorRouteScreen", () => {
           spentTodayUsd: 4.5,
           items: [
             makeItem({
-              id: itemId("item_741d524f-1111-2222-3333-444455556666"),
+              id: itemId("item_5945912a-1111-2222-3333-444455556666"),
               title: "Production outage rollback",
               state: "needs_owner",
               threadId: ThreadId.make("t-q1"),
@@ -574,28 +787,44 @@ describe("DirectorRouteScreen", () => {
       active: false,
       minimized: false,
       phase: "idle",
+      displayMode: "hybrid",
       environmentId: null,
       environmentLabel: null,
       directorName: "Director",
       usingLocalVoice: true,
       handsFree: true,
-      audioLevel: 0,
+      voiceId: "af_heart",
+      speechSpeed: 1.0,
+      meter: createVoiceMeter(),
+      isHoldingToTalk: false,
       error: null,
       pending: false,
       screen: null,
       lines: [],
       agenda: [],
       actions: [],
+      suggestions: [],
+      triage: null,
+      executedActionKeys: [],
+      lastRecap: null,
       startCall,
       retryCall: async () => {},
+      clearError: () => {},
       hangUp: async () => {},
       setMinimized: () => {},
+      setDisplayMode: () => {},
       setHandsFree: () => {},
+      setVoiceId: () => {},
+      setSpeechSpeed: () => {},
+      previewVoice: async () => {},
       toggleListening: async () => {},
+      startHoldToTalk: async () => {},
+      releaseHoldToTalk: async () => {},
       interruptAndListen: async () => {},
       sendText: async () => {},
       confirmPending: async () => {},
       cancelPending: async () => {},
+      dismissRecap: () => {},
       executeScreenAction: async () => {},
     };
 
@@ -629,5 +858,60 @@ describe("DirectorRouteScreen", () => {
     expect(text()).toContain("Call Director");
     await press("Call Director");
     expect(startCall).toHaveBeenCalledWith({ environmentId: "home", label: "Home" });
+
+    // No duplicate Voice Mode call button alongside Call Director.
+    expect(text()).not.toContain("Voice Mode");
+
+    // Quick-start Start Triage & Quick Brief pills launch with the right options.
+    startCall.mockClear();
+    await press("Start guided triage with Director");
+    expect(startCall).toHaveBeenCalledWith({
+      environmentId: "home",
+      label: "Home",
+      initialPrompt: "Walk me through what's open",
+    });
+
+    startCall.mockClear();
+    await press("Quick board briefing");
+    expect(startCall).toHaveBeenCalledWith({
+      environmentId: "home",
+      label: "Home",
+      initialPrompt: "Board status",
+    });
+
+    // Post-call Last Briefing Recap card renders and dismisses cleanly.
+    const dismissRecap = vi.fn();
+    await act(async () => {
+      renderer?.unmount();
+      renderer = create(
+        <MobileDirectorCallContext.Provider
+          value={{
+            ...callValue,
+            lastRecap: {
+              environmentId: "home" as never,
+              label: "Home",
+              endedAt: 1_700_000_000_000,
+              durationSec: 75,
+              turnCount: 3,
+              lastSummary: "Walked through Codex sign-in and 1 open PR.",
+              actionsTaken: ["Sign Into Codex"],
+            },
+            dismissRecap,
+          }}
+        >
+          <DirectorRouteScreen />
+        </MobileDirectorCallContext.Provider>,
+      );
+    });
+    expect(text()).toContain("Last Briefing Recap");
+    expect(text()).toContain("Walked through Codex sign-in and 1 open PR.");
+    await press("Review current agenda with Director");
+    expect(startCall).toHaveBeenLastCalledWith({
+      environmentId: "home",
+      label: "Home",
+      initialPrompt: "Walk me through what's open",
+    });
+    await press("Dismiss call recap");
+    expect(dismissRecap).toHaveBeenCalledTimes(1);
   });
 });

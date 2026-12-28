@@ -4,6 +4,7 @@ import {
   AuthOrchestrationReadScope,
   AuthRelayReadScope,
   AuthRelayWriteScope,
+  AuthReviewWriteScope,
   WS_METHODS,
   WsRpcGroup,
 } from "@t3tools/contracts";
@@ -14,6 +15,7 @@ import {
   isOwnerSession,
   requiredScopeForRpcMethod,
   workspaceFileReachForSession,
+  requiredScopeForAssetUrl,
   requiredScopeForDeviceList,
 } from "./RpcAuthorization.ts";
 
@@ -199,6 +201,26 @@ it("requires operate permission for tool updates even alongside a read-only chec
     AuthOrchestrationOperateScope,
   );
   expect(requiredScopeForDeviceList({ updateTool: "hub" })).toBe(AuthOrchestrationOperateScope);
+});
+
+it("requires the diff's own permission for an image from a diff", () => {
+  expect(
+    requiredScopeForAssetUrl({
+      _tag: "review-image",
+      cwd: "/repo",
+      sourceKind: "branch-range",
+      baseRef: "main",
+      headRef: "feature",
+      side: "before",
+      path: "home.png",
+    }),
+  ).toBe(requiredScopeForRpcMethod(WS_METHODS.reviewGetDiffFileContents));
+  expect(requiredScopeForRpcMethod(WS_METHODS.reviewGetDiffFileContents)).toBe(
+    AuthReviewWriteScope,
+  );
+  expect(
+    requiredScopeForAssetUrl({ _tag: "draft-workspace-file", cwd: "/repo", path: "home.png" }),
+  ).toBe(AuthOrchestrationReadScope);
 });
 
 it("lets only the owner's sessions register a computer to be driven", () => {

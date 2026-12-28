@@ -109,7 +109,11 @@ describe("mobile themes", () => {
       expect(variables["--color-thread-selected-foreground"]).toBe(
         themeColorToNativeColor(colors.sidebarForeground),
       );
-      expect(variables["--color-primary"]).toBe(themeColorToNativeColor(colors.messageAction));
+      expect(variables["--color-primary"]).toBe(
+        themeColorToNativeColor(
+          themeId === DEFAULT_MOBILE_THEME_ID ? colors.text : colors.messageAction,
+        ),
+      );
       if (themeId !== DEFAULT_MOBILE_THEME_ID) {
         expect(variables["--color-user-bubble"]).toBe(
           themeColorToNativeColor(colors.messageSurface),
@@ -227,7 +231,7 @@ describe("mobile themes", () => {
     expect(getMobileThemePreviewColors(DEFAULT_MOBILE_THEME_ID, "light")).toEqual({
       canvas: "#fcfcfc",
       accent: "#f4f4f5",
-      messageAction: "#4f46e5",
+      messageAction: "#27272a",
     });
     const desktopOcean = BUILT_IN_THEMES.find((theme) => theme.id === "ocean")!;
     expect(getMobileThemePreviewColors("ocean", "light")).toEqual({

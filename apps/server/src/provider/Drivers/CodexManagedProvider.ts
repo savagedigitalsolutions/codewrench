@@ -265,9 +265,11 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
   const resolveRuntime = runtime.auth.controller.withAccess!(runtime.resolve);
   // Launch settings resolve per session from the signed-in token. The registry
   // already wraps openSession in withAccess, so resolve without re-entering it.
+  const refreshManagedToken = runtime.refreshToken.pipe(Effect.asVoid, Effect.ignoreCause);
   const orchestrationAdapter = yield* createCodexAdapterV2(input, {
     onUsageLimits: (update) => snapshot.applyUsageLimits(update),
     resolveRuntime: runtime.resolve,
+    onAuthTokenExpired: () => refreshManagedToken,
   }).pipe(
     Effect.mapError(
       (cause) =>
@@ -319,6 +321,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     orchestrationAdapter,
     textGeneration,
     auth: runtime.auth.controller,
+    invalidateCaches: refreshManagedToken,
     snapshotForCwd: (cwd: string) =>
       enabled
         ? resolveRuntime.pipe(

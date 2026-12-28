@@ -27,10 +27,15 @@ const mocks = vi.hoisted(() => ({
     plans: Array<{ id: string; kind: string; markdown: string }>;
     timeline: [];
   } | null,
+  voice: false,
+  startCall: vi.fn(),
   navigate: vi.fn(),
   alert: vi.fn(),
 }));
 
+vi.mock("../voice/mobileDirectorCallContext", () => ({
+  useMobileDirectorCall: () => ({ active: false, startCall: mocks.startCall }),
+}));
 vi.mock("react-native", () => ({
   Alert: { alert: mocks.alert },
 }));
@@ -42,7 +47,8 @@ vi.mock("@effect/atom-react", () => ({
 }));
 vi.mock("../../state/entities", () => ({
   useEnvironmentServerConfig: () => ({
-    environment: { capabilities: mocks.capabilities },
+    environment: { capabilities: { ...mocks.capabilities, director2Settings: true } },
+    settings: { director2: { enabled: true, voiceDirectorCall: mocks.voice } },
   }),
 }));
 vi.mock("../../state/threads", () => ({
@@ -161,6 +167,7 @@ afterEach(async () => {
   renderer = undefined;
   latestToolsMenu = null;
   latestGitMenu = null;
+  mocks.voice = false;
   mocks.thread = null;
   mocks.projection = null;
   mocks.capabilities = {
@@ -299,3 +306,38 @@ it("hides View Latest Plan when no proposed plan exists and shows it when availa
   });
   expect(findItem(latestToolsMenu!.items, "plan")).toBeDefined();
 });
+
+it.each([true, false])(
+  "limits Director context to session metadata when voice is enabled (%s)",
+  async (enabled) => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    mocks.voice = enabled;
+    mocks.thread = makeThreadShellFixture({ environmentId, id: threadId, title: "Rollout review" });
+    mocks.projection = {
+      plans: [{ id: "p", kind: "proposed", markdown: "sensitive transcript" }],
+      timeline: [],
+    };
+    await act(() => {
+      renderer = create(
+        <Harness
+          onCapture={(_, menu) => {
+            latestToolsMenu = menu;
+          }}
+        />,
+      );
+    });
+    const action = findItem(latestToolsMenu!.items, "ask-director");
+    if (!enabled) {
+      expect(action).toBeUndefined();
+      return;
+    }
+    if (action && "onPress" in action) action.onPress();
+    expect(mocks.startCall).toHaveBeenCalledWith(
+      expect.objectContaining({
+        environmentId,
+        initialPrompt: expect.stringContaining("Rollout review"),
+      }),
+    );
+    expect(mocks.startCall.mock.calls[0]?.[0].initialPrompt).not.toContain("sensitive transcript");
+  },
+);

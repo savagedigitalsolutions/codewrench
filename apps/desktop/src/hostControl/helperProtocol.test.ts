@@ -2,7 +2,13 @@ import fixtures from "../../../../native/host-control-protocol/fixtures.json" wi
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
-import { createHelperLineParser, HelperRequest, parseHelperLine } from "./helperProtocol.ts";
+import {
+  createHelperLineParser,
+  HelperRequest,
+  HelperResults,
+  parseHelperLine,
+  type HelperOp,
+} from "./helperProtocol.ts";
 
 describe("host control helper protocol", () => {
   it("decodes every request in the shared fixtures", () => {
@@ -15,6 +21,32 @@ describe("host control helper protocol", () => {
   it("parses every helper line in the shared fixtures", () => {
     for (const line of fixtures.lines) {
       expect(parseHelperLine(JSON.stringify(line)), JSON.stringify(line)).not.toBeNull();
+    }
+  });
+
+  it("accepts and rejects the shared working-by-name requests", () => {
+    const decode = Schema.decodeUnknownOption(HelperRequest);
+    const accepted = ({ id: _id, ...request }: { id: number }) => decode(request)._tag === "Some";
+    expect(fixtures.hands.requests.filter((request) => !accepted(request))).toEqual([]);
+    expect(fixtures.hands.rejected.filter(accepted)).toEqual([]);
+  });
+
+  it("accepts good answers and refuses ones that break the contract", () => {
+    const accepted = (answer: { op: string; result: unknown }) =>
+      Schema.decodeUnknownOption(
+        HelperResults[answer.op as HelperOp] as Schema.Codec<unknown, unknown>,
+      )(answer.result)._tag === "Some";
+    expect(fixtures.hands.answers.filter((answer) => !accepted(answer))).toEqual([]);
+    expect(fixtures.hands.rejectedAnswers.filter(accepted)).toEqual([]);
+    const { details } = fixtures.hands;
+    expect(details.answers.filter((answer) => !accepted(answer))).toEqual([]);
+    expect(details.rejectedAnswers.filter(accepted)).toEqual([]);
+  });
+
+  it("knows every error the working-by-name fixtures ask for", () => {
+    for (const { code, when } of fixtures.hands.errors) {
+      const line = JSON.stringify({ id: 1, ok: false, error: { code, message: "" } });
+      expect(parseHelperLine(line), when).toMatchObject({ ok: false, error: { code } });
     }
   });
 

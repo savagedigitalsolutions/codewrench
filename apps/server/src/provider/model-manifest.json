@@ -229,6 +229,7 @@
   ],
   "currentModels": {
     "codex": [
+      "gpt-6.3-astra",
       "gpt-6.2-astra",
       "gpt-6.2-sol",
       "gpt-6.1-terra",
@@ -245,6 +246,12 @@
     "codex": {
       "profiles": {},
       "models": [
+        {
+          "slug": "gpt-6.3-astra",
+          "name": "GPT-6.3 Astra",
+          "status": "current",
+          "pinned": true
+        },
         {
           "slug": "gpt-6.2-astra",
           "name": "GPT-6.2 Astra",

@@ -133,6 +133,10 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   sidebarTextSize: Schema.optionalKey(Schema.Boolean),
   /** Server stores `sidebarThreadOrder`. Same contract as sidebarTextSize. */
   sidebarThreadOrder: Schema.optionalKey(Schema.Boolean),
+  /** Server stores `sharedSidebarProjectGroupingMode`. Same contract as sidebarTextSize: older
+      servers that already advertise `sidebarThreadOrder` drop the key, so clients fall back to
+      device-local `sidebarProjectGroupingMode` and leave them out of shared-settings sync. */
+  sidebarProjectGroupingMode: Schema.optionalKey(Schema.Boolean),
   /** Server stores `agentBrief` and runs the brief and headline alerts. Same contract as
       sidebarTextSize: clients keep their own copy and leave older servers out of sync. */
   agentBrief: Schema.optionalKey(Schema.Boolean),
@@ -218,6 +222,12 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
       desktop servers whose app predates the remote trigger, where clients
       must keep telling the user to update the app on that machine. */
   desktopAppUpdate: Schema.optionalKey(Schema.Boolean),
+  /** Server runs a Director turn once however often its `turnId` arrives. Without
+      this a turn must not be sent again, since an order in it could run twice. */
+  voiceTurnRetry: Schema.optionalKey(Schema.Boolean),
+  /** Server decides whether a viewer who dropped off an agent's computer gets
+      control back (`back=1` on the live view). Without this, asking would take it. */
+  computerControlReturn: Schema.optionalKey(Schema.Boolean),
 });
 export type ExecutionEnvironmentCapabilities = typeof ExecutionEnvironmentCapabilities.Type;
 

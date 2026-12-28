@@ -1,3 +1,4 @@
+import { SidebarWorkspaceLinks } from "./inbox/SidebarWorkspaceLinks";
 import { useNowMinute } from "../hooks/useNowMinute";
 import { resolveSessionStatus } from "@t3tools/client-runtime/state/session-status";
 import { useLiveEnvironmentIds } from "../state/environments";
@@ -209,6 +210,7 @@ import { useIsMobile } from "~/hooks/useMediaQuery";
 import { CommandDialogTrigger } from "./ui/command";
 import {
   useClientSettings,
+  useProjectGroupingSettings,
   useSidebarProjectSortOrder,
   useUpdateClientSettings,
 } from "~/hooks/useSettings";
@@ -217,7 +219,6 @@ import {
   derivePhysicalProjectKey,
   deriveProjectGroupingOverrideKey,
   getProjectOrderKey,
-  selectProjectGroupingSettings,
 } from "../logicalProject";
 import type { SidebarThreadSummary } from "../types";
 import {
@@ -227,6 +228,8 @@ import {
   type SidebarProjectSnapshot,
 } from "../sidebarProjectGrouping";
 import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
+import { useWorkbenchStore } from "./workbench/workbenchStore";
+import { showRoutedPage } from "./workbench/workspaceNavigation";
 const SIDEBAR_SORT_LABELS: Record<SidebarProjectSortOrder, string> = {
   updated_at: "Last user message",
   created_at: "Created at",
@@ -1217,7 +1220,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
   const appSettingsConfirmThreadArchive = useClientSettings<boolean>(
     (settings) => settings.confirmThreadArchive,
   );
-  const projectGroupingSettings = useClientSettings(selectProjectGroupingSettings);
+  const projectGroupingSettings = useProjectGroupingSettings();
   const deleteProject = useAtomCommand(projectEnvironment.delete, {
     reportFailure: false,
   });
@@ -1788,6 +1791,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
 
         actionHandlers.set("project-settings", () => {
           if (isMobile) setOpenMobile(false);
+          showRoutedPage();
           void router.navigate({
             to: "/projects/$projectKey",
             params: { projectKey: project.projectKey },
@@ -1841,6 +1845,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
       if (isMobile) {
         setOpenMobile(false);
       }
+      showRoutedPage();
       return router.navigate({
         to: "/$environmentId/$threadId",
         params: buildThreadRouteParams(threadRef),
@@ -1855,7 +1860,10 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
         to: "/$environmentId/$threadId",
         params: buildThreadRouteParams(threadRef),
       }).pathname;
-      if (targetPathname === router.state.location.pathname) return;
+      if (targetPathname === router.state.location.pathname) {
+        showRoutedPage();
+        return;
+      }
       try {
         await navigateToThread(threadRef);
         if (targetPathname !== router.state.location.pathname) {
@@ -1907,6 +1915,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
       if (isMobile) {
         setOpenMobile(false);
       }
+      showRoutedPage();
       void router.navigate({
         to: "/$environmentId/$threadId",
         params: buildThreadRouteParams(threadRef),
@@ -2298,6 +2307,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
 
       if (clicked === "project-settings") {
         if (isMobile) setOpenMobile(false);
+        showRoutedPage();
         void router.navigate({
           to: "/projects/$projectKey",
           params: { projectKey: project.projectKey },
@@ -2927,7 +2937,7 @@ interface SidebarProjectsContentProps {
   sortedProjects: readonly SidebarProjectSnapshot[];
   expandedThreadListsByProject: ReadonlySet<string>;
   activeRouteProjectKey: string | null;
-  routeThreadKey: string | null;
+  openRowKey: string | null;
   openPullRequestsInRightPanel: boolean;
   newThreadShortcutLabel: string | null;
   commandPaletteShortcutLabel: string | null;
@@ -2971,7 +2981,7 @@ const SidebarProjectsContent = memo(function SidebarProjectsContent(
     sortedProjects,
     expandedThreadListsByProject,
     activeRouteProjectKey,
-    routeThreadKey,
+    openRowKey,
     openPullRequestsInRightPanel,
     newThreadShortcutLabel,
     commandPaletteShortcutLabel,
@@ -2985,6 +2995,7 @@ const SidebarProjectsContent = memo(function SidebarProjectsContent(
     attachProjectListAutoAnimateRef,
     projectsLength,
   } = props;
+  const workspaceInboxEnabled = useClientSettings((s) => s.workspaceInboxEnabled);
 
   const handleProjectSortOrderChange = useCallback(
     (sortOrder: SidebarProjectSortOrder) => {
@@ -3011,6 +3022,7 @@ const SidebarProjectsContent = memo(function SidebarProjectsContent(
         // Lifted above the stage backdrop, whose fade bleeds below the
         // header and would otherwise paint across the search row's outline.
         <SidebarGroup className="z-[1]">
+          {workspaceInboxEnabled ? <SidebarWorkspaceLinks /> : null}
           <SidebarMenu>
             <SidebarMenuItem>
               <CommandDialogTrigger
@@ -3101,7 +3113,7 @@ const SidebarProjectsContent = memo(function SidebarProjectsContent(
                         project={project}
                         isThreadListExpanded={expandedThreadListsByProject.has(project.projectKey)}
                         activeRouteThreadKey={
-                          activeRouteProjectKey === project.projectKey ? routeThreadKey : null
+                          activeRouteProjectKey === project.projectKey ? openRowKey : null
                         }
                         openPullRequestsInRightPanel={openPullRequestsInRightPanel}
                         newThreadShortcutLabel={newThreadShortcutLabel}
@@ -3135,7 +3147,7 @@ const SidebarProjectsContent = memo(function SidebarProjectsContent(
                 project={project}
                 isThreadListExpanded={expandedThreadListsByProject.has(project.projectKey)}
                 activeRouteThreadKey={
-                  activeRouteProjectKey === project.projectKey ? routeThreadKey : null
+                  activeRouteProjectKey === project.projectKey ? openRowKey : null
                 }
                 openPullRequestsInRightPanel={openPullRequestsInRightPanel}
                 newThreadShortcutLabel={newThreadShortcutLabel}
@@ -3178,7 +3190,7 @@ export default function LegacySidebar() {
   const navigate = useNavigate();
   const sidebarThreadSortOrder = useClientSettings((s) => s.sidebarThreadSortOrder);
   const [sidebarProjectSortOrder, setSidebarProjectSortOrder] = useSidebarProjectSortOrder();
-  const projectGroupingSettings = useClientSettings(selectProjectGroupingSettings);
+  const projectGroupingSettings = useProjectGroupingSettings();
   const sidebarThreadPreviewCount = useClientSettings((s) => s.sidebarThreadPreviewCount);
   const updateSettings = useUpdateClientSettings();
   const handleNewThread = useNewThreadHandler();
@@ -3196,6 +3208,10 @@ export default function LegacySidebar() {
     [routeDraftThread, routeTarget],
   );
   const routeThreadKey = routeThreadRef ? scopedThreadKey(routeThreadRef) : null;
+  // Beside Agents or Code no session is on screen, so no row is marked open.
+  const workspaceInboxEnabled = useClientSettings((settings) => settings.workspaceInboxEnabled);
+  const threadsOnScreen = useWorkbenchStore((state) => state.mode === "thread");
+  const openRowKey = workspaceInboxEnabled && !threadsOnScreen ? null : routeThreadKey;
   const routeTerminalOpen = useTerminalUiStateStore((state) =>
     routeThreadRef
       ? selectThreadTerminalUiState(state.terminalUiStateByThreadKey, routeThreadRef).terminalOpen
@@ -3377,6 +3393,7 @@ export default function LegacySidebar() {
       if (isMobile) {
         setOpenMobile(false);
       }
+      showRoutedPage();
       void navigate({
         to: "/$environmentId/$threadId",
         params: buildThreadRouteParams(threadRef),
@@ -3839,7 +3856,7 @@ export default function LegacySidebar() {
         sortedProjects={sortedProjects}
         expandedThreadListsByProject={expandedThreadListsByProject}
         activeRouteProjectKey={activeRouteProjectKey}
-        routeThreadKey={routeThreadKey}
+        openRowKey={openRowKey}
         openPullRequestsInRightPanel={routeThreadRef !== null}
         newThreadShortcutLabel={newThreadShortcutLabel}
         commandPaletteShortcutLabel={commandPaletteShortcutLabel}

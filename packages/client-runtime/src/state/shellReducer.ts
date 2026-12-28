@@ -1,8 +1,116 @@
-import type {
-  OrchestrationProjectShell,
-  OrchestrationV2ShellSnapshot,
-  OrchestrationV2ShellStreamItem,
+import {
+  isDirectorPlannerThread,
+  isDirectorWorkerThread,
+  type OrchestrationProjectShell,
+  type OrchestrationV2RemovedSettledShellSummary,
+  type OrchestrationV2SettledCountsByProject,
+  type OrchestrationV2ShellSnapshot,
+  type OrchestrationV2ShellStreamItem,
+  type OrchestrationV2ThreadShell,
+  type ProjectId,
 } from "@t3tools/contracts";
+import { isAutomationThread } from "@t3tools/shared/threadOrigin";
+
+function omitSettledCountsProject(
+  countsByProject: OrchestrationV2SettledCountsByProject | undefined,
+  projectId: ProjectId,
+): OrchestrationV2SettledCountsByProject | undefined {
+  if (countsByProject === undefined || !(projectId in countsByProject)) {
+    return countsByProject;
+  }
+  const next: Record<ProjectId, { total: number; automation: number }> = { ...countsByProject };
+  delete next[projectId];
+  return next;
+}
+
+function decrementProjectSettledCount(
+  countsByProject: OrchestrationV2SettledCountsByProject | undefined,
+  projectId: ProjectId,
+  isAutomation: boolean,
+): OrchestrationV2SettledCountsByProject | undefined {
+  if (countsByProject === undefined) {
+    return undefined;
+  }
+  const existing = countsByProject[projectId];
+  if (existing === undefined || existing.total <= 0) {
+    return countsByProject;
+  }
+  const nextTotal = existing.total - 1;
+  const nextAutomation = Math.min(
+    nextTotal,
+    Math.max(0, existing.automation - (isAutomation ? 1 : 0)),
+  );
+  const next: Record<ProjectId, { total: number; automation: number }> = { ...countsByProject };
+  if (nextTotal <= 0) {
+    delete next[projectId];
+  } else {
+    next[projectId] = { total: nextTotal, automation: nextAutomation };
+  }
+  return next;
+}
+
+function decrementOmittedSettledCountsForIncomingThread(
+  snapshot: OrchestrationV2ShellSnapshot,
+  thread: OrchestrationV2ThreadShell,
+  options?: { readonly enteredActive?: boolean },
+): OrchestrationV2SettledCountsByProject | undefined {
+  const countsByProject = snapshot.settledCountsByProject;
+  if (countsByProject === undefined || options?.enteredActive === true) {
+    return countsByProject;
+  }
+  if (
+    snapshot.threads.some((existing) => existing.id === thread.id) ||
+    snapshot.archivedThreads.some((existing) => existing.id === thread.id)
+  ) {
+    return countsByProject;
+  }
+  if (
+    thread.deletedAt !== null ||
+    thread.lineage.relationshipToParent === "subagent" ||
+    isDirectorWorkerThread(thread.id) ||
+    isDirectorPlannerThread(thread.id)
+  ) {
+    return countsByProject;
+  }
+  const wasPreviouslySettled =
+    thread.settledAt !== null ||
+    thread.settledOverride !== null ||
+    (thread.unsettledAt ?? null) !== null;
+  if (!wasPreviouslySettled) {
+    return countsByProject;
+  }
+  const isAutomation = isAutomationThread({
+    id: thread.id,
+    origin: thread.origin,
+    createdBy: thread.createdBy,
+    creationSource: thread.creationSource,
+    lineage: thread.lineage,
+  });
+  return decrementProjectSettledCount(countsByProject, thread.projectId, isAutomation);
+}
+
+function decrementOmittedSettledCountsForRemovedThread(
+  snapshot: OrchestrationV2ShellSnapshot,
+  threadId: OrchestrationV2ThreadShell["id"],
+  location: "active" | "archive",
+  removedSettled: OrchestrationV2RemovedSettledShellSummary | undefined,
+): OrchestrationV2SettledCountsByProject | undefined {
+  const countsByProject = snapshot.settledCountsByProject;
+  if (countsByProject === undefined || location !== "active" || removedSettled === undefined) {
+    return countsByProject;
+  }
+  if (
+    snapshot.threads.some((existing) => existing.id === threadId) ||
+    snapshot.archivedThreads.some((existing) => existing.id === threadId)
+  ) {
+    return countsByProject;
+  }
+  return decrementProjectSettledCount(
+    countsByProject,
+    removedSettled.projectId,
+    removedSettled.isAutomation,
+  );
+}
 
 function replaceAt<T>(items: ReadonlyArray<T>, index: number, item: T): ReadonlyArray<T> {
   if (items[index] === item) return items;
@@ -143,13 +251,19 @@ export function applyShellStreamEvent(
         snapshotSequence: event.sequence,
       };
     }
-    case "project.removed":
+    case "project.removed": {
+      const nextCounts = omitSettledCountsProject(snapshot.settledCountsByProject, event.projectId);
       return {
         ...snapshot,
         projects: removeById(snapshot.projects, event.projectId),
+        ...(nextCounts !== undefined ? { settledCountsByProject: nextCounts } : {}),
         snapshotSequence: event.sequence,
       };
-    case "thread.updated":
+    }
+    case "thread.updated": {
+      const nextCounts = decrementOmittedSettledCountsForIncomingThread(snapshot, event.thread, {
+        ...(event.enteredActive !== undefined ? { enteredActive: event.enteredActive } : {}),
+      });
       return {
         ...snapshot,
         threads:
@@ -160,15 +274,25 @@ export function applyShellStreamEvent(
         // still send archive-located deltas here; remove them from the normal
         // shell instead of growing its persisted cache again.
         archivedThreads: removeById(snapshot.archivedThreads, event.thread.id),
+        ...(nextCounts !== undefined ? { settledCountsByProject: nextCounts } : {}),
         snapshotSequence: event.sequence,
       };
-    case "thread.removed":
+    }
+    case "thread.removed": {
+      const nextCounts = decrementOmittedSettledCountsForRemovedThread(
+        snapshot,
+        event.threadId,
+        event.location,
+        event.removedSettled,
+      );
       return {
         ...snapshot,
         threads: removeById(snapshot.threads, event.threadId),
         archivedThreads: removeById(snapshot.archivedThreads, event.threadId),
+        ...(nextCounts !== undefined ? { settledCountsByProject: nextCounts } : {}),
         snapshotSequence: event.sequence,
       };
+    }
     default:
       return snapshot;
   }

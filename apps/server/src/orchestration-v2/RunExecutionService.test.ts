@@ -471,6 +471,41 @@ it("selects only live background items from non-completed settled prior runs", (
   ]);
 });
 
+it("finds what earlier runs left at work in the provider's process", () => {
+  const providerThreadId = ProviderThreadId.make("provider-thread:work-in-process");
+  const runId = RunId.make("run:work-in-process:current");
+  const item = (over: Partial<Record<string, unknown>>) =>
+    ({
+      runId: RunId.make("run:work-in-process:earlier"),
+      providerThreadId,
+      type: "command_execution",
+      status: "running",
+      ...over,
+    }) as unknown as OrchestrationV2TurnItem;
+  const hasWork = (
+    turnItems: ReadonlyArray<OrchestrationV2TurnItem>,
+    pendingBackgroundTasks?: ReadonlyArray<unknown>,
+  ) =>
+    RunExecutionService.hasWorkInProcess({
+      providerThread: {
+        id: providerThreadId,
+        pendingBackgroundTasks,
+      } as unknown as Parameters<typeof RunExecutionService.hasWorkInProcess>[0]["providerThread"],
+      runId,
+      turnItems,
+    });
+
+  assert.equal(hasWork([]), false);
+  assert.equal(hasWork([], [{}]), true);
+  assert.equal(hasWork([item({})]), true);
+  assert.equal(hasWork([item({ type: "subagent", origin: "provider_native" })]), true);
+  // A task CodeWrench gave another thread runs in that thread's session.
+  assert.equal(hasWork([item({ type: "subagent", origin: "app_owned" })]), false);
+  assert.equal(hasWork([item({ status: "completed" })]), false);
+  assert.equal(hasWork([item({ runId })]), false);
+  assert.equal(hasWork([item({ providerThreadId: ProviderThreadId.make("other") })]), false);
+});
+
 it("does not carry interrupted or still-running child ownership into later attempts", () => {
   assert.isFalse(RunExecutionService.canRouteRelatedSubagent("interrupted"));
   assert.isFalse(RunExecutionService.canRouteRelatedSubagent("failed"));

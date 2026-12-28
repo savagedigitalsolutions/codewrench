@@ -1,3 +1,4 @@
+import { WORKTREE_NOT_CREATED_CODE } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
@@ -91,6 +92,8 @@ export interface ThreadLaunchInput {
   };
   readonly createdBy: OrchestrationV2Actor;
   readonly creationSource: OrchestrationV2CreationSource;
+  /** The environment owner's own session asked for this. Only the WebSocket layer sets it. */
+  readonly ownerSession?: boolean;
   readonly origin?: OrchestrationV2ThreadOrigin;
 }
 
@@ -524,6 +527,11 @@ const make = Effect.gen(function* () {
             failure: makeProviderFailure({
               cause,
               message: failureDetail(cause),
+              // Only a launch that wanted a new worktree; a later failure leaves one behind, and
+              // Continue then runs inside it.
+              ...(input.workspaceStrategy.type === "worktree"
+                ? { code: WORKTREE_NOT_CREATED_CODE }
+                : {}),
               class: "validation_error",
               retryable: false,
             }),
@@ -753,6 +761,7 @@ const make = Effect.gen(function* () {
               // A thread that is about to get its own worktree runs the message there or not
               // at all: the threads a split opens would not share it.
               ...(workspaceStrategy.type === "worktree" ? { noSplit: true } : {}),
+              ...(input.ownerSession === true ? { ownerSession: true } : {}),
               createdBy: input.createdBy,
               creationSource: input.creationSource,
             })

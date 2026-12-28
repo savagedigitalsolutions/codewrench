@@ -33,6 +33,7 @@ export type MobileAgentBoardEntry = AgentBoardEntry<MobileBoardAgent>;
 export function buildEnvironmentsAgentBoard(
   environments: ReadonlyArray<AgentBoardEnvironmentInput>,
   threads: ReadonlyArray<AgentBoardThread>,
+  nowMs?: number,
 ): MobileAgentBoardEntry[] {
   // `map` and `flatMap` return a new array, so it is sorted in place; Hermes has no `toSorted`.
   const merged = environments
@@ -49,6 +50,7 @@ export function buildEnvironmentsAgentBoard(
             agent,
           })),
         threads,
+        ...(nowMs !== undefined ? { nowMs } : {}),
         workspaceEnvironmentId: environment.environmentId,
         localEnvironmentId: null,
         pendingCheckIns: environment.pendingCheckIns,

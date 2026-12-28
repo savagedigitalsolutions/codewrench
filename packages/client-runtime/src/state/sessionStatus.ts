@@ -1,3 +1,5 @@
+import { formatQuietLabel } from "../work-log/runWait.ts";
+
 /** Durable session activity, independent of whether the user's objective is finished. */
 export interface SessionStatusInput {
   /** Connected AND the shell has synchronized an authoritative snapshot for this session. */
@@ -53,6 +55,8 @@ export interface SessionStatus {
   readonly label: string;
   readonly isSpinning: boolean;
   readonly progressUnconfirmed?: boolean;
+  /** Set only when the foreground run itself has gone quiet. */
+  readonly quietMinutes?: number;
   /**
    * Known live agents only; null when the provider does not identify its work. The
    * "agents-working" label already carries it ("2 agents working"); other kinds show it beside.
@@ -190,8 +194,9 @@ export function resolveSessionStatus(input: SessionStatusInput): SessionStatus {
   const quietMinutes = Math.floor((nowMs - lastActivityMs) / 60_000);
   if (foreground && quietMinutes >= 5) {
     return {
-      ...result("waiting", false, `No activity for ${quietMinutes}m · progress unconfirmed`),
+      ...result("waiting", false, formatQuietLabel(quietMinutes)),
       progressUnconfirmed: true,
+      quietMinutes,
     };
   }
   if (execution === "starting" || execution === "preparing") {

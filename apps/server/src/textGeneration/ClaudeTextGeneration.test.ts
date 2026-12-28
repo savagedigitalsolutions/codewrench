@@ -577,4 +577,46 @@ it.layer(ClaudeTextGenerationTestLayer)("ClaudeTextGeneration", (it) => {
         }),
     ),
   );
+
+  it.effect("answers a call without thinking first", () =>
+    withFakeClaudeEnv(
+      {
+        output: JSON.stringify({ structured_output: { reply: "Two items are waiting." } }),
+        argsMustContain: '--settings {"disableAllHooks":true,"alwaysThinkingEnabled":false}',
+      },
+      (textGeneration) =>
+        textGeneration.answerCall!({
+          system: "Answer the caller.",
+          user: "What is waiting?",
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            model: SYNTHETIC_CLAUDE_THINKING_MODEL,
+          },
+        }),
+    ),
+  );
+
+  it.effect("answers a call without keeping a session or using a project's folder", () =>
+    withFakeClaudeEnv(
+      {
+        output: JSON.stringify({ structured_output: { reply: "Two items are waiting." } }),
+        argsMustContain: "--no-session-persistence",
+        stdinMustContain: "What is waiting?",
+        cwdMustNotBe: process.cwd(),
+      },
+      (textGeneration) =>
+        Effect.gen(function* () {
+          expect(
+            yield* textGeneration.answerCall!({
+              system: "Answer the caller.",
+              user: "What is waiting?",
+              modelSelection: {
+                instanceId: ProviderInstanceId.make("claudeAgent"),
+                model: SYNTHETIC_CLAUDE_STANDARD_MODEL,
+              },
+            }),
+          ).toEqual({ reply: "Two items are waiting." });
+        }),
+    ),
+  );
 });

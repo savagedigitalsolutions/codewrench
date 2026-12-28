@@ -1,5 +1,6 @@
 import type { ComputerAction, ComputerPoint, HostComputerOs } from "@t3tools/contracts";
 
+import type { PressedKeys } from "./handsPolicy.ts";
 import {
   HELPER_KEY_NAMES,
   type HelperInputEvent,
@@ -13,6 +14,10 @@ export interface ScreenFrame {
   readonly height: number;
   readonly screenWidth: number;
   readonly screenHeight: number;
+  /** Where the picture's display starts. Absent for the main one, which starts at 0,0. */
+  readonly displayId?: string;
+  readonly screenX?: number;
+  readonly screenY?: number;
 }
 
 /** Screenshots are scaled to fit this, the size computer use models read best. */
@@ -20,16 +25,16 @@ export const SCREENSHOT_MAX_WIDTH = 1280;
 export const SCREENSHOT_MAX_HEIGHT = 800;
 
 const toScreen = (point: ComputerPoint, frame: ScreenFrame): ComputerPoint => ({
-  x: Math.round((point.x * frame.screenWidth) / frame.width),
-  y: Math.round((point.y * frame.screenHeight) / frame.height),
+  x: Math.round((point.x * frame.screenWidth) / frame.width) + (frame.screenX ?? 0),
+  y: Math.round((point.y * frame.screenHeight) / frame.height) + (frame.screenY ?? 0),
 });
 
 export const toImage = (point: ComputerPoint, frame: ScreenFrame): ComputerPoint => ({
-  x: Math.round((point.x * frame.width) / frame.screenWidth),
-  y: Math.round((point.y * frame.height) / frame.screenHeight),
+  x: Math.round(((point.x - (frame.screenX ?? 0)) * frame.width) / frame.screenWidth),
+  y: Math.round(((point.y - (frame.screenY ?? 0)) * frame.height) / frame.screenHeight),
 });
 
-const MODIFIER_ALIASES: Readonly<Record<string, HelperModifier>> = {
+export const MODIFIER_ALIASES: Readonly<Record<string, HelperModifier>> = {
   shift: "shift",
   ctrl: "control",
   control: "control",
@@ -44,7 +49,7 @@ const MODIFIER_ALIASES: Readonly<Record<string, HelperModifier>> = {
   windows: "meta",
 };
 
-const KEY_ALIASES: Readonly<Record<string, string>> = {
+export const KEY_ALIASES: Readonly<Record<string, string>> = {
   enter: "return",
   return: "return",
   kp_enter: "return",
@@ -130,6 +135,12 @@ export function parseKeyCombo(combo: string): KeyChord | null {
 
 /** The owner's stop shortcuts, which an agent must not press for them. */
 export function isReservedChord(chord: KeyChord): boolean {
+  if (
+    ["f9", "f10"].includes(chord.key) &&
+    chord.modifiers.includes("shift") &&
+    chord.modifiers.includes("alt")
+  )
+    return true;
   if (chord.key === "escape" && chord.modifiers.includes("shift")) return true;
   return (
     chord.key === "delete" && chord.modifiers.includes("control") && chord.modifiers.includes("alt")
@@ -139,8 +150,8 @@ export function isReservedChord(chord: KeyChord): boolean {
 /**
  * Shortcuts that open a launcher, search or app switcher. They would put an app the owner never
  * approved in front, or start one, without going through the approved list. The Windows key
- * always belongs to Windows, so on a PC any chord with it is refused; on a Mac only the
- * launcher, switcher and screenshot chords are, because Cmd chords are ordinary app shortcuts.
+ * always belongs to Windows, so on a PC any chord with it is refused; on a Mac only the launcher,
+ * switcher, screenshot, lock and log-out chords are, because Cmd chords are ordinary app shortcuts.
  */
 export function isLauncherChord(chord: KeyChord, os: HostComputerOs): boolean {
   const has = (modifier: HelperModifier) => chord.modifiers.includes(modifier);
@@ -156,7 +167,15 @@ export function isLauncherChord(chord: KeyChord, os: HostComputerOs): boolean {
     if (has("control") && ["up", "down", "left", "right", "f2", "f3"].includes(chord.key)) {
       return true;
     }
-    if (chord.modifiers.length === 0 && ["f3", "f4"].includes(chord.key)) return true;
+    // With other modifiers they are the app's own. F3 with Command, and F11 with Shift, show the
+    // desktop as the bare key does.
+    const { key, modifiers } = chord;
+    if (key === "f3" && modifiers.join() !== "shift") return true;
+    if (key === "f4" && (modifiers.length === 0 || has("control"))) return true;
+    if (key === "f11" && (modifiers.length === 0 || has("control") || modifiers.join() === "shift"))
+      return true;
+    // Locks the screen, or logs the owner out.
+    if (has("meta") && (has("control") || has("shift")) && chord.key === "q") return true;
   }
   if (os === "windows") return has("meta");
   return has("meta") && has("shift") && ["3", "4", "5"].includes(chord.key);
@@ -165,6 +184,129 @@ export function isLauncherChord(chord: KeyChord, os: HostComputerOs): boolean {
 export type ActionStep =
   | { readonly type: "input"; readonly event: HelperInputEvent }
   | { readonly type: "wait"; readonly ms: number };
+
+// Match textChunks in the Mac helper. One event per request lets its main run loop
+// process owner input between chunks, without splitting a composed character.
+const MAC_TEXT_UNITS = 20;
+/** Text in parts small enough to look at the screen between them. */
+export function textParts(text: string): string[] {
+  if (text.length <= MAC_TEXT_UNITS) return [text];
+  const parts: string[] = [];
+  let part = "";
+  for (const { segment } of new Intl.Segmenter().segment(text)) {
+    if (part && part.length + segment.length > MAC_TEXT_UNITS) {
+      parts.push(part);
+      part = "";
+    }
+    part += segment;
+  }
+  parts.push(part);
+  return parts;
+}
+const textSteps = (text: string, os: HostComputerOs): ActionStep[] =>
+  (os === "mac" ? textParts(text) : [text]).map((part) => ({
+    type: "input",
+    event: { type: "text", text: part },
+  }));
+
+/** Which keys and text these steps send, for judging what they could press. */
+export function keysPressed(steps: ReadonlyArray<ActionStep>, os: HostComputerOs): PressedKeys {
+  let text = "";
+  let deletes: PressedKeys["deletes"];
+  let menuBar = false;
+  let opens = false;
+  const keys = new Set<string>();
+  for (const step of steps) {
+    if (step.type === "wait") continue;
+    const { event } = step;
+    if (event.type === "text") text += event.text;
+    if (event.type !== "key" || event.action === "up") continue;
+    const command = event.modifiers.includes("control") || event.modifiers.includes("meta");
+    if (!command || [...event.key].length > 1) keys.add(event.key);
+    // Control and Alt together write a character on many keyboards.
+    if (!command && event.modifiers.includes("alt")) menuBar = true;
+    if (event.key === "delete" || event.key === "backspace") {
+      const isShortcut = command || (event.key === "delete" && event.modifiers.includes("shift"));
+      deletes = isShortcut ? "always" : (deletes ?? "bare");
+    }
+    // Windows deletes a selected file with it too. Elsewhere it is a bookmark or a copy.
+    if (event.key === "d" && event.modifiers.join() === "control") deletes ??= "bare";
+    if (event.modifiers.includes("meta") && !event.modifiers.includes("shift")) {
+      opens ||= os === "mac" && (event.key === "o" || event.key === "down");
+    }
+  }
+  const typed = [...[...keys].filter((key) => [...key].length === 1), ...text.replace(/\s/gu, "")];
+  const characters = typed.length;
+  return {
+    return: keys.has("return") || /[\r\n]/u.test(text),
+    space: keys.has("space") || /[^\S\t\r\n]/u.test(text),
+    letters: keys.has("delete") || keys.has("backspace") || characters > 0,
+    afterTab: text.includes("\t") ? text.slice(text.indexOf("\t") + 1) : "",
+    ...(deletes ? { deletes } : {}),
+    ...(os === "windows" && characters > 0 ? { menuLetters: characters, typed } : {}),
+    ...(os === "windows" && characters > 0 && menuBar ? { menuBar } : {}),
+    ...(opens ? { opens } : {}),
+  };
+}
+
+const LEAVE_PAGE: Readonly<Record<HostComputerOs, ReadonlySet<string>>> = {
+  windows: new Set([
+    "control+w",
+    "control+shift+w",
+    "control+f4",
+    "alt+f4",
+    "control+r",
+    "control+shift+r",
+    "f5",
+    "control+f5",
+    "shift+f5",
+    "alt+left",
+    "alt+right",
+    "alt+home",
+  ]),
+  mac: new Set([
+    "meta+w",
+    "shift+meta+w",
+    "meta+q",
+    "meta+r",
+    "shift+meta+r",
+    "meta+[",
+    "meta+]",
+    "meta+left",
+    "meta+right",
+  ]),
+};
+
+/**
+ * Whether these keys close, reload or leave a browser's page. `outside_text`: only when no text
+ * field has the keyboard, where they move the cursor instead.
+ */
+export function leavesPage(
+  steps: ReadonlyArray<ActionStep>,
+  os: HostComputerOs,
+): boolean | "outside_text" {
+  for (const step of steps) {
+    if (step.type !== "input" || step.event.type !== "key" || step.event.action === "up") continue;
+    const combo = [...step.event.modifiers, step.event.key].join("+");
+    if (!LEAVE_PAGE[os].has(combo)) continue;
+    return os === "mac" && /(?:left|right)$/u.test(combo) ? "outside_text" : true;
+  }
+  return false;
+}
+
+/** Whether this step writes in a field: `maybe` for a lone key, which can also be a shortcut. */
+export function changesText(step: ActionStep, os: HostComputerOs): boolean | "maybe" {
+  if (step.type !== "input") return false;
+  const { event } = step;
+  if (event.type === "text") return /\S/u.test(event.text);
+  if (event.type !== "key" || event.action === "up") return false;
+  const command = os === "mac" ? "meta" : "control";
+  if (event.modifiers.includes(command)) return ["v", "x"].includes(event.key);
+  if (event.modifiers.some((modifier) => modifier !== "shift")) return false;
+  return [...event.key].length === 1 || ["backspace", "delete"].includes(event.key)
+    ? "maybe"
+    : false;
+}
 
 /** What an action does, so it can be checked against the session before anything is sent. */
 export type ActionPlan =
@@ -336,7 +478,7 @@ export function planAction(
     case "type":
       return {
         kind: "keyboard",
-        steps: [{ type: "input", event: { type: "text", text: action.text } }],
+        steps: textSteps(action.text, os),
       };
     case "key":
     case "hold_key": {

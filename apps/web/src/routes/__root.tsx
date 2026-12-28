@@ -55,12 +55,16 @@ import { resolveAndPersistPreferredEditor } from "../editorPreferences";
 import { isElectron } from "../env";
 import { applyAppearanceFontVariables } from "~/appearanceFonts";
 import { applyAppearanceContrast } from "~/appearanceContrast";
-import { useClientSettings } from "../hooks/useSettings";
+import {
+  ensureClientSettingsHydrated,
+  getClientSettings,
+  useClientSettings,
+  useProjectGroupingSettings,
+} from "../hooks/useSettings";
 import { PlanAgentSelectionHeal } from "../planAgentSelectionHeal";
 import {
   deriveLogicalProjectKeyFromSettings,
   derivePhysicalProjectKeyFromPath,
-  selectProjectGroupingSettings,
 } from "../logicalProject";
 import { useUiStateStore } from "../uiStateStore";
 import { syncBrowserChromeTheme } from "../hooks/useTheme";
@@ -83,6 +87,7 @@ import {
   type KeybindingsUpdateToastController,
 } from "../components/KeybindingsUpdateToast.logic";
 
+import { didChunkFailWhileRunning, reloadOnceIfServerAnswers } from "../lib/chunkReloadGuard";
 import { getDesktopSnapShotBridge } from "../lib/desktopSnapShot";
 import { installDesktopPasteAsText } from "../lib/desktopPasteAsText";
 import { shouldResumeSnapShotSetupOnStartup } from "../lib/snapShotSetupResume";
@@ -398,13 +403,23 @@ function RootRouteErrorView({ error }: ErrorComponentProps) {
   // Router pathname rather than window.location: desktop uses hash history, where the window path is always "/".
   const pathname = useLocation({ select: (location) => location.pathname });
   const report = useMemo(() => errorReport(error, pathname), [error, pathname]);
+  const [pageDidNotDownload] = useState(didChunkFailWhileRunning);
+  useEffect(() => {
+    if (!pageDidNotDownload) return;
+    const retry = window.setInterval(() => void reloadOnceIfServerAnswers(), 5_000);
+    return () => window.clearInterval(retry);
+  }, [pageDidNotDownload]);
 
   return (
     <StandalonePage tone="error">
       <StandalonePageHeader
         eyebrow={APP_DISPLAY_NAME}
-        title="Something went wrong."
-        description={message}
+        title={pageDidNotDownload ? "This Page Could Not Load" : "Something went wrong."}
+        description={
+          pageDidNotDownload
+            ? "The server did not answer. The page opens by itself when the connection is back."
+            : message
+        }
       />
 
       <div className="mt-5 flex flex-wrap gap-2">
@@ -505,7 +520,7 @@ function EventRouter({
 }) {
   const navigate = useNavigate();
   const pathname = useLocation({ select: (loc) => loc.pathname });
-  const projectGroupingSettings = useClientSettings(selectProjectGroupingSettings);
+  const projectGroupingSettings = useProjectGroupingSettings();
   const primaryEnvironment = usePrimaryEnvironment();
   const openInEditor = useAtomCommand(shellEnvironment.openInEditor, {
     reportFailure: false,
@@ -544,6 +559,7 @@ function EventRouter({
         );
       useUiStateStore.getState().setProjectExpanded(bootstrapProjectKey, true);
 
+      await ensureClientSettingsHydrated().catch(() => undefined);
       if (readPathname() !== "/") {
         return;
       }
@@ -553,6 +569,11 @@ function EventRouter({
         return;
       }
       if (handledBootstrapThreadIdRef.current === payload.bootstrapThreadId) {
+        return;
+      }
+      // The Inbox is the home screen, so startup leaves it open.
+      if (getClientSettings().workspaceInboxEnabled) {
+        handledBootstrapThreadIdRef.current = payload.bootstrapThreadId;
         return;
       }
       await navigate({

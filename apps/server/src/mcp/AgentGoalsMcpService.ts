@@ -14,6 +14,7 @@ import * as Layer from "effect/Layer";
 
 import * as AgentGoals from "../agents/AgentGoals.ts";
 import * as AgentWorkspace from "../agents/AgentWorkspace.ts";
+import { isClaudeAccount, isClaudeOnlyLane } from "../director/ClaudeOnlyLanes.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { holdsOrchestration, type McpInvocationScope } from "./McpInvocationContext.ts";
 
@@ -84,6 +85,11 @@ const make = Effect.gen(function* () {
     if (own === undefined) {
       return yield* failure("invalid_request", "This thread does not belong to an agent.");
     }
+    if (
+      isClaudeOnlyLane(own.profile.id) &&
+      (own.archivedAt || !isClaudeAccount(scope.providerInstanceId))
+    )
+      return yield* failure("capability_denied", "This work stays with its local owner.");
     return own;
   });
 

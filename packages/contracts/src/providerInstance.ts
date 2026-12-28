@@ -150,6 +150,10 @@ export const ProviderInstanceConfig = Schema.Struct({
   icon: Schema.optional(TrimmedNonEmptyString),
   environment: Schema.optionalKey(ProviderInstanceEnvironment),
   enabled: Schema.optionalKey(Schema.Boolean),
+  /** Optional per-instance cap on concurrent runs. Null disables even default caps. */
+  maxConcurrentRuns: Schema.optionalKey(
+    Schema.NullOr(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
+  ),
   // Retains configuration and credentials while excluding this slot from the registry.
   removed: Schema.optionalKey(Schema.Boolean),
   config: Schema.optionalKey(Schema.Unknown),

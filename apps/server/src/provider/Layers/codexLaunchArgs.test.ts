@@ -4,6 +4,7 @@ import { describe, it } from "vite-plus/test";
 
 import {
   codexAppServerArgs,
+  codexCallLaunchArgs,
   codexExecLaunchArgs,
   resolveCodexLaunchArgs,
 } from "./codexLaunchArgs.ts";
@@ -69,5 +70,23 @@ describe("codexExecLaunchArgs", () => {
       codexExecLaunchArgs("--dangerously-bypass-hook-trust --strict-config --listen off"),
       ["--dangerously-bypass-hook-trust", "--strict-config"],
     );
+  });
+});
+
+describe("codexCallLaunchArgs", () => {
+  it("keeps only where Codex sends its questions", () => {
+    NodeAssert.deepEqual(
+      codexCallLaunchArgs(
+        "--enable apps -c model_provider=proxy --config=openai_base_url=https://proxy.example -c mcp_servers.mail.command=mail --config model_providers.proxy.name=proxy -c model_provider_extra=1",
+      ),
+      [
+        "-c",
+        "model_provider=proxy",
+        "--config=openai_base_url=https://proxy.example",
+        "--config",
+        "model_providers.proxy.name=proxy",
+      ],
+    );
+    NodeAssert.deepEqual(codexCallLaunchArgs(undefined), []);
   });
 });

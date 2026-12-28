@@ -1,5 +1,8 @@
 """Offline checks for the per-release Mobile EAS OTA step. No Expo calls or bundle publishes."""
 import importlib.util
+import json
+import subprocess
+from unittest.mock import Mock
 from pathlib import Path
 import sys
 import tempfile
@@ -24,6 +27,7 @@ DRIFTED_IOS_RUNTIME = "9999999999991fdff1487f5aa7e77a4e3089d28c"
 def make_update(commit_prefix: str, runtime: str = IOS_RUNTIME, platforms: str = "ios", group: str = "grp-1"):
     return {
         "id": f"id-{group}",
+        "gitCommitHash": next(c for c in (COMMIT, NEWER) if c.startswith(commit_prefix)),
         "group": group,
         "platforms": platforms,
         "runtimeVersion": runtime,
@@ -72,7 +76,12 @@ class FakeEasRunner:
             return self.head_commit
         if args[:3] == ("log", "-1", "--format=%s"):
             return self.subject
+        if args[0] == "merge-base":
+            return COMMIT
         raise AssertionError(f"Unexpected git args: {args}")
+
+    def published_commit(self, update: dict, platform: str) -> str:
+        return update["gitCommitHash"]
 
     def ensure_authenticated(self) -> str:
         if not self.authenticated:
@@ -95,6 +104,7 @@ class FakeEasRunner:
                 0,
                 {
                     "id": f"new-{platform}",
+                    "gitCommitHash": self.head_commit,
                     "group": f"grp-new-{platform}",
                     "platforms": platform,
                     "runtimeVersion": self.fingerprints[platform],
@@ -110,11 +120,56 @@ class MobileOtaReleaseTests(unittest.TestCase):
         noisy_arr = 'Loaded "env" configuration.\n[\n  {"id": "build-1"}\n]\n'
         self.assertEqual(ota.parse_eas_json(noisy_arr), [{"id": "build-1"}])
 
-    def test_message_mentions_commit_matches_short_prefix_and_ignores_issue_numbers(self) -> None:
-        self.assertTrue(ota.message_mentions_commit("Wave 5 parity (8c1bf36ee, #391 #397)", COMMIT))
-        self.assertTrue(ota.message_mentions_commit(f"Release ({COMMIT[:12]})", COMMIT))
-        self.assertFalse(ota.message_mentions_commit("Issue #8c1bf3 is too short (6 chars)", COMMIT))
-        self.assertFalse(ota.message_mentions_commit("Different commit (8ae340a18)", COMMIT))
+    def test_source_is_verified_from_expo_even_if_the_title_mentions_another_commit(self) -> None:
+        runner = ota.EasRunner(Path.cwd())
+        update = make_update(COMMIT[:12])
+        rows = [
+            {"group": "grp-1", "runtimeVersion": IOS_RUNTIME, "platform": "android", "gitCommitHash": COMMIT},
+            {"group": "grp-1", "runtimeVersion": IOS_RUNTIME, "platform": "ios", "gitCommitHash": NEWER},
+        ]
+        runner.eas = Mock(return_value=subprocess.CompletedProcess([], 0, stdout=json.dumps(rows)))
+        self.assertEqual(runner.published_commit(update, "ios"), NEWER)
+        rows[1]["gitCommitHash"] = None
+        runner.eas.return_value.stdout = json.dumps(rows)
+        with self.assertRaisesRegex(RuntimeError, "Cannot verify"):
+            runner.published_commit(update, "ios")
+
+    def test_divergent_release_fails_closed(self) -> None:
+        runner = FakeEasRunner(updates=[make_update(COMMIT[:12])])
+        self.addCleanup(runner.cleanup)
+        git = runner.git
+        runner.git = lambda *args: "b" * 40 if args[0] == "merge-base" else git(*args)
+        with self.assertRaisesRegex(RuntimeError, "divergent"):
+            ota.run_release(runner, NEWER)
+        self.assertEqual(runner.published_calls, [])
+
+    def test_delayed_server_release_cannot_overwrite_newer_iphone_update(self) -> None:
+        runner = FakeEasRunner(head_commit=COMMIT, updates=[make_update(NEWER[:12])])
+        self.addCleanup(runner.cleanup)
+        rc, summary = ota.run_release(runner, COMMIT)
+        self.assertEqual(runner.published_calls, [])
+        self.assertEqual(rc, 3)
+        self.assertIn("newer", summary)
+
+    def test_history_is_not_current_after_a_stale_republish(self) -> None:
+        runner = FakeEasRunner(updates=[make_update(COMMIT[:12]), make_update(NEWER[:12], group="old")])
+        self.addCleanup(runner.cleanup)
+        rc, summary = ota.run_release(runner, NEWER, platforms=("ios",))
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(runner.published_calls), 1)
+        self.assertIn("grp-new-ios", summary)
+
+    def test_only_the_matching_platform_and_runtime_are_protected(self) -> None:
+        runner = FakeEasRunner(
+            head_commit=COMMIT,
+            updates=[make_update(NEWER[:12], platforms="ios")],
+            builds_by_platform={"android": [{"id": "android"}]},
+        )
+        self.addCleanup(runner.cleanup)
+        rc, summary = ota.run_release(runner, COMMIT)
+        self.assertEqual(rc, 0)
+        self.assertEqual([p[1] for p in runner.published_calls], ["android"])
+        self.assertIn("ios: skipped_newer", summary)
 
     def test_already_published_commit_is_idempotent_and_skips_unshipped_android(self) -> None:
         runner = FakeEasRunner(
@@ -190,7 +245,7 @@ class MobileOtaReleaseTests(unittest.TestCase):
             publish_records_update=False,
         )
         self.addCleanup(unverified.cleanup)
-        with self.assertRaisesRegex(RuntimeError, "update:list did not return it"):
+        with self.assertRaisesRegex(RuntimeError, "not the latest"):
             ota.run_release(unverified, NEWER)
 
 

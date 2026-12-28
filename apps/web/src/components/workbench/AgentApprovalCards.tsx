@@ -290,7 +290,7 @@ function SpendCard({
         decision,
         ...(trimmed ? { note: trimmed } : {}),
       },
-      decision === "approve" ? "Approved" : "Not Now",
+      decision === "approve" ? "Approved" : calm ? "Declined" : "Not Now",
     );
   };
   return (
@@ -353,7 +353,8 @@ function SpendCard({
             Approve
           </Button>
           <Button size="sm" variant="ghost" disabled={busy} onClick={() => answer("deny")}>
-            Not Now
+            {/* The panel around a calm card has its own Not Now, which only puts it aside. */}
+            {calm ? "Decline" : "Not Now"}
           </Button>
           {!noting && (
             <Button size="sm" variant="ghost" disabled={busy} onClick={() => setNoting(true)}>
@@ -426,9 +427,9 @@ function SignInCard({
     >
       <p data-wb-task-detail="">
         {approval.computerAgentId === SHARED_BROWSER_AGENT_ID
-          ? `${WALL_TEXT[approval.wall]} Open live view shows the shared browser in the side panel. Press Take control there and sign in yourself. The sign-in stays saved in the shared browser, for every thread. The agent waits until you press Done, so it never sees what you type.`
+          ? `${WALL_TEXT[approval.wall]} Open live view shows the shared browser in the side panel. Press Take Control there and sign in yourself. The sign-in stays saved in the shared browser, for every thread. The agent waits until you press Done, so it never sees what you type.`
           : approval.computerAgentId
-            ? `${COMPUTER_WALL_TEXT[approval.wall]} Open live view shows its computer in the side panel. Press Take control there and sign in yourself. The sign-in stays saved on its computer. The agent waits until you press Done, so it never sees what you type.`
+            ? `${COMPUTER_WALL_TEXT[approval.wall]} Open live view shows its computer in the side panel. Press Take Control there and sign in yourself. The sign-in stays saved on its computer. The agent waits until you press Done, so it never sees what you type.`
             : `${WALL_TEXT[approval.wall]} Sign in yourself in its browser tab. The tab reloads when you open it, and the agent's browser tools stay paused until you press Done, so CodeWrench never hands it what you type.`}
       </p>
       <ThreadContextSnippet

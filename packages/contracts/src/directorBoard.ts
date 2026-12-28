@@ -31,8 +31,8 @@ const Text = (max: number) => Schema.String.check(Schema.isMaxLength(max));
 const Title = TrimmedNonEmptyString.check(Schema.isMaxLength(200));
 const Usd = Schema.Number.check(Schema.isGreaterThanOrEqualTo(0));
 
-const DIRECTOR_GLOBAL_CONCURRENCY_MAX = 6;
-const DIRECTOR_LANE_CONCURRENCY_MAX = 2;
+export const DIRECTOR_GLOBAL_CONCURRENCY_MAX = 12;
+export const DIRECTOR_LANE_CONCURRENCY_MAX = 6;
 /** Helpers an item may fan out to, on top of the thread-hop cap. */
 export const DIRECTOR_MAX_HELPERS_PER_ITEM = 3;
 /** Answers a worker may offer Owner for one question. */
@@ -40,6 +40,16 @@ export const DIRECTOR_MAX_QUESTION_CHOICES = 4;
 
 export const DirectorPriority = Schema.Literals(["low", "normal", "high", "urgent"]);
 export type DirectorPriority = typeof DirectorPriority.Type;
+
+export const DirectorTargetNumber = Schema.Literals([
+  "bookings",
+  "cash",
+  "proposals",
+  "clients",
+  "delivery time",
+  "reliability",
+]);
+export type DirectorTargetNumber = typeof DirectorTargetNumber.Type;
 
 export const DirectorInitiativeStatus = Schema.Literals(["active", "paused", "done", "cancelled"]);
 export type DirectorInitiativeStatus = typeof DirectorInitiativeStatus.Type;
@@ -188,6 +198,8 @@ export const DirectorItemModel = Schema.Struct({
   selection: ModelSelection,
   /** Where it runs when no account of the model's family has room. */
   fallback: Schema.NullOr(ModelSelection),
+  /** Full ordered list when the guide provides multiple choices. Older readers use fallback. */
+  fallbacks: Schema.optional(Schema.Array(ModelSelection)),
   source: Schema.Literals(["pinned", "guide"]),
   /** How people say the model, such as "Fable 5.2". */
   modelName: Text(120),
@@ -400,16 +412,18 @@ export const DirectorWaitingExternalThreadMessage = Schema.Struct({
 });
 export type DirectorWaitingExternalThreadMessage = typeof DirectorWaitingExternalThreadMessage.Type;
 
-/** A non-holding message that went to the client after Team Inbox asked her question. */
+/** A non-holding message that went to the client after the question was asked. */
 export const DirectorExternalRepliedSinceAsked = Schema.Struct({
   at: IsoDateTime,
   by: Text(200),
 });
 export type DirectorExternalRepliedSinceAsked = typeof DirectorExternalRepliedSinceAsked.Type;
 
-/** An open Team Inbox (Team Inbox) question waiting on the owner's guidance. */
+/** An open client question waiting on the owner. The type keeps its first name because older apps use it. */
 export const DirectorWaitingExternalQuestion = Schema.Struct({
   id: TrimmedNonEmptyString,
+  /** What the source of these questions calls itself, read out on a call. */
+  sourceLabel: Schema.optional(Schema.NullOr(Schema.String)),
   lane: TrimmedNonEmptyString,
   question: Text(2000),
   clientName: Schema.NullOr(Text(200)),
@@ -438,7 +452,7 @@ export type DirectorWaitingExternalQuestion = typeof DirectorWaitingExternalQues
 export const DirectorWaitingOnYou = Schema.Struct({
   /** Null until a pull request scan succeeds. */
   pullRequests: Schema.NullOr(Schema.Array(DirectorWaitingPullRequest)),
-  /** Open Team Inbox questions from Team Inbox Team Chat, when the bridge is configured. */
+  /** Open Team Inbox questions from Team Inbox Team Chat; absent until they have been read once. */
   externalQuestions: Schema.optional(Schema.Array(DirectorWaitingExternalQuestion)),
   deferred: Schema.Array(DirectorDeferredFinding),
   /** The scout's caps on new items: per scan and per day for each source, and open at once. */
@@ -588,6 +602,8 @@ export const DirectorInitiativeUpdateInput = Schema.Struct({
 export const DirectorItemCreateInput = Schema.Struct({
   initiativeId: Schema.optional(Schema.NullOr(DirectorInitiativeId)),
   parentItemId: Schema.optional(Schema.NullOr(DirectorItemId)),
+  /** Optional business number this item should move; missing warns in item_create rather than refusing. */
+  targetNumber: Schema.optional(Schema.NullOr(DirectorTargetNumber)),
   ...ItemFields,
 });
 export const DirectorItemUpdateInput = Schema.Struct({
@@ -694,6 +710,10 @@ export const DirectorCommandResult = Schema.Struct({
   ruleId: Schema.optional(Schema.NullOr(DirectorStandingRuleId)),
   /** For `external_inbox.answer`: whether Team Inbox kept the answer for future clients (null: unknown). */
   externalSharedAnswerSaved: Schema.optional(Schema.NullOr(Schema.Boolean)),
+  /** Plain-language note returned alongside the command result (e.g. existing open check notice). */
+  message: Schema.optional(Schema.String),
+  /** Non-blocking warning (e.g. missing targetNumber on item_create). */
+  warning: Schema.optional(Schema.String),
   board: DirectorBoard,
 });
 export type DirectorCommandResult = typeof DirectorCommandResult.Type;
@@ -757,9 +777,11 @@ const GuidePick = Schema.Struct({
   effort: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(40))),
 });
 
+const GuideFallbacks = Schema.Array(GuidePick).check(Schema.isMaxLength(32));
 const GuideJob = Schema.Struct({
   ...GuidePick.fields,
-  fallback: Schema.optional(Schema.NullOr(GuidePick)),
+  fallback: Schema.optional(Schema.NullOr(Schema.Union([GuidePick, GuideFallbacks]))),
+  fallbacks: Schema.optional(GuideFallbacks),
   /** Shown on the item card as the reason for the pick. */
   why: Text(1000),
 });
@@ -777,10 +799,33 @@ export const OrgModelGuide = Schema.Struct({
     Schema.Struct({
       name: TrimmedNonEmptyString.check(Schema.isMaxLength(120)),
       effortOption: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(80))),
+      /** Percent of the week agents leave on this account for people's own threads. Department
+       * wakes, board items and automatic moves skip it from there down. Absent means no floor. */
+      agentFloorPercent: Schema.optional(
+        Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 100 })),
+      ),
     }),
   ),
   /** Model slug to how people say it, such as "Fable 5.2". */
   models: Schema.Record(Schema.String, TrimmedNonEmptyString.check(Schema.isMaxLength(120))),
+  /** Only explicitly typed, active organization goals may use these subscription alternatives.
+   * Keep them separate from schedule creation, board jobs and permanent account placement. */
+  wakeFallbacks: Schema.optional(
+    Schema.Struct({
+      planning: Schema.optional(GuideFallbacks),
+      build: Schema.optional(GuideFallbacks),
+      copy: Schema.optional(GuideFallbacks),
+      research: Schema.optional(GuideFallbacks),
+    }),
+  ),
+  /** Only board items and the planner can opt into these routes. Schedules read jobs. */
+  boardJobs: Schema.optional(
+    Schema.Struct({
+      planning: Schema.optional(GuideJob),
+      build: Schema.optional(GuideJob),
+      research: Schema.optional(GuideJob),
+    }),
+  ),
   jobs: Schema.Struct({
     planning: GuideJob,
     build: GuideJob,
@@ -789,6 +834,12 @@ export const OrgModelGuide = Schema.Struct({
     research: GuideJob,
     sweep: GuideJob,
   }),
+  /**
+   * The single declared stand-in for `org:system-auditor` fresh scheduled wakes when its primary
+   * account (`codex`) is unavailable (limit hold, auth expired, or provider not ready). Never
+   * applies to other agents, board jobs, or existing/resumed conversations.
+   */
+  auditorStandIn: Schema.optional(Schema.NullOr(GuidePick)),
   /** Models whose place in the guide a trial will decide; listed so nobody guesses. */
   underTrial: Schema.optional(
     Schema.Array(Schema.Struct({ model: TrimmedNonEmptyString, note: Text(1000) })),

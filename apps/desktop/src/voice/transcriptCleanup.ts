@@ -7,7 +7,7 @@ export const DICTATION_PROMPT =
 
 // Words whisper puts in parentheses or asterisks to describe sound rather than speech.
 const SOUND_WORDS =
-  /\b(silence|silent|blank|music|musical|applause|laughter|laughs?|laughing|noise|noises|inaudible|unintelligible|sighs?|coughs?|coughing|static|background|wind|typing|clicking|beeps?|speaking|foreign|crosstalk|singing|whistling|breathing|audio|sound|sounds|pause|buzzing|ringing|chatter|door)\b/i;
+  /^(?:(?:soft|upbeat|background|loud|audience)\s+)?(?:silence|silent|blank[ _]audio|music|applause|laughter|laughs?|laughing|noise|noises|inaudible|unintelligible|sighs?|coughs?|coughing|static|wind|typing|clicking|beeps?|speaking|foreign speech|crosstalk|singing|whistling|breathing|pause|buzzing|ringing|chatter|door)\.?$/i;
 // Whole transcripts whisper invents from silence or a bumped microphone.
 const SILENCE_HALLUCINATIONS = new Set([
   "you",
@@ -23,9 +23,11 @@ const SILENCE_HALLUCINATIONS = new Set([
  */
 export function cleanTranscript(raw: string): string {
   const text = raw
-    .replace(/\[[^\]\n]{0,60}\]/g, " ")
-    .replace(/\(([^)\n]{1,40})\)/g, (tag, inner: string) => (SOUND_WORDS.test(inner) ? " " : tag))
-    .replace(/\*([^*\n]{1,40})\*/g, (tag, inner: string) => (SOUND_WORDS.test(inner) ? " " : tag))
+    .replace(
+      /(^|\s)(?:\[([^\]\n]{1,60})\]|\(([^)\n]{1,60})\)|\*([^*\n]{1,60})\*)(?=\s|$|[,.!?;:])/g,
+      (tag, _space, bracket, paren, stars) =>
+        SOUND_WORDS.test((bracket ?? paren ?? stars).trim()) ? " " : tag,
+    )
     .replace(/[♪♫]+/g, " ")
     .replaceAll(DICTATION_PROMPT, " ")
     .replace(/(^|\s)>>+(?=\s|$)/g, " ")
@@ -33,7 +35,7 @@ export function cleanTranscript(raw: string): string {
     .replace(/\s+/g, " ")
     .replace(/\s+([,.!?;:])/g, "$1")
     .trim();
-  const letters = text.toLowerCase().replace(/[^a-z .]/g, "");
+  const letters = text.toLowerCase().replace(/[^\p{L}\p{N} .]/gu, "");
   if (!/[\p{L}\p{N}]/u.test(text)) return "";
   return SILENCE_HALLUCINATIONS.has(letters.replace(/[.\s]+$/, "")) ? "" : text;
 }

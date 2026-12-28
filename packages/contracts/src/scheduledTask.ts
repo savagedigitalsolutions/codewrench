@@ -107,6 +107,26 @@ export const ScheduledEmailCase = Schema.Struct({
 });
 export type ScheduledEmailCase = typeof ScheduledEmailCase.Type;
 
+export const ScheduledTaskAuditorStandIn = Schema.Struct({
+  instanceId: TrimmedNonEmptyString,
+  model: TrimmedNonEmptyString,
+});
+export type ScheduledTaskAuditorStandIn = typeof ScheduledTaskAuditorStandIn.Type;
+
+export const ScheduledTaskRunThreadOrigin = Schema.Struct({
+  /** Remembered thread id this origin metadata applies to. */
+  threadId: TrimmedNonEmptyString,
+  /** Resolved primary account (configured or Model Guide) when the thread was chosen. */
+  primaryInstanceId: TrimmedNonEmptyString,
+  /**
+   * True when an off-primary thread was chosen as a failover because the primary account was
+   * unavailable (refused, quota-blocked, or at its floor), rather than as a discretionary
+   * automatic-routing sibling choice while the primary was healthy.
+   */
+  failover: Schema.Boolean,
+});
+export type ScheduledTaskRunThreadOrigin = typeof ScheduledTaskRunThreadOrigin.Type;
+
 export const ScheduledTaskExecution = Schema.Struct({
   messageId: Schema.NullOr(Schema.String),
   failureClass: Schema.optional(Schema.NullOr(Schema.String)),
@@ -115,6 +135,29 @@ export const ScheduledTaskExecution = Schema.Struct({
   checkpoint: Schema.NullOr(Schema.String),
   outstanding: Schema.Array(ScheduledEmailCase),
   retryCount: Schema.Int,
+  /** Slots in a row whose run failed. The scheduler switches the schedule off at its limit. */
+  failedSlots: Schema.optional(Schema.Int),
+  /**
+   * The message of a department wake that ended without success and that its own conversation
+   * may still resume. The next wake waits for it to end and archives it first.
+   */
+  lastWakeMessageId: Schema.optional(Schema.String),
+  /**
+   * When the next wake first waited for that wake to end. A full slot later, each slot it still
+   * waits counts as failed. Switching the schedule back on clears it.
+   */
+  lastWakeWaitSince: Schema.optional(IsoDateTime),
+  /**
+   * Stand-in account and model stamped at claim time when the scheduler explicitly routed a fresh
+   * `org:system-auditor` wake onto its declared stand-in. Absent on primary wakes.
+   */
+  auditorStandIn: Schema.optional(ScheduledTaskAuditorStandIn),
+  /**
+   * Origin metadata for the remembered `run_thread_id` of an unbound non-goal schedule: records
+   * the resolved primary account when that thread was chosen and whether it was a failover so
+   * account changes (schedule edit or Model Guide update) and primary recovery are respected.
+   */
+  runThreadOrigin: Schema.optional(ScheduledTaskRunThreadOrigin),
   nextEligibleAt: Schema.NullOr(IsoDateTime),
   reason: Schema.NullOr(Schema.String),
 });
@@ -219,8 +262,158 @@ export const ScheduledTaskDeleteResult = Schema.Struct({
 });
 export type ScheduledTaskDeleteResult = typeof ScheduledTaskDeleteResult.Type;
 
+export const DEPARTMENT_CAPACITY_WAIT =
+  "Waiting for a verified department subscription with available capacity.";
+export const USAGE_READING_WAIT_PREFIX = "Waiting for a usage reading from";
+export const LOCAL_MODEL_WAIT = "Finance requires an available, verified local model.";
+
+/**
+ * True when a scheduled task's wait reason is a subscription capacity wait (department capacity
+ * or waiting for a usage reading). Explicitly excludes Finance and Admin's local model wait so
+ * ops alerts never fire on local-model waits.
+ */
+export function isCapacityWaitReason(reason: string | null | undefined): boolean {
+  if (!reason) return false;
+  return reason === DEPARTMENT_CAPACITY_WAIT || reason.startsWith(USAGE_READING_WAIT_PREFIX);
+}
+
+export function isScheduledTaskWaitingForCapacity(
+  task: Pick<ScheduledTask, "lastRunStatus" | "execution">,
+): boolean {
+  if (task.lastRunStatus !== "waiting") return false;
+  if (task.execution?.reason === LOCAL_MODEL_WAIT) return false;
+  return (
+    task.execution?.failureClass === "usage_limit" ||
+    (task.execution?.quotaProviderId ?? null) !== null ||
+    isCapacityWaitReason(task.execution?.reason)
+  );
+}
+
+const EASTERN_DATE_TIME_FORMAT = new Intl.DateTimeFormat("en-US", {
+  timeZone: "America/New_York",
+  month: "short",
+  day: "numeric",
+  hour: "numeric",
+  minute: "2-digit",
+  timeZoneName: "short",
+});
+
+const EASTERN_TIME_FORMAT = new Intl.DateTimeFormat("en-US", {
+  timeZone: "America/New_York",
+  hour: "numeric",
+  minute: "2-digit",
+  timeZoneName: "short",
+});
+
+const EASTERN_DAY_FORMAT = new Intl.DateTimeFormat("en-US", {
+  timeZone: "America/New_York",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+
+/** Formats an ISO timestamp in Eastern Time (`America/New_York`), always including `EST`/`EDT`. */
+function formatScheduledTaskEasternTime(iso: string, nowMs?: number): string | null {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return null;
+  if (
+    nowMs !== undefined &&
+    Number.isFinite(nowMs) &&
+    EASTERN_DAY_FORMAT.format(ms) === EASTERN_DAY_FORMAT.format(nowMs)
+  ) {
+    return EASTERN_TIME_FORMAT.format(ms);
+  }
+  return EASTERN_DATE_TIME_FORMAT.format(ms);
+}
+
+export interface ScheduledTaskRunNowOutcome {
+  readonly waitingForCapacity: boolean;
+  readonly waitingUntil: IsoDateTime | null;
+  readonly message: string;
+}
+
+/**
+ * Single source of truth for the human-facing outcome of "Run Now" across RPC, MCP
+ * (`run_scheduled_task_now`), and web/mobile UI. Any time shown to a person is Eastern Time.
+ */
+export function describeScheduledTaskRunNow(
+  task: Pick<ScheduledTask, "lastRunStatus" | "execution"> & {
+    readonly lastRunError?: string | null;
+  },
+  nowMs?: number,
+): ScheduledTaskRunNowOutcome {
+  if (isScheduledTaskWaitingForCapacity(task)) {
+    const until = task.execution?.nextEligibleAt ?? null;
+    const formatted = until ? formatScheduledTaskEasternTime(until, nowMs) : null;
+    return {
+      waitingForCapacity: true,
+      waitingUntil: formatted !== null ? until : null,
+      message:
+        formatted !== null
+          ? `Waiting for capacity until ${formatted}. The run will start automatically once capacity is available.`
+          : "Waiting for capacity (reset time unknown). The run will start automatically once capacity is available.",
+    };
+  }
+  if (task.lastRunStatus === "waiting" && task.execution?.reason === LOCAL_MODEL_WAIT) {
+    return {
+      waitingForCapacity: false,
+      waitingUntil: null,
+      message:
+        "Waiting for an available, verified local model. The run will start automatically once one is ready.",
+    };
+  }
+  if (task.lastRunStatus === "waiting") {
+    const until = task.execution?.nextEligibleAt ?? null;
+    const formatted = until ? formatScheduledTaskEasternTime(until, nowMs) : null;
+    return {
+      waitingForCapacity: false,
+      waitingUntil: formatted !== null ? until : null,
+      message: formatted !== null ? `Waiting to retry until ${formatted}.` : "Waiting to retry.",
+    };
+  }
+  if (task.lastRunStatus === "failed") {
+    const detail = task.lastRunError?.trim();
+    return {
+      waitingForCapacity: false,
+      waitingUntil: null,
+      message: detail ? `Run failed: ${detail}` : "Run failed.",
+    };
+  }
+  if (task.lastRunStatus === "skipped") {
+    const detail = task.execution?.reason?.trim();
+    return {
+      waitingForCapacity: false,
+      waitingUntil: null,
+      message: detail ? `Run skipped: ${detail}` : "Run skipped.",
+    };
+  }
+  if (task.lastRunStatus === "blocked") {
+    const detail = task.execution?.reason?.trim();
+    return {
+      waitingForCapacity: false,
+      waitingUntil: null,
+      message: detail ? `Run blocked: ${detail}` : "Run blocked.",
+    };
+  }
+  if (task.lastRunStatus === "never") {
+    return {
+      waitingForCapacity: false,
+      waitingUntil: null,
+      message: "Not started.",
+    };
+  }
+  return {
+    waitingForCapacity: false,
+    waitingUntil: null,
+    message: "Started. The result shows here when it finishes.",
+  };
+}
+
 export const ScheduledTaskRunNowResult = Schema.Struct({
   task: ScheduledTask,
+  waitingForCapacity: Schema.optional(Schema.Boolean),
+  waitingUntil: Schema.optional(Schema.NullOr(IsoDateTime)),
+  message: Schema.optional(Schema.String),
 });
 export type ScheduledTaskRunNowResult = typeof ScheduledTaskRunNowResult.Type;
 

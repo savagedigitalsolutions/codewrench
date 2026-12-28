@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
+use crate::hands::{self, HandsRequest};
+
 pub const PROTOCOL_VERSION: u32 = 1;
 const MAX_COORDINATE: i32 = 100_000;
 const MAX_SIZE: u32 = 100_000;
@@ -79,6 +81,33 @@ pub enum InputEvent {
     },
 }
 
+impl InputEvent {
+    /// It leaves a mouse button down.
+    pub fn is_press(&self) -> bool {
+        matches!(
+            self,
+            Self::Button {
+                action: ButtonAction::Down,
+                ..
+            }
+        )
+    }
+
+    /// It only lets go of a key or button. That is always done, or the key would stay down.
+    pub fn is_release(&self) -> bool {
+        matches!(
+            self,
+            Self::Key {
+                action: KeyAction::Up,
+                ..
+            } | Self::Button {
+                action: ButtonAction::Up,
+                ..
+            }
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub struct Region {
     pub x: i32,
@@ -97,6 +126,21 @@ pub enum Request {
     Permissions,
     Apps,
     Frontmost,
+    ActivateApp {
+        pid: u32,
+        app_id: String,
+    },
+    FocusedText {
+        pid: u32,
+        app_id: String,
+    },
+    ReplaceText {
+        pid: u32,
+        app_id: String,
+        target: String,
+        expected: String,
+        text: String,
+    },
     WindowAt {
         x: i32,
         y: i32,
@@ -108,6 +152,9 @@ pub enum Request {
         max_height: u32,
         #[serde(default)]
         region: Option<Region>,
+        /// Another display than the main one, as `displays` names it.
+        #[serde(default)]
+        display_id: Option<String>,
     },
     Input {
         event: InputEvent,
@@ -115,6 +162,9 @@ pub enum Request {
     Watch {
         on: bool,
     },
+    /// Working by name. `parse_line` reads these on their own.
+    #[serde(skip)]
+    Hands(HandsRequest),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,6 +176,11 @@ pub enum ErrorCode {
     CaptureFailed,
     InputFailed,
     Unsupported,
+    StaleElement,
+    NotFound,
+    TextChanged,
+    SecureField,
+    OutcomeUnknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -164,11 +219,27 @@ pub fn parse_line(line: &str) -> Parsed {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
+    if hands::is_hands_op(&op) {
+        // The parser's own message could repeat a name or a text that was sent.
+        return match serde_json::from_value::<HandsRequest>(Value::Object(object)) {
+            Ok(request) => match hands::validate(&request) {
+                Ok(()) => Parsed::Request {
+                    id,
+                    request: Request::Hands(request),
+                },
+                Err(message) => invalid(format!("Bad {op:?} request: {message}")),
+            },
+            Err(_) => invalid(format!("Bad {op:?} request.")),
+        };
+    }
     match serde_json::from_value::<Request>(Value::Object(object)) {
         Ok(request) => match validate(&request) {
             Ok(()) => Parsed::Request { id, request },
             Err(message) => invalid(message),
         },
+        Err(_) if matches!(op.as_str(), "activateApp" | "focusedText" | "replaceText") => {
+            invalid("Invalid semantic request.".into())
+        }
         Err(error) => invalid(format!("Bad {op:?} request: {error}")),
     }
 }
@@ -189,9 +260,33 @@ fn check_size(name: &str, value: u32) -> Result<(), String> {
     }
 }
 
+pub const MAX_FIELD_UNITS: usize = 16_000;
+
+fn valid_text(text: &str) -> bool {
+    !text.contains('\0') && text.encode_utf16().count() <= MAX_FIELD_UNITS
+}
+
 /// The range checks the schema in helperProtocol.ts makes, and the key name check.
 fn validate(request: &Request) -> Result<(), String> {
     match request {
+        Request::ActivateApp { pid, app_id }
+        | Request::FocusedText { pid, app_id }
+        | Request::ReplaceText { pid, app_id, .. } => {
+            if *pid == 0 || app_id.trim().is_empty() || app_id.contains('\0') {
+                return Err("An exact process is required.".into());
+            }
+            if let Request::ReplaceText {
+                target,
+                expected,
+                text,
+                ..
+            } = request
+                && (target.trim().is_empty() || !valid_text(expected) || !valid_text(text))
+            {
+                return Err("Invalid target or field text.".into());
+            }
+            Ok(())
+        }
         Request::WindowAt { x, y } => {
             check_coordinate("x", *x)?;
             check_coordinate("y", *y)
@@ -241,7 +336,15 @@ fn validate(request: &Request) -> Result<(), String> {
                     )),
                 }
             }
-            InputEvent::Text { .. } => Ok(()),
+            InputEvent::Text { text } => {
+                let is_key = |ch: char| ch.is_control() && !matches!(ch, '\r' | '\n' | '\t');
+                if text.contains(is_key) {
+                    return Err(
+                        "text may hold no control characters but line breaks and tabs.".into(),
+                    );
+                }
+                Ok(())
+            }
         },
         _ => Ok(()),
     }
@@ -334,6 +437,34 @@ pub fn key_spec(key: &str) -> Option<KeySpec> {
     }
 }
 
+/// How one character is sent as a key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CharKey {
+    /// A key, and the modifiers the keyboard layout needs for the character.
+    Key(VirtualKey, Vec<Modifier>),
+    /// Not on this keyboard layout: the character itself is typed.
+    Unicode,
+}
+
+/// The key for `ch`, given what VkKeyScanW says about it. Nothing when there is no such key to
+/// hold modifiers with.
+pub fn char_key(ch: char, modified: bool, scanned: i16) -> Option<CharKey> {
+    if modified && ch.is_ascii_alphanumeric() {
+        // Shortcuts go by the key, which is the same on every layout.
+        let shift = ch.is_ascii_uppercase().then_some(Modifier::Shift);
+        let vk = key(u16::from(ch.to_ascii_uppercase() as u8));
+        return Some(CharKey::Key(vk, shift.into_iter().collect()));
+    }
+    if scanned == -1 {
+        return (!modified).then_some(CharKey::Unicode);
+    }
+    let [vk, shift_state] = scanned.to_le_bytes();
+    Some(CharKey::Key(
+        key(u16::from(vk)),
+        layout_modifiers(shift_state),
+    ))
+}
+
 /// The modifiers in VkKeyScanW's high byte: 1 shift, 2 control, 4 alt.
 pub fn layout_modifiers(shift_state: u8) -> Vec<Modifier> {
     [
@@ -409,6 +540,89 @@ pub fn text_strokes(text: &str) -> Vec<TextStroke> {
         }));
     }
     strokes
+}
+
+/// `text_strokes` in the pieces that go out together. Return can move the focus, so each piece but
+/// the last ends with one, and the focus is looked at again before the next. `on_button` tells that
+/// Space presses what has the keyboard, and so does the same there.
+pub fn text_pieces(text: &str, on_button: bool) -> Vec<Vec<TextStroke>> {
+    let space = TextStroke::Unicode {
+        unit: u16::from(b' '),
+        up: true,
+    };
+    text_strokes(text)
+        .split_inclusive(|stroke| {
+            *stroke == TextStroke::Return { up: true } || (on_button && *stroke == space)
+        })
+        .map(<[_]>::to_vec)
+        .collect()
+}
+
+/// The text that `piece` types, with a line feed for Return.
+pub fn typed_text(piece: &[TextStroke]) -> String {
+    let units: Vec<u16> = piece
+        .iter()
+        .filter_map(|stroke| match stroke {
+            TextStroke::Unicode { unit, up: false } => Some(*unit),
+            TextStroke::Return { up: false } => Some(u16::from(b'\n')),
+            _ => None,
+        })
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+/// About 100 characters. The owner can stop what is typed between two parts.
+const PART: usize = 200;
+
+/// `piece` in parts that each let go of every key they press.
+pub fn text_parts(piece: &[TextStroke]) -> Vec<&[TextStroke]> {
+    let is_up = |stroke: &TextStroke| {
+        matches!(
+            stroke,
+            TextStroke::Unicode { up: true, .. } | TextStroke::Return { up: true }
+        )
+    };
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for at in 1..piece.len() {
+        if at - start >= PART && is_up(&piece[at - 1]) && !is_up(&piece[at]) {
+            parts.push(&piece[start..at]);
+            start = at;
+        }
+    }
+    parts.push(&piece[start..]);
+    parts
+}
+
+/// Where a button that was pressed for work the owner stopped is let go: far from `y`, the height
+/// at which the pointer is, near a right-hand corner of the main screen. The left ones hold icons,
+/// and the very edge would make Windows resize a window that is being moved.
+pub fn away_from(y: i32, width: i32, height: i32) -> (i32, i32) {
+    let inset = 16;
+    let is_low = y > height / 2;
+    (width - inset, if is_low { inset } else { height - inset })
+}
+
+/// Where the pointer belongs after a button was let go at `away`. It was at `before` and is at `now`:
+/// what the owner has moved it since is kept, not undone. Nearer to `before` than to `away`, it has not
+/// been moved away yet, so it belongs where it is. It has to be sent there all the same: the move
+/// away is still to come.
+pub fn back_from(away: (i32, i32), before: (i32, i32), now: (i32, i32)) -> (i32, i32) {
+    let distance = |from: (i32, i32)| {
+        let (x, y) = (i64::from(now.0 - from.0), i64::from(now.1 - from.1));
+        x * x + y * y
+    };
+    if distance(before) < distance(away) {
+        return now;
+    }
+    (before.0 + now.0 - away.0, before.1 + now.1 - away.1)
+}
+
+pub fn has_tab(piece: &[TextStroke]) -> bool {
+    let tab = u16::from(b'\t');
+    piece
+        .iter()
+        .any(|stroke| matches!(stroke, TextStroke::Unicode { unit, .. } if *unit == tab))
 }
 
 /// SendInput's absolute coordinate (0..=65535) that lands on pixel `value` of a virtual desktop
@@ -488,11 +702,87 @@ impl MouseMovement {
     }
 }
 
+/// The app pauses the agent when the owner moves the mouse further than this without a rest. The
+/// same numbers as `PAUSE_DISTANCE` and `MOVEMENT_WINDOW_MS` in its controller.
+const TAKEOVER_DISTANCE: f64 = 8.0;
+const TAKEOVER_REST: Duration = Duration::from_millis(1_000);
+
+#[derive(Default)]
+pub struct TakeoverMovement {
+    distance: f64,
+    last: Option<Instant>,
+}
+
+impl TakeoverMovement {
+    /// Whether the owner has taken over with this movement.
+    pub fn observe(&mut self, dx: i32, dy: i32, now: Instant) -> bool {
+        if self
+            .last
+            .is_none_or(|last| now.duration_since(last) > TAKEOVER_REST)
+        {
+            self.distance = 0.0;
+        }
+        self.last = Some(now);
+        self.distance += f64::from(dx).hypot(f64::from(dy));
+        self.distance > TAKEOVER_DISTANCE
+    }
+}
+
 #[derive(Serialize)]
 pub struct HelloResult {
     pub protocol: u32,
     pub os: &'static str,
     pub version: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub semantic: Option<bool>,
+    /// Every request in `hands` is done by this helper.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hands: Option<bool>,
+}
+
+#[derive(Serialize)]
+pub struct FieldText {
+    pub target: String,
+    pub text: String,
+}
+
+/// Writes only over the value the caller saw. A browser shows a new value a moment after it took
+/// it, so the field is read until it does, for as long as `wait` says to look again.
+pub fn checked_replace(
+    target: &str,
+    expected: &str,
+    text: &str,
+    read: impl FnOnce() -> Result<FieldText, HelperError>,
+    write: impl FnOnce() -> Result<(), HelperError>,
+    mut read_back: impl FnMut() -> Result<String, HelperError>,
+    mut wait: impl FnMut() -> bool,
+) -> Result<FieldText, HelperError> {
+    let before = read()?;
+    if before.target != target || before.text != expected {
+        return Err(HelperError::new(
+            ErrorCode::PermissionDenied,
+            "Field or value changed.",
+        ));
+    }
+    write()?;
+    loop {
+        let after = read_back();
+        if after.as_ref().is_ok_and(|after| after == text) {
+            return Ok(FieldText {
+                target: target.into(),
+                text: text.into(),
+            });
+        }
+        if !wait() {
+            return Err(HelperError::new(
+                ErrorCode::OutcomeUnknown,
+                match after {
+                    Ok(_) => "The text was written, but the field does not show it as given.",
+                    Err(_) => "The text was written, but the field cannot be read any more.",
+                },
+            ));
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -510,6 +800,8 @@ pub struct App {
     /// Lower-case executable file name, e.g. "chrome.exe".
     pub id: String,
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub executable: Option<String>,
     pub pid: u32,
 }
 
@@ -549,6 +841,11 @@ pub struct CaptureResult {
     pub height: u32,
     pub screen_width: u32,
     pub screen_height: u32,
+    /// Where the captured display starts, when it is not the main one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen_x: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen_y: Option<i32>,
 }
 
 #[derive(Serialize)]
@@ -775,8 +1072,8 @@ pub fn encode_png(rgb: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String
     Ok(bytes)
 }
 
-/// The capture area in screen coordinates: the requested region, or the whole main display.
-pub fn capture_area(screen_width: u32, screen_height: u32, region: Option<Region>) -> Rect {
+/// The capture area in screen coordinates: the requested region, or the whole display.
+pub fn capture_area(screen: Rect, region: Option<Region>) -> Rect {
     match region {
         Some(region) => Rect {
             x: region.x,
@@ -784,22 +1081,18 @@ pub fn capture_area(screen_width: u32, screen_height: u32, region: Option<Region
             width: region.width as i32,
             height: region.height as i32,
         },
-        None => Rect {
-            x: 0,
-            y: 0,
-            width: screen_width as i32,
-            height: screen_height as i32,
-        },
+        None => screen,
     }
 }
 
-/// Composes, scales and encodes a capture answer.
+/// Composes, scales and encodes a capture answer. `screen` is the display it was taken from.
 pub fn capture_result(
     area: Rect,
     layers: &[Layer],
     max_width: u32,
     max_height: u32,
-    screen: (u32, u32),
+    screen: Rect,
+    main: bool,
 ) -> Result<CaptureResult, String> {
     use base64::Engine as _;
     let (width, height) = (area.width as u32, area.height as u32);
@@ -811,8 +1104,10 @@ pub fn capture_result(
         data_base64: base64::engine::general_purpose::STANDARD.encode(png),
         width: to_width,
         height: to_height,
-        screen_width: screen.0,
-        screen_height: screen.1,
+        screen_width: screen.width as u32,
+        screen_height: screen.height as u32,
+        screen_x: (!main).then_some(screen.x),
+        screen_y: (!main).then_some(screen.y),
     })
 }
 
@@ -820,13 +1115,19 @@ pub fn capture_result(
 mod tests {
     use super::*;
 
-    fn fixtures() -> Value {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../host-control-protocol/fixtures.json"
-        );
-        serde_json::from_str(&std::fs::read_to_string(path).expect("fixtures.json"))
-            .expect("fixtures.json parses")
+    /// A file of this repository. `run-tests.mjs` runs the tests on a machine that has only a few
+    /// of them, and says where.
+    fn repository_file(path: &str) -> String {
+        let root = std::env::var("HOST_CONTROL_TEST_REPOSITORY")
+            .unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../..").to_owned());
+        std::fs::read_to_string(format!("{root}/{path}")).expect(path)
+    }
+
+    pub fn fixtures() -> Value {
+        serde_json::from_str(&repository_file(
+            "native/host-control-protocol/fixtures.json",
+        ))
+        .expect("fixtures.json parses")
     }
 
     fn fixture_lines() -> Vec<Value> {
@@ -894,6 +1195,7 @@ mod tests {
                     width: 400,
                     height: 300
                 }),
+                display_id: None,
             }
         );
         assert_eq!(
@@ -927,6 +1229,7 @@ mod tests {
         let app = |id: &str, name: &str, pid| App {
             id: id.into(),
             name: name.into(),
+            executable: None,
             pid,
         };
         let ok = |id, value: Result<Value, HelperError>| parsed(&answer_line(id, &value));
@@ -938,6 +1241,8 @@ mod tests {
                     protocol: 1,
                     os: "windows",
                     version: "1.0.0",
+                    semantic: None,
+                    hands: None,
                 }),
             ),
             ok(2, result(Empty {})),
@@ -973,6 +1278,8 @@ mod tests {
                     height: 800,
                     screen_width: 1512,
                     screen_height: 945,
+                    screen_x: None,
+                    screen_y: None,
                 }),
             ),
             ok(
@@ -1019,14 +1326,14 @@ mod tests {
     }
 
     fn typescript_list(name: &str) -> Vec<String> {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../apps/desktop/src/hostControl/helperProtocol.ts"
-        );
-        let source = std::fs::read_to_string(path).expect("helperProtocol.ts");
+        let source = repository_file("apps/desktop/src/hostControl/helperProtocol.ts");
         let start = source.find(name).expect("list in helperProtocol.ts");
         let body = &source[start..];
         let body = &body[body.find('[').unwrap() + 1..body.find(']').unwrap()];
+        let body: String = body
+            .split("/**")
+            .map(|part| part.split_once("*/").map_or(part, |(_, rest)| rest))
+            .collect();
         body.split(',')
             .map(|item| item.trim().trim_matches('"').to_owned())
             .filter(|item| !item.is_empty())
@@ -1051,6 +1358,11 @@ mod tests {
             ErrorCode::CaptureFailed,
             ErrorCode::InputFailed,
             ErrorCode::Unsupported,
+            ErrorCode::StaleElement,
+            ErrorCode::NotFound,
+            ErrorCode::TextChanged,
+            ErrorCode::SecureField,
+            ErrorCode::OutcomeUnknown,
         ]
         .iter()
         .map(|code| {
@@ -1107,6 +1419,58 @@ mod tests {
         assert_eq!(key_spec("ab"), None);
         assert_eq!(key_spec("\n"), None);
         assert_eq!(key_spec("Escape"), None);
+    }
+
+    #[test]
+    fn a_key_held_with_others_is_never_typed_as_a_character() {
+        let plain = |vk: u16| {
+            Some(CharKey::Key(
+                VirtualKey {
+                    vk,
+                    extended: false,
+                },
+                Vec::new(),
+            ))
+        };
+        // On a Russian layout no key gives a Latin letter, and on a French one the digits need
+        // Shift. With modifiers the key itself is meant.
+        assert_eq!(char_key('s', true, -1), plain(0x53));
+        assert_eq!(char_key('1', true, 0x0131), plain(0x31));
+        assert_eq!(char_key('a', true, 0x0041), plain(0x41));
+        assert_eq!(
+            char_key('S', true, -1),
+            Some(CharKey::Key(key(0x53), vec![Modifier::Shift]))
+        );
+        assert_eq!(char_key('é', true, -1), None);
+        assert_eq!(char_key('+', true, 0x01BB), char_key('+', false, 0x01BB));
+        // Alone, a character is what counts.
+        assert_eq!(char_key('s', false, -1), Some(CharKey::Unicode));
+        assert_eq!(
+            char_key('1', false, 0x0131),
+            Some(CharKey::Key(key(0x31), vec![Modifier::Shift]))
+        );
+    }
+
+    #[test]
+    fn typed_text_holds_no_control_characters_but_breaks_and_tabs() {
+        let request = |text: &str| {
+            validate(&Request::Input {
+                event: InputEvent::Text { text: text.into() },
+            })
+        };
+        for text in ["", "a\r\nb\rc\n", "a\tb", "é 😀"] {
+            assert!(request(text).is_ok(), "{text:?}");
+        }
+        for text in ["\0", "a\u{8}", "\u{1b}[A", "\u{3}", "\u{7f}", "\u{85}"] {
+            assert!(request(text).is_err(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_tab_is_found_in_the_piece_that_types_it() {
+        assert!(has_tab(&text_strokes("a\tb")));
+        assert!(!has_tab(&text_strokes("a b\n")));
+        assert!(!has_tab(&[]));
     }
 
     #[test]
@@ -1174,6 +1538,54 @@ mod tests {
     }
 
     #[test]
+    fn letting_go_is_told_apart_from_other_input() {
+        let release = |json: &str| {
+            let event: InputEvent = serde_json::from_str(json).expect(json);
+            event.is_release()
+        };
+        for json in [
+            r#"{"type":"key","key":"a","modifiers":[],"action":"up"}"#,
+            r#"{"type":"button","button":"left","action":"up"}"#,
+        ] {
+            assert!(release(json), "{json}");
+        }
+        for json in [
+            r#"{"type":"key","key":"a","modifiers":[],"action":"down"}"#,
+            r#"{"type":"button","button":"left","action":"click"}"#,
+            r#"{"type":"text","text":"a"}"#,
+            r#"{"type":"move","x":1,"y":1}"#,
+        ] {
+            assert!(!release(json), "{json}");
+        }
+    }
+
+    #[test]
+    fn typed_text_goes_out_in_pieces_that_end_with_return() {
+        for (text, sizes) in [
+            ("a\r\nbc\n", &[4, 6][..]),
+            ("a\n\nb", &[4, 2, 2]),
+            ("\nb", &[2, 2]),
+            ("a", &[2]),
+            ("", &[]),
+        ] {
+            let pieces = text_pieces(text, false);
+            assert_eq!(pieces.concat(), text_strokes(text), "{text:?}");
+            let lengths: Vec<usize> = pieces.iter().map(Vec::len).collect();
+            assert_eq!(lengths, sizes, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn spaces_divide_a_text_only_where_they_press_a_button() {
+        let typed = |on_button| -> Vec<String> {
+            let pieces = text_pieces("a bc d\ne", on_button);
+            pieces.iter().map(|piece| typed_text(piece)).collect()
+        };
+        assert_eq!(typed(false), ["a bc d\n", "e"]);
+        assert_eq!(typed(true), ["a ", "bc ", "d\n", "e"]);
+    }
+
+    #[test]
     fn absolute_coordinates_land_on_the_requested_pixel() {
         for (origin, size) in [(0, 1920), (-1280, 3200), (0, 3840), (0, 1366), (0, 1)] {
             for value in origin..origin + size {
@@ -1218,6 +1630,18 @@ mod tests {
         // The agent's move shifts the baseline without counting.
         assert_eq!(movement.observe(500, 500, false, at(100)), None);
         assert_eq!(movement.observe(501, 500, true, at(101)), Some((1, 0)));
+    }
+
+    #[test]
+    fn the_owner_takes_over_with_more_than_a_nudge() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut movement = TakeoverMovement::default();
+        assert!(!movement.observe(3, 4, at(0)));
+        assert!(!movement.observe(0, -3, at(900)));
+        assert!(movement.observe(1, 0, at(1_800)));
+        assert!(!movement.observe(8, 0, at(2_801)), "after a rest");
+        assert!(movement.observe(-1, 0, at(2_900)));
     }
 
     #[test]
@@ -1364,10 +1788,17 @@ mod tests {
         assert_eq!(scale_rgb(wide, 7, 3, 3, 1), vec![10u8; 9]);
     }
 
+    const SCREEN: Rect = Rect {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    };
+
     #[test]
     fn capture_result_is_a_png_of_the_fitted_size() {
         use base64::Engine as _;
-        let area = capture_area(1920, 1080, None);
+        let area = capture_area(SCREEN, None);
         let pixels = solid(100, 50, [0, 0, 255, 255]);
         let layer = Layer {
             origin: (10, 10),
@@ -1383,7 +1814,7 @@ mod tests {
             },
             opaque: false,
         };
-        let shot = capture_result(area, &[layer], 1280, 800, (1920, 1080)).unwrap();
+        let shot = capture_result(area, &[layer], 1280, 800, SCREEN, true).unwrap();
         assert_eq!((shot.width, shot.height), (1280, 720));
         assert_eq!((shot.screen_width, shot.screen_height), (1920, 1080));
         let png = base64::engine::general_purpose::STANDARD
@@ -1399,8 +1830,7 @@ mod tests {
         assert_eq!(at(30, 20), &[255, 0, 0]);
         assert_eq!(at(600, 400), &[0, 0, 0]);
         let region = capture_area(
-            1920,
-            1080,
+            SCREEN,
             Some(Region {
                 x: 100,
                 y: 50,
@@ -1408,7 +1838,203 @@ mod tests {
                 height: 300,
             }),
         );
-        let zoomed = capture_result(region, &[], 1280, 800, (1920, 1080)).unwrap();
+        let zoomed = capture_result(region, &[], 1280, 800, SCREEN, true).unwrap();
         assert_eq!((zoomed.width, zoomed.height), (400, 300));
+        assert_eq!((zoomed.screen_x, zoomed.screen_y), (None, None));
+        let left = Rect {
+            x: -1920,
+            y: -100,
+            ..SCREEN
+        };
+        let other = capture_result(capture_area(left, None), &[], 1280, 800, left, false).unwrap();
+        assert_eq!((other.screen_x, other.screen_y), (Some(-1920), Some(-100)));
+    }
+}
+
+#[cfg(test)]
+#[path = "hands_tests.rs"]
+mod hands_tests;
+
+#[cfg(test)]
+mod semantic_tests {
+    use super::*;
+    use serde_json::json;
+    use std::cell::Cell;
+
+    #[test]
+    fn replacement_limits_count_utf16_and_never_truncate() {
+        let limit = "😀".repeat(8000);
+        let request = |expected: &str, text: &str| {
+            parse_line(
+                &json!({
+                    "id":42,"op":"replaceText","pid":7,"appId":"edit.exe",
+                    "target":"opaque","expected":expected,"text":text
+                })
+                .to_string(),
+            )
+        };
+        assert!(matches!(
+            request(&limit, ""),
+            Parsed::Request {
+                request: Request::ReplaceText { .. },
+                ..
+            }
+        ));
+        assert!(matches!(request("", &limit), Parsed::Request { .. }));
+        for bad in [format!("{limit}x"), "a\0b".to_owned()] {
+            assert!(matches!(request(&bad, ""), Parsed::Invalid { .. }));
+            assert!(matches!(request("", &bad), Parsed::Invalid { .. }));
+        }
+    }
+
+    #[test]
+    fn replacement_waits_for_a_field_that_shows_the_text_late() {
+        for (shows_after, looks, success) in [(0, 3, true), (3, 3, true), (4, 3, false)] {
+            let (mut reads, waits, writes) = (0, Cell::new(0), Cell::new(0));
+            let result = checked_replace(
+                "one",
+                "a",
+                "b",
+                || {
+                    Ok(FieldText {
+                        target: "one".into(),
+                        text: "a".into(),
+                    })
+                },
+                || {
+                    writes.set(writes.get() + 1);
+                    Ok(())
+                },
+                || {
+                    reads += 1;
+                    let late = waits.get() >= shows_after;
+                    // Reading may also fail while the page changes.
+                    if reads == 1 && !late {
+                        return Err(HelperError::new(ErrorCode::StaleElement, "Changing."));
+                    }
+                    Ok(if late { "b" } else { "a" }.into())
+                },
+                || waits.replace(waits.get() + 1) < looks,
+            );
+            assert_eq!(writes.get(), 1);
+            assert_eq!(
+                result.map(|field| field.text).map_err(|error| error.code),
+                if success {
+                    Ok("b".to_owned())
+                } else {
+                    Err(ErrorCode::OutcomeUnknown)
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn replacement_only_writes_after_exact_match_and_checks_result() {
+        for (before, after, should_write, success) in [
+            (("one", "a"), Some("b"), true, true),
+            (("two", "a"), Some("b"), false, false),
+            (("one", "A"), Some("b"), false, false),
+            (("one", "a"), None, true, false),
+            (("one", "a"), Some("b "), true, false),
+        ] {
+            let wrote = Cell::new(false);
+            let result = checked_replace(
+                "one",
+                "a",
+                "b",
+                || {
+                    Ok(FieldText {
+                        target: before.0.into(),
+                        text: before.1.into(),
+                    })
+                },
+                || {
+                    assert!(!wrote.replace(true));
+                    Ok(())
+                },
+                || {
+                    assert!(wrote.get());
+                    after.map(str::to_owned).ok_or_else(|| {
+                        HelperError::new(ErrorCode::StaleElement, "The field is gone.")
+                    })
+                },
+                || false,
+            );
+            assert_eq!(wrote.get(), should_write);
+            assert_eq!(result.is_ok(), success);
+            match result {
+                Ok(field) => assert_eq!(json!(field), json!({"target":"one","text":"b"})),
+                Err(error) if should_write => assert_eq!(error.code, ErrorCode::OutcomeUnknown),
+                Err(error) => assert_eq!(error.code, ErrorCode::PermissionDenied),
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_button_that_stays_down_is_a_press() {
+        let button = |action| InputEvent::Button {
+            button: MouseButton::Left,
+            action,
+            count: None,
+            x: None,
+            y: None,
+        };
+        assert!(button(ButtonAction::Down).is_press());
+        assert!(!button(ButtonAction::Up).is_press());
+        assert!(!button(ButtonAction::Click).is_press());
+    }
+
+    #[test]
+    fn a_stopped_press_is_let_go_far_from_where_the_pointer_is() {
+        for y in [0, 300, 540, 541, 800, 1_079] {
+            let (to_x, to_y) = away_from(y, 1_920, 1_080);
+            assert!((0..1_920).contains(&to_x) && (0..1_080).contains(&to_y));
+            assert!((to_y - y).abs() > 500, "{y}");
+        }
+    }
+
+    #[test]
+    fn the_pointer_comes_back_with_what_the_owner_moved_it_since() {
+        let (away, before) = ((1_904, 1_064), (300, 200));
+        assert_eq!(back_from(away, before, away), before);
+        assert_eq!(back_from(away, before, (1_894, 1_034)), (290, 170));
+    }
+
+    #[test]
+    fn a_pointer_that_is_not_moved_away_yet_stays_where_it_is() {
+        for before in [(300, 200), (1_900, 500), (1_900, 1_070), (-800, 40)] {
+            let away = away_from(before.1, 1_920, 1_080);
+            assert_eq!(back_from(away, before, before), before);
+            // The owner is moving it.
+            for now in [(before.0 + 7, before.1 - 3), (before.0 - 60, before.1 + 25)] {
+                assert_eq!(back_from(away, before, now), now, "{before:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn long_text_goes_out_in_parts_that_leave_no_key_down() {
+        let text = "a😀".repeat(500);
+        let piece = text_strokes(&text);
+        let parts = text_parts(&piece);
+        assert!(parts.len() > 10);
+        assert_eq!(parts.concat(), piece);
+        for part in parts {
+            let ups = part
+                .iter()
+                .filter(|stroke| matches!(stroke, TextStroke::Unicode { up: true, .. }))
+                .count();
+            assert_eq!(ups * 2, part.len());
+            // Half of a character is not one.
+            let units: Vec<u16> = part
+                .iter()
+                .filter_map(|stroke| match stroke {
+                    TextStroke::Unicode { unit, up: false } => Some(*unit),
+                    _ => None,
+                })
+                .collect();
+            assert!(String::from_utf16(&units).is_ok());
+        }
+        assert_eq!(text_parts(&text_strokes("ab")).len(), 1);
     }
 }

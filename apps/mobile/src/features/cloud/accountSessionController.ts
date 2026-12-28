@@ -23,9 +23,27 @@ export interface AccountSessionSnapshot {
   readonly identity: AccountIdentity | null;
 }
 
+export interface AccountTokenOptions {
+  readonly forceRefresh?: boolean;
+}
+
 export class AccountSignInError extends Error {
   override readonly name = "AccountSignInError";
 }
+
+export class AccountTokenRefreshError extends Error {
+  readonly _tag = "AccountTokenRefreshError";
+  override readonly name = "AccountTokenRefreshError";
+}
+
+type RefreshOutcome =
+  | { readonly status: "refreshed"; readonly tokens: AccountTokens }
+  | { readonly status: "signed_out" }
+  | {
+      readonly status: "transient_failure";
+      readonly fallbackTokens: AccountTokens | null;
+      readonly message: string;
+    };
 
 const FORM_HEADERS = { "Content-Type": "application/x-www-form-urlencoded" } as const;
 
@@ -45,7 +63,9 @@ export function createAccountSessionController(options: {
   const endpoints = accountEndpoints(config.issuer);
   const listeners = new Set<() => void>();
   let snapshot: AccountSessionSnapshot = { isLoaded: false, tokens: null, identity: null };
-  let refreshInFlight: Promise<AccountTokens | null> | null = null;
+  let refreshInFlight: Promise<RefreshOutcome> | null = null;
+  let storageReadFailed = false;
+  let reloadInFlight: Promise<void> | null = null;
   // Bumped whenever the session is replaced or dropped, so a refresh that started for an older
   // session cannot write its tokens back.
   let generation = 0;
@@ -62,39 +82,71 @@ export function createAccountSessionController(options: {
   const persist = async (tokens: AccountTokens) => {
     try {
       await storage.write(tokens);
-    } catch {
-      // The session still works in memory; the next launch asks the user to sign in again.
+    } catch (firstError) {
+      // Retry once in case of a transient keychain/storage hiccup so rotated
+      // refresh tokens are not silently lost across launches.
+      try {
+        await storage.write(tokens);
+      } catch (retryError) {
+        console.warn(
+          "[AccountSession] Failed to persist account tokens:",
+          retryError ?? firstError,
+        );
+      }
     }
   };
 
-  const loadPromise = (async () => {
+  const loadFromStorage = async () => {
     let stored: AccountTokens | null = null;
+    let failed = false;
     try {
       stored = await storage.read();
-    } catch {
-      // Unreadable storage is the same as no session.
+    } catch (error) {
+      failed = true;
+      console.warn("[AccountSession] Failed to read stored account tokens:", error);
     }
-    publish(stored);
-  })();
+    if (generation === 0) {
+      storageReadFailed = failed;
+      publish(stored);
+    }
+  };
+
+  const loadPromise = loadFromStorage();
+
+  const retryLoadIfNeeded = async () => {
+    await loadPromise;
+    if (!storageReadFailed || snapshot.tokens !== null || generation !== 0) {
+      return;
+    }
+    if (reloadInFlight !== null) {
+      return reloadInFlight;
+    }
+    reloadInFlight = loadFromStorage().finally(() => {
+      reloadInFlight = null;
+    });
+    return reloadInFlight;
+  };
 
   const dropSession = async () => {
     generation += 1;
+    storageReadFailed = false;
+    refreshInFlight = null;
     publish(null);
     try {
       await storage.clear();
-    } catch {
-      // Nothing more to do; the in-memory session is already gone.
+    } catch (error) {
+      console.warn("[AccountSession] Failed to clear stored account tokens:", error);
     }
   };
 
   const stillValid = (tokens: AccountTokens) => (tokens.expiresAtEpochMs > now() ? tokens : null);
 
-  const runRefresh = async (): Promise<AccountTokens | null> => {
+  const runRefresh = async (): Promise<RefreshOutcome> => {
     const current = snapshot.tokens;
     const startedGeneration = generation;
     if (!current?.refreshToken) {
-      await dropSession();
-      return null;
+      if (startedGeneration === generation) await dropSession();
+      return { status: "signed_out" };
     }
     let response: Response;
     try {
@@ -105,32 +157,49 @@ export function createAccountSessionController(options: {
       });
     } catch {
       // Offline or unreachable: keep the session and use the token while it is still valid.
-      return stillValid(current);
+      if (startedGeneration !== generation) return { status: "signed_out" };
+      return {
+        status: "transient_failure",
+        fallbackTokens: stillValid(current),
+        message: "Could not reach the sign-in server to refresh the account session.",
+      };
     }
     const body: unknown = await response.json().catch(() => null);
     if (accountRefreshRejected(body)) {
       // The server rejected the refresh token (expired, revoked, session ended).
       if (startedGeneration === generation) await dropSession();
-      return null;
+      return { status: "signed_out" };
     }
     const parsed = response.ok ? parseAccountTokenResponse(body, now()) : null;
-    if (!parsed) return stillValid(current);
+    if (!parsed) {
+      if (startedGeneration !== generation) return { status: "signed_out" };
+      return {
+        status: "transient_failure",
+        fallbackTokens: stillValid(current),
+        message: `The sign-in server could not refresh the account session (HTTP ${response.status}).`,
+      };
+    }
     const next: AccountTokens = {
       ...parsed,
       refreshToken: parsed.refreshToken ?? current.refreshToken,
       idToken: parsed.idToken ?? current.idToken,
     };
-    if (startedGeneration !== generation) return null;
+    if (startedGeneration !== generation) return { status: "signed_out" };
     publish(next);
     await persist(next);
-    return next;
+    return { status: "refreshed", tokens: next };
   };
 
-  const refresh = (): Promise<AccountTokens | null> => {
-    refreshInFlight ??= runRefresh().finally(() => {
-      refreshInFlight = null;
-    });
-    return refreshInFlight;
+  const refresh = (): Promise<RefreshOutcome> => {
+    const promise =
+      refreshInFlight ??
+      runRefresh().finally(() => {
+        if (refreshInFlight === promise) {
+          refreshInFlight = null;
+        }
+      });
+    refreshInFlight = promise;
+    return promise;
   };
 
   return {
@@ -143,14 +212,28 @@ export function createAccountSessionController(options: {
     getSnapshot: () => snapshot,
     /** Resolves once the stored session has been read. */
     whenLoaded: () => loadPromise,
+    retryLoadIfNeeded,
 
-    /** A usable access token, refreshed first when it is close to expiring. Null when signed out. */
-    async getToken(): Promise<string | null> {
+    /** A usable access token, refreshed first when it is close to expiring or forced. Null when signed out. */
+    async getToken(tokenOptions?: AccountTokenOptions): Promise<string | null> {
       await loadPromise;
       const tokens = snapshot.tokens;
       if (!tokens) return null;
-      if (!accountTokensNeedRefresh(tokens, now())) return tokens.accessToken;
-      return (await refresh())?.accessToken ?? null;
+      const forceRefresh = tokenOptions?.forceRefresh === true;
+      if (!forceRefresh && !accountTokensNeedRefresh(tokens, now())) {
+        return tokens.accessToken;
+      }
+      const outcome = await refresh();
+      if (outcome.status === "refreshed") {
+        return outcome.tokens.accessToken;
+      }
+      if (outcome.status === "signed_out") {
+        return null;
+      }
+      if (!forceRefresh && outcome.fallbackTokens !== null) {
+        return outcome.fallbackTokens.accessToken;
+      }
+      throw new AccountTokenRefreshError(outcome.message);
     },
 
     /** Trades the authorization code from the browser hand-off for a session. */
@@ -174,6 +257,7 @@ export function createAccountSessionController(options: {
         : null;
       if (!tokens) throw new AccountSignInError("Sign in could not be completed.");
       generation += 1;
+      refreshInFlight = null;
       publish(tokens);
       await persist(tokens);
     },
@@ -199,5 +283,3 @@ export function createAccountSessionController(options: {
     },
   };
 }
-
-export type AccountSessionController = ReturnType<typeof createAccountSessionController>;

@@ -2252,6 +2252,7 @@ export const stageMacHostControl = Effect.fn("stageMacHostControl")(function* (i
       "bash",
       [
         path.join(input.repoRoot, "native/host-control-mac/build.sh"),
+        "--test",
         "--arch",
         input.arch,
         "--output",

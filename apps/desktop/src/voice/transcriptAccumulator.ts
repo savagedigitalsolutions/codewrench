@@ -18,27 +18,11 @@ export function createTranscriptAccumulator() {
         // Apple's partial timing can be zero/missing after a pause. A pause
         // seals earlier speech independently of those provisional timestamps.
         const prefix = sealed.map((passage) => passage.text).join(" ");
-        const tokens = (value: string) => [
-          ...value.matchAll(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu),
-        ];
-        const before = tokens(prefix);
-        const after = tokens(next);
-        const sharedOpening =
-          before.length > 0 &&
-          after.length > 0 &&
-          before
-            .slice(0, Math.min(before.length, after.length))
-            .every(
-              (word, index) =>
-                word[0].toLocaleLowerCase() === after[index]?.[0].toLocaleLowerCase(),
-            );
         const previousRange = sealed.at(-1)?.range;
-        const separateAudio = range && previousRange && range.start >= previousRange.end;
-        if (sharedOpening && !separateAudio) {
-          // Cumulative reports include speech already sealed; a delayed prefix
-          // report must not erase either that speech or the current passage.
-          if (after.length <= before.length) return text();
-          next = next.slice(after[before.length]!.index);
+        if (!range || !previousRange || range.start < previousRange.end) {
+          const suffix = afterSealedOpening(prefix, next);
+          if (suffix === "") return text();
+          if (suffix !== null) next = suffix;
         }
       }
       if (range) {
@@ -71,6 +55,32 @@ export function createTranscriptAccumulator() {
   };
 }
 
+function afterSealedOpening(prefix: string, next: string): string | null {
+  if (!prefix) return null;
+  const tokens = (value: string) => [...value.matchAll(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu)];
+  const before = tokens(prefix).map((word) => word[0].toLowerCase());
+  const after = tokens(next);
+  if (!before.length || !after.length) return null;
+  // A preview may start partway through what we already kept. Match only
+  // against the end of sealed speech, never remove repeats inside a preview.
+  // Require three words for a rolling match so ordinary joins like "very
+  // very" survive. A full opening can be shorter, including a delayed prefix.
+  const words = after.map((word) => word[0].toLowerCase());
+  const matches = (offset: number, count: number) => {
+    for (let i = 0; i < count; i++) {
+      if (before[offset + i] !== words[i]) return false;
+    }
+    return true;
+  };
+  const limit = Math.min(before.length, words.length);
+  const tail = (count: number) => (count === words.length ? "" : next.slice(after[count]!.index));
+  if (matches(0, limit)) return tail(limit);
+  for (let count = limit; count >= 3; count--) {
+    if (matches(before.length - count, count)) return tail(count);
+  }
+  return null;
+}
+
 /** One recognition request may contain several utterances with request-relative audio ranges. */
 export function createUtteranceAccumulator() {
   let passages: { text: string; range?: SpeechRange; sealed: boolean }[] = [];
@@ -86,6 +96,33 @@ export function createUtteranceAccumulator() {
       let next = reported.trim();
       if (!next) return text();
       const previous = passages;
+      // A cumulative preview can span the pause. Keep the earlier boundary
+      // even if the reported start drifts, so a later tail-only result
+      // cannot replace the entire recording.
+      const committed = passages.filter((passage) => passage.sealed);
+      const last = committed.at(-1);
+      // Apple can omit timing for one preview and restore it on the next.
+      // Use the last known audio boundary but match all sealed words once.
+      const boundary = committed.findLast((passage) => passage.range)?.range?.end;
+      let matchedOpening = false;
+      if (range && boundary !== undefined && range.start < boundary && range.end > boundary) {
+        const suffix = afterSealedOpening(committed.map((passage) => passage.text).join(" "), next);
+        if (suffix === "") return text();
+        if (suffix !== null) {
+          matchedOpening = true;
+          // Apple may remove provisional sentence punctuation when continuing.
+          const opening = next.slice(0, next.length - suffix.length).trimEnd();
+          if (last && !/[.!?]$/u.test(opening)) {
+            last.text = last.text.replace(/[.!?]$/u, "");
+          }
+          next = suffix;
+        }
+        // A reset to zero can describe just the new words. An extended
+        // end time alone is not permission to replace the sealed opening.
+        if (suffix !== null || range.start === 0) {
+          range = { start: boundary, end: range.end };
+        }
+      }
       if (range) {
         // Active speech remains revisable despite timing drift. Sealed speech
         // needs full audio coverage: a partial overlap cannot safely splice words.
@@ -108,34 +145,23 @@ export function createUtteranceAccumulator() {
           return [];
         });
       }
-      const insertion = range
-        ? passages.findIndex((passage) => passage.range && passage.range.start >= range.end)
-        : -1;
+      const end = range?.end;
+      const insertion =
+        end !== undefined
+          ? passages.findIndex((passage) => passage.range && passage.range.start >= end)
+          : -1;
       const index = insertion < 0 ? passages.length : insertion;
       const sealed = passages.slice(0, index).filter((passage) => passage.sealed);
       const previousRange = sealed.at(-1)?.range;
-      if (!range || !previousRange || range.start < previousRange.end) {
+      if (!matchedOpening && (!range || !previousRange || range.start < previousRange.end)) {
         // Without audio evidence only the current hypothesis is replaceable.
         // Strip a cumulative opening, tolerating punctuation/case corrections.
-        const prefix = sealed.map((passage) => passage.text).join(" ");
-        const tokens = (value: string) => [
-          ...value.matchAll(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu),
-        ];
-        const before = tokens(prefix);
-        const after = tokens(next);
-        if (
-          before.length &&
-          after.length &&
-          before
-            .slice(0, Math.min(before.length, after.length))
-            .every((word, index) => word[0].toLowerCase() === after[index]?.[0].toLowerCase())
-        ) {
-          if (after.length <= before.length) {
-            passages = previous;
-            return text();
-          }
-          next = next.slice(after[before.length]!.index);
+        const suffix = afterSealedOpening(sealed.map((passage) => passage.text).join(" "), next);
+        if (suffix === "") {
+          passages = previous;
+          return text();
         }
+        if (suffix !== null) next = suffix;
       }
       if (!range) passages = sealed;
       passages.splice(range ? index : passages.length, 0, {

@@ -33,9 +33,10 @@ import * as ConnectionWakeups from "./wakeups.ts";
 const RETRY_DELAYS_MS = [3_000, 4_000, 8_000, 16_000] as const;
 const CONNECTION_ESTABLISHMENT_TIMEOUT = "15 seconds";
 const CONNECTION_PROBE_TIMEOUT = "15 seconds";
-// A phone coming back to the app sends its queued work at once and the server
-// may be busy; 3 s replaced too many healthy sockets.
-const MOBILE_CONNECTION_PROBE_TIMEOUT = "8 seconds";
+// Subscriptions wait for `wakeConfirmed` before refreshing, so the wake check
+// runs without a resubscription burst; 4 s absorbs brief server stalls while
+// cutting dead-socket wait time in half after short foreground returns.
+const MOBILE_CONNECTION_PROBE_TIMEOUT = "4 seconds";
 const BACKOFF_RESET_AFTER_MS = 30_000;
 
 interface SupervisorIntent {
@@ -390,7 +391,10 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
         case "ConnectRequested":
           break;
         case "Wakeup":
-          if (next.reason === "application-active-reconnect") {
+          if (
+            next.reason === "application-active-reconnect" ||
+            next.reason === "application-active-probe"
+          ) {
             return true;
           }
           if (next.reason === "credentials-changed" && target._tag === "RelayConnectionTarget") {

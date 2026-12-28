@@ -8,13 +8,15 @@ import { Pressable, View } from "react-native";
 import { SymbolView } from "../../components/AppSymbol";
 import { AppText as Text } from "../../components/AppText";
 import { SettingsSection } from "../settings/components/SettingsSection";
-import { mergeEnvironmentTasks } from "./tasks.logic";
+import { EnvironmentInboxSync } from "./EnvironmentInboxSync";
 import { EnvironmentTasksSource } from "./EnvironmentTasksSource";
+import { mergeEnvironmentTasks, splitTaskRowsNotNow } from "./tasks.logic";
 import {
   FIRST_COMPLETED_PAGE,
   environmentTasksOf,
   useEnvironmentTaskReports,
 } from "./useEnvironmentTasks";
+import { useEnvironmentsNotNow } from "./useNotNow";
 
 /**
  * A row on the agents screen that opens Tasks, with the same headline the web Agents tab shows:
@@ -28,20 +30,38 @@ export function AgentTasksLink(props: {
 }) {
   const navigation = useNavigation();
   const { reports, report } = useEnvironmentTaskReports();
+  const targetIds = useMemo(
+    () => props.targets.map((target) => target.environmentId),
+    [props.targets],
+  );
+  const { notNowByEnvironment } = useEnvironmentsNotNow(targetIds);
   const merged = useMemo(
     () => mergeEnvironmentTasks(environmentTasksOf(props.targets, reports)),
     [props.targets, reports],
   );
-  const needsYou = merged.sections["needs-you"].length;
+  const activeSections = useMemo(
+    () => ({
+      ...merged.sections,
+      "needs-you": splitTaskRowsNotNow(merged.sections["needs-you"], notNowByEnvironment).shown,
+    }),
+    [merged.sections, notNowByEnvironment],
+  );
+  const needsYou = activeSections["needs-you"].length;
   const value = !merged.ready
-    ? "Loading…"
+    ? "Loading\u2026"
     : merged.loaded
-      ? taskHeadline(merged.sections)
+      ? taskHeadline(activeSections)
       : merged.errors.every((entry) => entry.unsupported)
         ? SERVER_UPDATE_NEEDED_MESSAGE
         : "Could not load tasks.";
   return (
     <>
+      {props.targets.map((target) => (
+        <EnvironmentInboxSync
+          key={`inbox:${target.environmentId}`}
+          environmentId={target.environmentId}
+        />
+      ))}
       {props.targets.map((target) => (
         <EnvironmentTasksSource
           key={target.environmentId}

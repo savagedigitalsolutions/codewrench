@@ -19,7 +19,7 @@ const DIRECTOR_SWITCHES: ReadonlyArray<{
   {
     key: "enabled",
     label: "New Director",
-    does: "Shows Today, Work, Team and Computers, and lets the Director plan your outcomes and hand the work to your agents.",
+    does: "Shows Inbox, Work and Team. Open Tools for Sessions and Computers. The Director plans your outcomes and assigns work to your agents.",
     costs:
       "Uses model time, up to the daily spending limit you set. Run setup first so it knows its agent and limits.",
   },
@@ -63,6 +63,13 @@ const DIRECTOR_SWITCHES: ReadonlyArray<{
       "It sees and clicks the apps you allow, but not admin windows. Mail, messages, passwords and banking stay blocked, and every action is logged.",
     confirm:
       "Let your agents control your Windows PC? They will still ask you each time, Esc stops it, and mail, messages, passwords and banking stay blocked.",
+  },
+  {
+    key: "voiceComputer",
+    label: "Spoken Commands on Your Computer",
+    does: "When you talk to the Director in the desktop app, short commands run at once on the computer you speak from: open or switch to an app, type, scroll, close a window, undo and stop. No AI model is used for them.",
+    costs:
+      "It needs the switch for your Mac or your PC above. Unless you trust that computer, it asks you first. Mail, messages, passwords and banking stay blocked.",
   },
   {
     key: "scoutThreads",
@@ -115,13 +122,6 @@ const DIRECTOR_SWITCHES: ReadonlyArray<{
     label: "Smart Second Read",
     does: "Has a fast review model take a second look at ambiguous safety matches and apply your standing rules before pausing to ask you. Unambiguous client sends, purchases, secrets and destructive deletes still always ask you.",
     costs: "One small model call when a flagged item is ambiguous.",
-  },
-  {
-    key: "voiceDirectorCall",
-    label: "Call the Director",
-    does: "Adds Call Director to the Agents tab so you can talk to the Director in the app.",
-    costs:
-      "Voice is billed per minute by your voice provider. By voice it never spends, deletes, messages clients or uses secrets.",
   },
 ];
 

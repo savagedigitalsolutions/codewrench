@@ -52,7 +52,11 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
   const updateServer = useAtomCommand(serverEnvironment.updateServer);
   const updateProvider = useAtomCommand(serverEnvironment.updateProvider);
   const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders);
-  const [connectionExpanded, setConnectionExpanded] = useState(false);
+  const [connectionExpanded, setConnectionExpanded] = useState(() =>
+    Boolean(
+      environment?.isEnabled && !environment.isRelayManaged && environment.credentialRejected,
+    ),
+  );
   const [pending, setPending] = useState<string | null>(null);
   const pendingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
@@ -161,10 +165,15 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                 environment={environment}
                 expanded={connectionExpanded}
                 onToggle={() => setConnectionExpanded((value) => !value)}
+                onPairAgain={connections.onPairAgainEnvironment}
                 onReconnect={connections.onReconnectEnvironment}
                 onRemove={connections.onRemoveEnvironmentPress}
                 onSetEnabled={connections.onSetEnvironmentEnabled}
                 onUpdate={connections.onUpdateEnvironment}
+                onLoadAccessServiceToken={connections.getAccessServiceToken}
+                onSaveAccessServiceToken={(id, input) =>
+                  connections.updateAccessServiceToken({ environmentId: id, ...input })
+                }
               />
             </SettingsSection>
             {!connected ? (

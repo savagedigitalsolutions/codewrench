@@ -5,6 +5,7 @@ import * as Duration from "effect/Duration";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as FileSystem from "effect/FileSystem";
 import * as Cause from "effect/Cause";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -636,5 +637,79 @@ describe("VcsProcess.run", () => {
 
       expect(error).toBeInstanceOf(VcsProcessTimeoutError);
     }).pipe(provideLive),
+  );
+
+  it.effect(
+    "disables git auto-gc and auto-maintenance even when enabled in repository config",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-vcs-process-git-gc-" });
+
+        yield* run({ operation: "test.git.init", command: "git", args: ["init", "-q"], cwd });
+        yield* run({
+          operation: "test.git.config.gc",
+          command: "git",
+          args: ["config", "gc.auto", "1"],
+          cwd,
+        });
+        yield* run({
+          operation: "test.git.config.maintenance",
+          command: "git",
+          args: ["config", "maintenance.auto", "true"],
+          cwd,
+        });
+
+        const gcAuto = yield* run({
+          operation: "test.git.get.gc",
+          command: "git",
+          args: ["config", "--get", "gc.auto"],
+          cwd,
+        });
+        const maintenanceAuto = yield* run({
+          operation: "test.git.get.maintenance",
+          command: "git",
+          args: ["config", "--get", "maintenance.auto"],
+          cwd,
+        });
+
+        expect(gcAuto.stdout.trim()).toBe("0");
+        expect(maintenanceAuto.stdout.trim()).toBe("false");
+      }).pipe(Effect.scoped, provideLive, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("does not inject git config env overrides for non-git commands", () =>
+    Effect.gen(function* () {
+      let observedEnv: NodeJS.ProcessEnv | undefined;
+      const service = yield* VcsProcess.make.pipe(
+        Effect.provideService(
+          ProcessRunner.ProcessRunner,
+          ProcessRunner.ProcessRunner.of({
+            run: (input) => {
+              observedEnv = input.env;
+              return Effect.succeed({
+                stdout: "",
+                stderr: "",
+                code: ChildProcessSpawner.ExitCode(0),
+                timedOut: false,
+                stdoutTruncated: false,
+                stderrTruncated: false,
+                stdoutInvalidUtf8: false,
+                stderrInvalidUtf8: false,
+              });
+            },
+          }),
+        ),
+      );
+
+      yield* service.run({
+        operation: "test.gh",
+        command: "gh",
+        args: ["--version"],
+        cwd: "/workspace",
+      });
+
+      expect(observedEnv).toBeUndefined();
+    }),
   );
 });

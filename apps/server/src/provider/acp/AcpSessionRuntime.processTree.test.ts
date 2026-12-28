@@ -14,6 +14,7 @@ import * as Scope from "effect/Scope";
 import {
   capturePosixOwnershipLedger,
   isSafeCgroupPath,
+  listLinuxPids,
   makeLinuxCgroupController,
   makePosixProcessTreeController,
   observePosixOwnershipLedger,
@@ -93,6 +94,21 @@ function processExists(pid: number): boolean {
     return false;
   }
 }
+
+describe.skipIf(!NodeFS.existsSync("/proc/self/stat"))("listLinuxPids", () => {
+  it("lists this process while others start and exit all the time", () => {
+    const churn = [1, 2, 3].map(() =>
+      NodeChildProcess.spawn("/bin/sh", ["-c", "while :; do /bin/true; done"], { stdio: "ignore" }),
+    );
+    try {
+      for (let round = 0; round < 1_000; round += 1) {
+        expect(listLinuxPids()).toContain(process.pid);
+      }
+    } finally {
+      for (const child of churn) child.kill("SIGKILL");
+    }
+  });
+});
 
 describe("terminatePosixOwnedProcessTree", () => {
   it("parses unified cgroup paths and escaped cgroup2 mountinfo", () => {

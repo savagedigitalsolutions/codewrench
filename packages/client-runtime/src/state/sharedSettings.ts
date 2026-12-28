@@ -30,6 +30,7 @@ const SHARED_SERVER_SETTING_KEYS = [
   "sidebarThreadSortRecent",
   "sidebarHideAutomation",
   "sharedSidebarProjectSortOrder",
+  "sharedSidebarProjectGroupingMode",
   "agentBrief",
   "autoResumeLimitedThreads",
   "snoozeLimitedThreads",
@@ -43,7 +44,11 @@ export type SharedServerSettingKey = (typeof SHARED_SERVER_SETTING_KEYS)[number]
 /** Capabilities that decide which shared keys an environment can store. */
 export type SharedSettingsCapabilities = Pick<
   ExecutionEnvironmentCapabilities,
-  "threadRestartContinuation" | "sidebarTextSize" | "sidebarThreadOrder" | "agentBrief"
+  | "threadRestartContinuation"
+  | "sidebarTextSize"
+  | "sidebarThreadOrder"
+  | "sidebarProjectGroupingMode"
+  | "agentBrief"
 >;
 
 /**
@@ -56,6 +61,7 @@ export const CAPABILITY_GATED_SHARED_KEYS = {
   sidebarThreadSortRecent: "sidebarThreadOrder",
   sidebarHideAutomation: "sidebarThreadOrder",
   sharedSidebarProjectSortOrder: "sidebarThreadOrder",
+  sharedSidebarProjectGroupingMode: "sidebarProjectGroupingMode",
   agentBrief: "agentBrief",
 } as const satisfies Partial<Record<SharedServerSettingKey, keyof SharedSettingsCapabilities>>;
 

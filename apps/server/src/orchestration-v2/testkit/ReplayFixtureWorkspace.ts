@@ -41,15 +41,13 @@ function runGit(
 /** Workspace-relative path to file contents, committed with the initial README. */
 export type ReplayWorkspaceFiles = Readonly<Record<string, string>>;
 
-const makeCheckpointWorkspaceEffect = Effect.fn("makeCheckpointWorkspace")(function* (
+const initCheckpointWorkspaceEffect = Effect.fn("initCheckpointWorkspace")(function* (
+  cwd: string,
   fixtureName: string,
   files: ReplayWorkspaceFiles = {},
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const cwd = yield* fs.makeTempDirectory({
-    prefix: `t3-orchestrator-v2-${fixtureName}-`,
-  });
   yield* runGit(cwd, ["init"]);
   yield* runGit(cwd, ["config", "user.name", "T3 Code Test"]);
   yield* runGit(cwd, ["config", "user.email", "t3code-test@example.com"]);
@@ -64,23 +62,28 @@ const makeCheckpointWorkspaceEffect = Effect.fn("makeCheckpointWorkspace")(funct
   return cwd;
 });
 
-const removeCheckpointWorkspaceEffect = Effect.fn("removeCheckpointWorkspace")(function* (
-  cwd: string,
-) {
-  const fs = yield* FileSystem.FileSystem;
-  yield* fs.remove(cwd, { recursive: true });
-});
-
 export const checkpointWorkspace = (fixtureName: string, files?: ReplayWorkspaceFiles) =>
-  Effect.acquireRelease(makeCheckpointWorkspaceEffect(fixtureName, files), (cwd) =>
-    removeCheckpointWorkspaceEffect(cwd).pipe(Effect.orDie),
-  ).pipe(Effect.provide(NodeServices.layer));
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const cwd = yield* fs.makeTempDirectoryScoped({
+      prefix: `t3-orchestrator-v2-${fixtureName}-`,
+    });
+    return yield* initCheckpointWorkspaceEffect(cwd, fixtureName, files);
+  }).pipe(Effect.provide(NodeServices.layer));
 
 export async function makeCheckpointWorkspace(
   fixtureName: string,
   files?: ReplayWorkspaceFiles,
 ): Promise<string> {
   return await Effect.runPromise(
-    makeCheckpointWorkspaceEffect(fixtureName, files).pipe(Effect.provide(NodeServices.layer)),
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const cwd = yield* fs.makeTempDirectory({
+        prefix: `t3-orchestrator-v2-${fixtureName}-`,
+      });
+      return yield* initCheckpointWorkspaceEffect(cwd, fixtureName, files).pipe(
+        Effect.onError(() => fs.remove(cwd, { recursive: true, force: true }).pipe(Effect.ignore)),
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 }

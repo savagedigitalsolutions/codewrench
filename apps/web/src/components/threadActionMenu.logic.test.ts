@@ -205,3 +205,41 @@ it("offers Mark Read for unread errors and completed results", () => {
   expect(ids({ ...baseState, reviewState: "unread" })).toContain("mark-read");
   expect(ids({ ...baseState, reviewState: "unread" })).not.toContain("mark-unread");
 });
+
+it("offers Move to project submenu only when multiple projects exist, with current project checked", () => {
+  expect(ids(baseState)).not.toContain("move-to-project");
+  expect(
+    ids({
+      ...baseState,
+      moveToProject: [{ projectId: "p1", label: "Only Project", isCurrent: true }],
+    }),
+  ).not.toContain("move-to-project");
+
+  const item = buildThreadActionMenuItems({
+    ...baseState,
+    moveToProject: [
+      { projectId: "p1", label: "Acme Ops & Marketing", isCurrent: false },
+      { projectId: "p2", label: "No project", isCurrent: true },
+    ],
+  }).find((candidate) => candidate.id === "move-to-project");
+
+  expect(item).toMatchObject({
+    id: "move-to-project",
+    label: "Move to project",
+    icon: "folder",
+    children: [
+      {
+        id: "move-to-project:p1",
+        label: "Acme Ops & Marketing",
+        checked: false,
+        disabled: false,
+      },
+      {
+        id: "move-to-project:p2",
+        label: "No project",
+        checked: true,
+        disabled: true,
+      },
+    ],
+  });
+});

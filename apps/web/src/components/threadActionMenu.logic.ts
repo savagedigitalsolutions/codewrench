@@ -12,6 +12,8 @@ export type ThreadActionMenuId =
   | "new-thread-on-branch"
   | "continue-on"
   | "session-summary"
+  | "move-to-project"
+  | `move-to-project:${string}`
   | "filter-by-project"
   | "project-settings"
   | "pin"
@@ -52,6 +54,12 @@ export interface ThreadActionMenuState {
     /** True when the list is already scoped to this thread's project. */
     readonly isActive: boolean;
   } | null;
+  /** Candidate projects in the thread's environment for moving the thread. */
+  readonly moveToProject?: ReadonlyArray<{
+    readonly projectId: string;
+    readonly label: string;
+    readonly isCurrent: boolean;
+  }> | null;
   readonly isPinned: boolean;
   /** Sidebar rows that can be placed by hand: which moves are possible right now. */
   readonly move?: { readonly up: boolean; readonly down: boolean; readonly top: boolean } | null;
@@ -190,6 +198,21 @@ export function buildThreadActionMenuItems(
       : state.reviewState === "unread"
         ? { id: "mark-read", label: "Mark read", icon: "mail-open" }
         : { id: "mark-unread", label: "Mark unread", icon: "mail-open" },
+    ...(state.moveToProject && state.moveToProject.length > 1
+      ? [
+          {
+            id: "move-to-project" as const,
+            label: "Move to project",
+            icon: "folder",
+            children: state.moveToProject.map((target) => ({
+              id: `move-to-project:${target.projectId}` as const,
+              label: target.label,
+              checked: target.isCurrent,
+              disabled: target.isCurrent,
+            })),
+          },
+        ]
+      : []),
     ...(state.projectFilter
       ? [
           {

@@ -7,6 +7,7 @@ import type * as NodeStream from "node:stream";
 
 import { createActions, type Runner } from "./actions.ts";
 import { createCdpMux } from "./cdpMux.ts";
+import { createClipboard, createSpawnClipboardWriter } from "./clipboard.ts";
 import { createComputerServer } from "./server.ts";
 import { supervise } from "./supervisor.ts";
 
@@ -140,12 +141,18 @@ const actions = createActions({
   settleMs: Number(env.COMPUTERD_SETTLE_MS ?? 500),
 });
 
+const clipboard = createClipboard({
+  runner,
+  writer: createSpawnClipboardWriter(childEnv),
+});
+
 const supervised = { xvnc, openbox, chromium };
 const server = createComputerServer({
   socketPath,
   home,
   display,
   actions,
+  clipboard,
   cdp,
   connectVnc: () => NodeNet.connect(vncSocket),
   health: () => {

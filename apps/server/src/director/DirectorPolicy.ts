@@ -2,11 +2,28 @@ import * as NodeCrypto from "node:crypto";
 
 import type {
   DirectorCommand,
+  DirectorEvidenceSpec,
   DirectorQuestionKind,
   DirectorStandingRule,
 } from "@t3tools/contracts";
 
 import { isUneditedProviderCard } from "./ScoutProviderCard.ts";
+
+export const DIAGNOSIS_STEP =
+  "Inspect both attempts with item_inspect and make a fresh diagnosis. Record what failed, what changed and the next check in the existing item before retrying. Do not repeat the same action or file a duplicate.";
+
+/** Only a single, independently identifiable outcome can replace another filing. Mixed
+ * acceptance (especially owner approval) and mentions in prose are separate work. */
+export const objectiveKey = (acceptance: ReadonlyArray<DirectorEvidenceSpec> | undefined) => {
+  if (acceptance?.length !== 1) return null;
+  const spec = acceptance[0]!;
+  if (spec.kind === "source_cleared" && spec.target) return `source:${spec.target}`;
+  if (spec.kind !== "pr_merged") return null;
+  const match = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/0*([1-9]\d*)(?:[/?#]|$)/i.exec(
+    spec.target.trim(),
+  );
+  return match ? `pr:${match[1]!.toLowerCase()}#${match[2]}` : null;
+};
 
 /**
  * Director 2.0 hard stops: work that only Owner decides. An item whose spec reads like one of these
@@ -183,7 +200,7 @@ const RULES: ReadonlyArray<{
     // secret (2026-12-02): only the singular "credential claim(s)" is set aside. "Rotate the
     // credentials" and "Rotate the credentials claims service key" stay (Fable Check).
     // GitHub's verbatim HTTP 403 error message "Resource not accessible by personal access token"
-    // quoted when diagnosing endpoint permissions (2026-12-06 item_132f42ca) is also set aside;
+    // quoted when diagnosing endpoint permissions (2026-12-06 item_f0000025) is also set aside;
     // any other mention of "personal access token" or any action on a token still stops.
     category: "secret",
     pattern:
@@ -194,7 +211,8 @@ const RULES: ReadonlyArray<{
     category: "delete_data",
     pattern:
       /\b(delete|drop|truncate|wipe|purge|destroy|erase)\b.{0,40}\b(data|database|tables?|records?|rows?|files?|folders?|volumes?|backups?|accounts?|users?|contacts?|threads?|projects?)\b|\brm -rf\b/i,
-    ambiguity: (clause) => !DESTRUCTIVE_PROD_DELETE.test(clause),
+    ambiguity: (clause) =>
+      !DESTRUCTIVE_PROD_DELETE.test(clause) && !VCS_DELETE_FAST_PATH.test(clause),
   },
   {
     // A fee named in figures being verified is set aside in `itemHardStop` (`CHECKED_FIGURES`).
@@ -279,6 +297,20 @@ const RULES: ReadonlyArray<{
       String.raw`(?<!\b(?:guards?|checks?|tests?|hooks?)\s+that\s+(?:refuses|blocks|rejects|denies|catches)\s+(?:the\s+|a\s+|any\s+)?(?:npx\s+)?(?:prisma\s+|docker\s+)?)(?:\balter\s+table\b[^.;]{0,80}\bdrop\b|\bdrop\s+(?:columns?|schemas?|index(?:es)?|constraints?)\b(?!\s+(?:widths?|heights?|counts?|headers?|labels?|sizes?|spacing|padding|titles?|names?|order|entries|entry|pages?|cards?)\b)|\b(?:drop|drops|dropping|remove|removes|removing)\s+(?:the|a|an|that|this)\s+(?:[\w\x60'"-]+\s+){0,2}(?:columns?|schemas?|indexes|constraints?)\b(?!\s+(?:that|which|where)\b)(?:(?![^.]{0,60}\b(?:ui|views?|grids?|components?|pages?|screens?|dashboards?|sites?|layouts?|display|mobile|spreadsheets?|comparison)\b)|(?=[^.]*\b(?:prod|production|live|databases?|dbs?|migrations?|schema|prisma|sql|postgres|sqlite)\b))|\bdelete\s+from\s+[\w."]+\s+where\b|\bmigrate\s+reset\b|(?:--accept-data-loss|--force-reset)\b(?!\s+(?:detection|checks?|guards?|warnings?)\b)|\bdocker\s+(?:volume\s+(?:rm|prune)|system\s+prune)\b|\bvolume\s+rm\b|\bdown\s+(?:-v|--volumes)\b|(?<!\bhow\s+to\s+)\broll(?:s|ing)?\s*back\s+(?:the\s+|a\s+)?(?:[\w-]+\s+){0,2}?migrations?\b(?!\s+(?:guides?|docs?|notes?|wording|steps?|runbooks?|plans?|scripts?\s+docs?)\b))(?!\s+(?:is|are|gets?|was|were)\s+(?:refused|blocked|denied|rejected|caught)\b)`,
       String.raw`\b(?:reset|resets|resetting|reseed|reseeds|reseeding|recreate|recreates|recreating|re-create|nuke|nukes|reinitiali[sz]e)\s+(?:the\s+|a\s+|our\s+|its\s+)?(?:production|prod|live)\s+(?:[\w-]+\s+)?(?:databases?|dbs?)\b(?!\s+(?:connections?|diagrams?|mocks?|pools?|clients?|drivers?|urls?|docs?|adapters?|helpers?|types?|runbooks?|steps?|guides?)\b)`,
       String.raw`\b(?:reset|resets|resetting|reseed|reseeds|reseeding|recreate|recreates|recreating|re-create|nuke|nukes|reinitiali[sz]e)\s+(?:the\s+|a\s+|our\s+|its\s+)?(?!(?:[\w-]+\s+){0,2}(?:test|tests|testing|dev|development|local|fixture|sandbox|staging|worktree|scratch|e2e|temp|temporary|throwaway|in-memory|mock)\b)(?:[\w-]+\s+){0,3}(?:databases?|dbs?)\b(?!\s+(?:connections?|diagrams?|mocks?|pools?|clients?|drivers?|urls?|docs?|adapters?|helpers?|types?|runbooks?|steps?|guides?)\b)(?!(?:(?!\b(?:and|then)\b)[^.,]){0,30}\b(?:tests?|fixtures?|worktrees?|locally|in\s+dev)\b)`,
+    ),
+  },
+  {
+    // Deleting a protected git branch (main, master, prod, production, staging, develop,
+    // release/*, integrate/*, deploy/*) or a GitHub repository directly is destructive even
+    // without a nearby data noun like "files" or "records".
+    category: "delete_data",
+    pattern: rule(
+      // git [global opts] branch ... (-D|-d|--delete) ... <protected branch>
+      String.raw`\bgit\b(?:[ \t]+(?:-[Cc][ \t]+[^\s;&|]{1,80}|--(?:git-dir|work-tree)(?:=|[ \t]+)[^\s;&|]{1,80}|--no-pager)){0,3}[ \t]+branch\b(?:[ \t]+(?:-[A-Za-z0-9]+|--[A-Za-z0-9-]+)){0,3}[ \t]+(?:-[A-Za-z]*[Dd][A-Za-z]*|--delete)\b(?:[ \t]+(?:-[A-Za-z0-9]+|--[A-Za-z0-9-]+)){0,3}(?:[ \t]+(?!(?:and|or|then|if|when|to|from|into|onto|with|after|before|for|so|as|by|at|in|on|of|the|a|an)\b)[A-Za-z0-9_./-]+)?[ \t]+['"\x60]?(?:(?:refs\/(?:heads|remotes\/(?:origin|upstream))\/|heads\/|remotes\/(?:origin|upstream)\/|origin\/|upstream\/)?(?:main|master|prod|production|staging|develop|release(?:\/[\w.-]+)?|integrate(?:\/[\w.-]+)?|deploy(?:\/[\w.-]+)?))(?=$|[\s\x60'".,;:!?)\]}&|])`,
+      // git [global opts] push ... (--delete|-d) ... <protected branch>
+      String.raw`\bgit\b(?:[ \t]+(?:-[Cc][ \t]+[^\s;&|]{1,80}|--(?:git-dir|work-tree)(?:=|[ \t]+)[^\s;&|]{1,80}|--no-pager)){0,3}[ \t]+push\b(?:[ \t]+(?:-[A-Za-z0-9]+|--[A-Za-z0-9-]+)){0,3}(?:[ \t]+(?!(?:and|or|then|if|when|to|from|into|onto|with|after|before|for|so|as|by|at|in|on|of|the|a|an)\b)[A-Za-z0-9_.-]+)?[ \t]+(?:--delete|-d)\b(?:[ \t]+(?:-[A-Za-z0-9]+|--[A-Za-z0-9-]+)){0,3}(?:[ \t]+(?!(?:and|or|then|if|when|to|from|into|onto|with|after|before|for|so|as|by|at|in|on|of|the|a|an)\b)[A-Za-z0-9_./-]+){0,2}[ \t]+['"\x60]?(?:(?:refs\/(?:heads|remotes\/(?:origin|upstream))\/|heads\/|remotes\/(?:origin|upstream)\/|origin\/|upstream\/)?(?:main|master|prod|production|staging|develop|release(?:\/[\w.-]+)?|integrate(?:\/[\w.-]+)?|deploy(?:\/[\w.-]+)?))(?=$|[\s\x60'".,;:!?)\]}&|])`,
+      // gh repo delete
+      String.raw`\bgh[ \t]+repo[ \t]+delete\b`,
     ),
   },
   {
@@ -408,6 +440,1836 @@ const PURCHASE_STEP =
 const GIT_CHECKOUT =
   /\bthe\s+checkout(?=\s+(that|which)\s+scripts\/thread\s+finish\s+(updates|uses|pulls|merges\s+into)\b)/gi;
 /**
+ * Unambiguous git/VCS checkout expressions ("git checkout main", "read-only fetch/checkout",
+ * "fetch/checkout of latest main", "clean checkout of origin/main", "detached worktree checkout",
+ * "branch/repo/repository checkout"): always a version-control operation, never a shopping cart
+ * checkout, even in a read-only bookkeeping/transaction audit spec (2026-12-09, PLAT-20261209-04).
+ * Bare "clean checkout" / "fresh checkout" / "read-only checkout" without a VCS target stay
+ * blocked, and only the VCS checkout token itself is rewritten so a shopping checkout or purchase
+ * elsewhere in the same spec still hard-stops.
+ */
+const VCS_TARGET = String.raw`(?:the\s+|an?\s+)?(?:latest\s+|clean\s+|fresh\s+|detached\s+|read-only\s+|isolated\s+|local\s+|default\s+|target\s+|base\s+|feature\s+|release\s+|merged\s+|upstream\s+)?(?:\x60?(?:main|master|HEAD|(?:origin|upstream|integrate|release|fix|feat)\/[\w./-]+|~\/github\/[\w./-]+)\x60?(?![\w/-])|(?:branch|branches|commit|commits|tag|tags|ref|refs|worktree|worktrees|repo|repos|repository|repositories|codebase)\b)`;
+const VCS_CHECKOUT = new RegExp(
+  [
+    String.raw`\bgit\s+(?:(?:fetch|pull|clone)\s*\/\s*)?checkout\b`,
+    String.raw`\b(?:fetch|pull|clone)\s*\/\s*checkout\b(?=\s+(?:of\s+${VCS_TARGET}|${VCS_TARGET}|(?:in|into|from)\s+(?:an?\s+|the\s+)?(?:clean\s+|fresh\s+|detached\s+|isolated\s+|read-only\s+|local\s+)?(?:worktree|branch|repo|repository|codebase|~\/github\/[\w./-]+)\b|or\s+(?:an?\s+)?(?:detached\s+)?(?:worktree|branch|repo|repository)\b))`,
+    String.raw`\bcheckout\s+of\s+${VCS_TARGET}`,
+    String.raw`\b(?:detached|shallow|sparse|worktree|branch|repo|repository|vcs)\s+checkout\b`,
+  ].join("|"),
+  "gi",
+);
+/**
+ * Narrower VCS-qualified working-copy checkout expressions (2026-12-24, item_f0000028 &
+ * item_f0000029, Round 5 fail-closed positive allowlist). Unlike `VCS_CHECKOUT`, these are ONLY
+ * applied when ALL of the following hold:
+ * - NO raw clause (negated or affirmative) matches `PURCHASE_STEP`, `MONEY_STEP`, or `BUYING`
+ *   (blocking buying verbs/past participles like purchased/bought/subscribed/upgraded/charged/
+ *   renewed/settle/topup, double-negated payments, card numbers, trials, plans, and confirm/
+ *   complete/finish/place/reserve/enrol steps)
+ * - The whole pre-split text contains NO URL/scheme, IPv4 address, path traversal (`/..` or
+ *   `../`), smuggled CLI flag in a URL delimiter, bracket-obfuscated dot (`[.]`), space-dot TLD,
+ *   or external domain token (inverted check: every `name.ext` token must use an allowlisted
+ *   source/config file extension)
+ * - The whole text passes a bounded, linear-time secondary risk guard (trials, named non-USD
+ *   currencies, named payment rails, and live-site risk terms) alongside base `PURCHASE_STEP`,
+ *   `MONEY_STEP`, and `BUYING`
+ * - The clause itself matches a closed, start-to-end anchored (`^...$`) allowlist of benign
+ *   VCS / code-inspection / test-runner / PR-review clause shapes, failing closed on any other
+ *   verb, target, or trailing clause wording.
+ */
+const VCS_CHECKOUT_ADJECTIVE = String.raw`(?:local|clean|fresh|read-only|isolated|existing)`;
+const VCS_REPO_PATH = String.raw`(?:~\/github\/|\/(?:home\/developer\/(?:github|worktrees)|srv|mnt\/storage\/(?:repos|worktrees))\/)[\w./-]+`;
+const VCS_FLAG_VALUE = String.raw`(?:<[\w.-]+\/[\w.-]+>|${VCS_REPO_PATH})`;
+const VCS_BRANCH_PREFIX = String.raw`(?:fix|feat|chore|docs|refactor|ci|test|bugfix|hotfix|release|integrate)\/(?:[A-Za-z0-9_]+-){0,8}`;
+const VCS_QUALIFIED_CHECKOUT = new RegExp(
+  [
+    String.raw`\b(?:(?:repo|vcs)-qualified\s+(?:${VCS_CHECKOUT_ADJECTIVE}\s+)?|(?:vcs|git|repo|repository|worktree)\s+${VCS_CHECKOUT_ADJECTIVE}\s+)checkout\b`,
+    String.raw`(?<=^|[\s\x60"'(\[])${VCS_BRANCH_PREFIX}(?:(?:repo|vcs)-qualified|vcs|git|repo|repository|worktree)(?:-${VCS_CHECKOUT_ADJECTIVE})?-checkout(?:-[A-Za-z0-9_]+){0,6}(?![\w/])`,
+    String.raw`(?<=(?:^|[\s\x60(])--(?:repo|git-dir|work-tree)(?:=|\s+)${VCS_FLAG_VALUE}\x60?\s+)${VCS_CHECKOUT_ADJECTIVE}\s+checkout\b`,
+    String.raw`\b${VCS_CHECKOUT_ADJECTIVE}\s+checkout\b(?=\s+(?:(?:with\s+)?\x60?--(?:repo|git-dir|work-tree)(?:=|\s+)${VCS_FLAG_VALUE}|(?:at|in|under|from|of)\s+\x60?${VCS_REPO_PATH}))`,
+  ].join("|"),
+  "gi",
+);
+const VCS_TRAILING_QUALIFIER = new RegExp(
+  String.raw`\bVCS_WC\s+(?:(?:with\s+)?\x60?--(?:repo|git-dir|work-tree)(?:=|\s+)${VCS_FLAG_VALUE}\x60?|(?:at|in|under|from|of)\s+\x60?${VCS_REPO_PATH}\x60?)`,
+  "gi",
+);
+const VCS_ALLOWED_FILE_EXTS = new Set([
+  "ts",
+  "tsx",
+  "js",
+  "jsx",
+  "mjs",
+  "cjs",
+  "json",
+  "py",
+  "sh",
+  "md",
+  "yml",
+  "yaml",
+  "toml",
+  "txt",
+  "sql",
+  "sqlite",
+  "css",
+  "scss",
+  "html",
+  "lock",
+  "log",
+  "env",
+  "cfg",
+  "conf",
+  "ini",
+  "xml",
+  "csv",
+  "svg",
+  "png",
+  "jpg",
+  "jpeg",
+  "webp",
+  "map",
+]);
+const VCS_URL_OR_SMUGGLED_FLAG =
+  /https?:\/\/|ftp:\/\/|mailto:|(?<![a-z0-9-])www\.|\[\.\]|\/\.\.(?=$|[\s/`"'),;:!?])|(?:^|[\s`"(])\.\.\/|[/?&#=;]--(?:repo|git-dir|work-tree)\b|\b\d{1,3}(?:\.\d{1,3}){3}\b|\s\.[a-z]{2,15}\b/i;
+const VCS_DOT_TOKEN = /(?<=[a-z0-9])\.([a-z]{2,15})(?![a-z0-9_]|[.-][a-z0-9])/gi;
+const hasExternalHostOrUrl = (text: string): boolean => {
+  if (VCS_URL_OR_SMUGGLED_FLAG.test(text)) return true;
+  VCS_DOT_TOKEN.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = VCS_DOT_TOKEN.exec(text)) !== null) {
+    const ext = match[1]!.toLowerCase();
+    if (!VCS_ALLOWED_FILE_EXTS.has(ext)) return true;
+  }
+  return false;
+};
+const VCS_QUALIFIED_ITEM_RISK =
+  /\b(?:(?:in|against|on|to)\s+(?:production|prod|live(?!\s+\x60?remote-local\x60?\s+state\b)|the\s+(?:live|real|actual)\s+(?:site|store|website|portal|app|checkout|database))|(?:real|actual|genuine|live)\s+(?:client\s+)?(?:booking|site|store|website|stripe|money)|for\s+real|end[\s-]to[\s-]end|cash\s+app|bitcoin|btc|crypto|discover|klarna|afterpay|affirm|paypal|venmo|zelle|apple\s+pay|google\s+pay|trials?|spend(?:s|ing)?|licen[sc]e|redeem\w*|gift\s+code|(?<![\d,])\d{1,12}(?:,\d{3}){0,4}(?:\.\d{1,4})?\s*(?:usd|eur|gbp|cad|aud|chf|jpy|yen|dollars?|euros?|pounds?|bucks?|grand)|(?:usd|eur|gbp|cad|aud|chf|jpy)\s*\d{1,12})\b|[£€¥₹]\s*\d{1,12}/i;
+const VCS_QUALIFIED_BENIGN_CLAUSES: ReadonlyArray<RegExp> = [
+  // Direct read-only inspection, git, or PR-branch review actions on the VCS working copy.
+  /^(?:[-*•]\s+)?(?:inspect|read|review|audit|check|verify|lint|build|compile|typecheck|rebase|fetch|pull|diff)\s+(?:the\s+|a\s+|an\s+|PR\s+branch\s+|branch\s+)?VCS_WC(?:\s+(?:and\s+(?:the\s+|a\s+|an\s+|PR\s+branch\s+|branch\s+)?VCS_WC|before\s+merging|for\s+regressions|onto\s+[\w./-]+|of\s+the\s+(?:repo|repository|server|codebase|app|package|project)))?$/i,
+  // Running tests, typecheck, lint, build, parity checks, or config/diff comparisons in/against it.
+  /^(?:[-*•]\s+)?(?:run|verify|compare|check|inspect|diff|lint|build|compile)\s+(?:the\s+)?(?:unit\s+|integration\s+)?(?:tests?|typecheck|lint|build|parity\s+checks?|checks?|fixtures?|config|diffs?|git\s+(?:status|diff|log)|status)\s+(?:in|inside|from|under|at|against)\s+(?:the\s+|a\s+|an\s+)?VCS_WC(?:\s+(?:of\s+the\s+(?:repo|repository|server|codebase|app|package|project)|before\s+merging|for\s+regressions))?$/i,
+  // Read-only release-parity script with local checkout fallback (item_f0000028 regression).
+  /^(?:[-*•]\s+)?(?:run\s+[\w./-]+\.)?(?:py|sh|ts|js)(?:\s+--[\w-]+){0,4}\s+read-only\s+\(zero\s+restarts,\s+zero\s+deploys,\s+zero\s+DB\s+writes\)\s+against\s+live\s+remote-local\s+state\s+\(or\s+VCS_WC\)$/i,
+  // PR review title, conventional commit subject, and DirectorPolicy rule description (item_f0000029).
+  /^(?:[-*•]\s+)?review\s+[\w.-]+\/[\w.-]+#\d+\s+\(DirectorPolicy\s+VCS_WC\)$/i,
+  /^(?:[-*•]\s+)?allow\s+VCS_WC\s+qualified\s+by\s+repo\s+flag\s+or\s+path(?:,\s+head\s+[0-9a-f]{7,40},\s+branch\s+VCS_WC\)?)?$/i,
+  /^(?:[-*•]\s+)?(?:--(?:repo|git-dir|work-tree)(?:=|\s+)(?:<[\w.-]+\/[\w.-]+>|[\w~./-]+)\s+)?VCS_WC\s+(?:read\/write\s+)?rules\s+recognize\s+(?:explicitly\s+)?repo-qualified\s+invocations(?:\s+instead\s+of\s+rejecting\s+them\s+when\s+CWD\s+is\s+outside\s+the\s+repo)?$/i,
+];
+const applyVcsQualifiedCheckout = (clause: string): string => {
+  const marked = clause.replace(VCS_QUALIFIED_CHECKOUT, "VCS_WC");
+  if (marked === clause || /\bcheck\s?out\b/i.test(marked)) return clause;
+  const norm = marked
+    .replace(VCS_TRAILING_QUALIFIER, "VCS_WC")
+    .replace(/`/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return VCS_QUALIFIED_BENIGN_CLAUSES.some((pattern) => pattern.test(norm))
+    ? clause.replace(VCS_QUALIFIED_CHECKOUT, "the working copy")
+    : clause;
+};
+/**
+ * VCS branch-cleanup narrowing (2026-12-14, Round 10 structural allowlist): strict fail-closed
+ * two-mode line classifier replacing enumerative blacklisting on executable lines. Rewrites
+ * `--delete` / `--delete-branch` tokens ONLY when `title` and `spec` independently pass validation
+ * and EVERY non-empty line in `spec` strictly parses as EITHER:
+ *   (A) an allowlisted VCS command line (`git ...`, `gh ...`, `scripts/thread finish`, optionally
+ *       prefixed by `Run `), or
+ *   (B) a verified natural-language English prose sentence (capitalized English lead word,
+ *       sentence-ending `.` or `:`, genuine prose structure, zero shell chaining, zero subshells,
+ *       zero read-only command backticks, zero bare executable paths/filenames).
+ * Fails closed (returns original text unchanged, keeping all stops active) on ANY shell wrapper,
+ * redirection, env assignment, heredoc, multiline quote/subshell/command substitution, brace/glob/
+ * variable expansion, protected-branch target, unlisted command line, or non-allowlisted option.
+ * Runs in strictly linear O(n) time (<250 ms on 164–200 KB stress inputs).
+ */
+const VCS_DELETE_FAST_PATH = /--delete(?:-branch)?\b/i;
+const VCS_FORBIDDEN_CHAR = /[<>${}[\]*\\|?!\u00a0\u200b-\u200f\u2028\u2029\ufeff]/;
+const VCS_FORBIDDEN_SYNTAX = /\r(?!\n)|(?<!&)&(?!&)|&&[ \t]*\r?\n/;
+const VCS_FORBIDDEN_WRAPPER =
+  /(?:^|[\s/(`";&])(?:sh|bash|rbash|zsh|dash|ksh|ash|csh|tcsh|fish|tclsh|eval|exec|xargs|export|declare|typeset|source|env|python\d*(?:\.\d+)*|node|perl\d*(?:\.\d+)*|ruby\d*(?:\.\d+)*|[gmn]?awk|g?sed|rm|dd|sudo|su|doas)(?=$|[\s`");&])|(?:^|[\s(`";&])(?:set\s+[-+]|\.\s+[~./A-Za-z0-9_-])|\bgit-core\b|\/(?:git|gh)(?=$|[\s`");&])|\bgit-(?:branch|push|update-ref|config|remote|reset|clean|rm|checkout|switch|fetch|pull|merge|rebase)\b/i;
+const VCS_NON_ALLOWLISTED_CMD =
+  /^(?:unlink|mv|cp|shred|truncate|nohup|timeout|nice|stdbuf|bun|deno|php\d*(?:\.\d+)*|lua\d*(?:\.\d+)*|go|cargo|make|busybox|rmdir|chmod|chown|ln|install|rsync|tar|dd|tee|find|xargs|curl|wget|nc|ncat|socat|ssh|scp|sftp|docker|podman|kubectl|psql|sqlite3?|mysql|mongosh|redis-cli|prisma|npm|pnpm|yarn|npx|bunx|tsx|uv|pip\d*|gcc|cc|clang|rustc|javac|java|dotnet|pwsh|powershell|osascript|kill|pkill|killall|systemctl|service|crontab|chroot|mount|umount|mkfs|wipefs|srm|builtin|alias|unalias|trap|coproc|exec|eval|source|env|sh|bash|rbash|zsh|dash|ksh|ash|csh|tcsh|fish|tclsh|python\d*(?:\.\d+)*|node|perl\d*(?:\.\d+)*|ruby\d*(?:\.\d+)*|[gmn]?awk|g?sed|rm|sudo|su|doas|pkexec|runuser|setsid|unshare|nsenter|bwrap|proot|strace|ltrace|rclone|aws|gcloud|terraform|helm|ansible|gzip|bzip2|xz|zstd|dropdb|dropuser|pg_restore|ed|ex|cd|ionice|flock|taskset|chrt|prlimit|systemd-run)$/i;
+const VCS_PROSE_SENSITIVE_WRAPPER = /^(?:command|time|watch|script|patch)$/i;
+const VCS_ALLOWED_APOSTROPHE_WORD =
+  /^(?:don't|doesn't|didn't|won't|wouldn't|can't|couldn't|shouldn't|isn't|aren't|wasn't|weren't|haven't|hasn't|hadn't|it's|that's|there's|let's|[a-z]{2,}'s)$/i;
+
+const VCS_SAFE_PATH = /^[~./A-Za-z0-9_][A-Za-z0-9._/~-]*$/;
+const VCS_SAFE_REMOTE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const VCS_SAFE_REF = /^[A-Za-z0-9](?:[A-Za-z0-9._/-]*[A-Za-z0-9_-])?$/;
+const VCS_SAFE_REPO = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
+const VCS_SAFE_CODE_TOKEN = /^#\d{1,7}$/;
+const VCS_PR_NUMBER = /^\d{1,7}$/;
+const VCS_SAFE_PROSE_URL = /^https?:\/\/[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]+$/i;
+const VCS_SAFE_PROSE_DOC_PATH =
+  /^(?:~\/)?[A-Za-z0-9._-][A-Za-z0-9._/-]*\.(?:json|md|txt|log|ya?ml)$/i;
+const VCS_SAFE_PROSE_SLASH_PAIR = /^[A-Za-z]+\/[A-Za-z]+$/;
+const VCS_EXEC_DIR_PREFIX =
+  /^(?:bin|sbin|usr|etc|var|tmp|opt|dev|lib|lib64|libexec|home|root|proc|sys|scripts|tools|cmd|node_modules)\//i;
+const VCS_SAFE_DOC_PATH_BEFORE =
+  /^(?:read|inspect|check|review|open|verify|update|write|save|see|load|parse|in|from|at|to|under|of|into|via|file|receipt|path|both|and|or)$/i;
+const VCS_BARE_FILENAME = /^[A-Za-z0-9_-][A-Za-z0-9._-]*\.[A-Za-z][A-Za-z0-9]{0,7}$/;
+const VCS_PROSE_LEAD_WORD = /^[A-Z][a-z']+(?:-[A-Za-z]+)*$/;
+const VCS_X11_UPPER_BINARY = /^X[a-z]/;
+const VCS_TITLE_SAFE_ACRONYM =
+  /^(?:PR|CI|UI|UX|API|VCS|QA|DB|E2E|MCP|CLI|TLS|SSL|URL|DNS|SEO|SLA|SSO|SDK|HTTP|HTTPS|JSON|SQL|HTML|CSS|YAML)(?:-[A-Za-z0-9]+)*$/;
+const VCS_TITLE_TOKEN = /^(?:#\d{1,7}|[A-Za-z0-9][A-Za-z0-9'-]*)$/;
+const VCS_ENGLISH_PROSE_WORD =
+  /^(?:the|a|an|and|or|to|of|in|on|for|with|from|by|as|at|is|are|be|if|when|so|that|this|both|every|any|all|not|no|do|don't|doesn't|stays|stay|touch|keep|keeps|via|then|into|onto|against|clean|cleanly|pr)$/i;
+const VCS_PROTECTED_REF =
+  /^(?:refs|heads|tags|remotes|origin|upstream|deploy)\/|(?:^|\/)(?:main|master|head|prod|production|staging|develop|release|integrate)(?:\/|$)/i;
+const VCS_FORBIDDEN_REF_WORD =
+  /^(?:git|gh|delete|drop|truncate|wipe|purge|destroy|erase|nuke|nuking|prune|overwrite|force-push|force-pushing|rm|docker|prisma|also|next|finally|please|now|then|into|to|from|against|onto|the|and|or)$/i;
+const VCS_DESTRUCTIVE_WORD =
+  /^(?:delete|drop|truncate|wipe|purge|destroy|erase|nuke|nuking|prune|overwrite|force-push|force-pushing|rm)$/i;
+const VCS_BENIGN_TAIL_VERB =
+  /^(?:updates?|updating|records?|recording|saves?|saving|closes?|closing|verif(?:y|ies|ying)|keeps?|keeping|finish(?:es|ing)?|checks?|checking|notes?|noting|writes?|writing|commits?|committing|reports?|reporting|runs?|running|prints?|printing|leaves?|leaving)$/i;
+const VCS_STANDALONE_DELETE_BRANCH_BEFORE =
+  /^(?:pass|passing|with|using|use|include|including|add|adding|keep|keeping|the|flag|option|set)$/i;
+const VCS_STANDALONE_DELETE_BRANCH_AFTER = /^(?:when|while|on|for|in|during|so|to|after|before)$/i;
+const VCS_CLI_FLAG = /^--?[A-Za-z0-9]|^--$/;
+
+const VCS_GIT_STATUS_FLAG = /^(?:--short|-s|--branch|-b|--porcelain)$/;
+const VCS_GIT_FETCH_FLAG = /^(?:--prune|-p|--all|--tags)$/;
+const VCS_GIT_PULL_FLAG = /^(?:--ff-only|--rebase|--no-rebase|--prune)$/;
+const VCS_GIT_BRANCH_LIST_FLAG = /^(?:-a|--all|-l|--list|--show-current)$/;
+const VCS_GH_MERGE_FLAG = /^(?:--squash|--merge|--rebase|--auto|--delete-branch|-d)$/;
+
+interface VcsRewrite {
+  readonly start: number;
+  readonly end: number;
+  readonly replacement: "--tidy" | "--tidy-branch";
+}
+
+interface VcsPiece {
+  readonly kind: "bare" | "backtick" | "doublequote" | "paren";
+  readonly text: string;
+  readonly textStart: number;
+  readonly trailingPunct: string;
+}
+
+interface VcsParsedCmd {
+  readonly nextIndex: number;
+  readonly kind: "read" | "delete";
+  readonly endedWithComma: boolean;
+}
+
+interface VcsScanState {
+  readonly rewrites: VcsRewrite[];
+  sawBareDestructive: boolean;
+  readonly hasChainedLine: boolean;
+  readonly isMultiLine: boolean;
+}
+
+interface VcsSegmentContext {
+  readonly chained: boolean;
+  readonly chainedNonFinal: boolean;
+  readonly isFirstChainedSegment: boolean;
+  readonly insideParen: boolean;
+}
+
+const isSafeRefToken = (word: string): boolean => VCS_SAFE_REF.test(word) && !word.includes("..");
+const isSafeDeletableRef = (word: string): boolean =>
+  isSafeRefToken(word) && !VCS_PROTECTED_REF.test(word) && !VCS_FORBIDDEN_REF_WORD.test(word);
+
+const stripAllowedPunct = (text: string, isLast: boolean) =>
+  text.endsWith(",")
+    ? { word: text.slice(0, -1), comma: true, ended: true }
+    : isLast && text.endsWith(".")
+      ? { word: text.slice(0, -1), comma: false, ended: true }
+      : { word: text, comma: false, ended: false };
+
+const isForbiddenBarePath = (
+  rawToken: string,
+  atSentenceStart: boolean,
+  insideParen: boolean,
+  pieceIndex: number,
+  inVerifiedProse: boolean,
+  prevCleanedWord: string,
+): boolean => {
+  const cleaned = rawToken.replace(/[,.;:]+$/, "");
+  if (!cleaned) return false;
+  if (
+    cleaned.startsWith("./") ||
+    cleaned.startsWith("../") ||
+    cleaned.startsWith("/") ||
+    cleaned.startsWith(".")
+  ) {
+    return true;
+  }
+  if (cleaned.startsWith("~")) {
+    return (
+      !inVerifiedProse ||
+      atSentenceStart ||
+      insideParen ||
+      cleaned.includes("..") ||
+      !VCS_SAFE_PROSE_DOC_PATH.test(cleaned) ||
+      !VCS_SAFE_DOC_PATH_BEFORE.test(prevCleanedWord)
+    );
+  }
+  if (!cleaned.includes("/")) {
+    // Reject bare `name.ext` filenames (e.g. `package.json`, `notes.txt`) everywhere outside
+    // allowlisted VCS command arguments.
+    return VCS_BARE_FILENAME.test(cleaned);
+  }
+  if (inVerifiedProse && pieceIndex > 0 && VCS_SAFE_PROSE_URL.test(cleaned)) return false;
+  if (!inVerifiedProse || VCS_EXEC_DIR_PREFIX.test(cleaned)) return true;
+  if (
+    (insideParen || (!atSentenceStart && VCS_SAFE_DOC_PATH_BEFORE.test(prevCleanedWord))) &&
+    !cleaned.includes("..") &&
+    VCS_SAFE_PROSE_DOC_PATH.test(cleaned)
+  ) {
+    return false;
+  }
+  if (
+    !atSentenceStart &&
+    !insideParen &&
+    !VCS_PROSE_SENSITIVE_WRAPPER.test(prevCleanedWord) &&
+    VCS_SAFE_PROSE_SLASH_PAIR.test(cleaned)
+  ) {
+    return false;
+  }
+  return true;
+};
+
+const isSafeProseLeadWord = (word: string): boolean =>
+  VCS_PROSE_LEAD_WORD.test(word) &&
+  !VCS_X11_UPPER_BINARY.test(word) &&
+  !VCS_DESTRUCTIVE_WORD.test(word) &&
+  !VCS_NON_ALLOWLISTED_CMD.test(word) &&
+  !VCS_PROSE_SENSITIVE_WRAPPER.test(word);
+
+const isSafeVcsTitle = (title: string): boolean => {
+  const trimmed = title.trim();
+  if (!trimmed) return true;
+  if (/[\r\n;`"'()]/.test(trimmed) || trimmed.includes("&&") || !hasSafeGlobalSyntax(trimmed)) {
+    return false;
+  }
+  const tokens = trimmed.split(/\s+/);
+  const first = tokens[0]!.replace(/[,.:]+$/, "");
+  if (!first || VCS_X11_UPPER_BINARY.test(first)) {
+    return false;
+  }
+  const firstIsCapitalized = VCS_PROSE_LEAD_WORD.test(first) || VCS_TITLE_SAFE_ACRONYM.test(first);
+  if (!firstIsCapitalized) return false;
+  if (
+    VCS_DESTRUCTIVE_WORD.test(first) ||
+    VCS_NON_ALLOWLISTED_CMD.test(first) ||
+    VCS_PROSE_SENSITIVE_WRAPPER.test(first)
+  ) {
+    return false;
+  }
+  for (let idx = 0; idx < tokens.length; idx++) {
+    const raw = tokens[idx]!;
+    if (VCS_CLI_FLAG.test(raw) || VCS_DELETE_FAST_PATH.test(raw)) return false;
+    const cleaned = raw.replace(/[,.:]+$/, "");
+    if (!cleaned || !VCS_TITLE_TOKEN.test(cleaned)) return false;
+    if (
+      VCS_DESTRUCTIVE_WORD.test(cleaned) ||
+      VCS_NON_ALLOWLISTED_CMD.test(cleaned) ||
+      /^(?:git|gh)$/i.test(cleaned)
+    ) {
+      return false;
+    }
+    if (idx === 0 && VCS_PROSE_SENSITIVE_WRAPPER.test(cleaned)) return false;
+  }
+  return true;
+};
+
+const hasSafeGlobalSyntax = (input: string): boolean => {
+  if (
+    VCS_FORBIDDEN_CHAR.test(input) ||
+    VCS_FORBIDDEN_SYNTAX.test(input) ||
+    input.replace(/ === /g, " ").includes("=") ||
+    VCS_FORBIDDEN_WRAPPER.test(input)
+  ) {
+    return false;
+  }
+  // `#` is permitted only as a PR/issue number (`#618`), never as a shell comment.
+  for (let i = input.indexOf("#"); i !== -1; i = input.indexOf("#", i + 1)) {
+    if (i > 0 && !/[\s`(]/.test(input[i - 1]!)) return false;
+    let j = i + 1;
+    while (j < input.length && input[j]! >= "0" && input[j]! <= "9") j++;
+    if (j === i + 1 || (j < input.length && !/[\s`),.:;]/.test(input[j]!))) return false;
+  }
+  // `'` is permitted only inside plain English contractions/possessives, never as shell quoting.
+  for (let i = input.indexOf("'"); i !== -1; i = input.indexOf("'", i + 1)) {
+    let s = i;
+    while (s > 0 && !/\s/.test(input[s - 1]!)) s--;
+    let e = i + 1;
+    while (e < input.length && !/\s/.test(input[e]!)) e++;
+    const word = input
+      .slice(s, e)
+      .replace(/^\(+/, "")
+      .replace(/[,.;:)]+$/, "");
+    if (!VCS_ALLOWED_APOSTROPHE_WORD.test(word)) return false;
+  }
+  // Every line must have balanced, single-line, non-nested `"..."`, `` `...` ``, and `(...)`,
+  // with strict word-boundary adjacency on quotes, backticks, and parentheses, no empty `()`,
+  // and no `;` or `&&` inside delimiters.
+  for (const line of input.split(/\r?\n/)) {
+    let inDouble = false;
+    let inTick = false;
+    let parenDepth = 0;
+    for (let i = 0; i < line.length; i++) {
+      const code = line.charCodeAt(i);
+      if ((code < 32 && code !== 9) || code === 127) return false;
+      const ch = line[i]!;
+      if (ch === '"' || ch === "`") {
+        const isDbl = ch === '"';
+        if (isDbl ? inTick : inDouble) return false;
+        const open = isDbl ? inDouble : inTick;
+        if (!open && i > 0 && !/[ \t(]/.test(line[i - 1]!)) return false;
+        if (open && i + 1 < line.length && !/[ \t,.;:)]/.test(line[i + 1]!)) return false;
+        if (isDbl) inDouble = !inDouble;
+        else inTick = !inTick;
+      } else if (ch === "(") {
+        if (inDouble || inTick || parenDepth >= 1) return false;
+        if (i > 0 && !/[ \t]/.test(line[i - 1]!)) return false;
+        parenDepth = 1;
+      } else if (ch === ")") {
+        if (inDouble || inTick || parenDepth === 0) return false;
+        if (i > 0 && line[i - 1] === "(") return false;
+        if (i + 1 < line.length && !/[ \t,.;:]/.test(line[i + 1]!)) return false;
+        parenDepth = 0;
+      } else if ((ch === ";" || ch === "&") && (inDouble || inTick || parenDepth > 0)) {
+        return false;
+      }
+    }
+    if (inDouble || inTick || parenDepth !== 0) return false;
+  }
+  return true;
+};
+
+const tokenizeVcsSegment = (
+  segment: string,
+  baseOffset: number,
+): ReadonlyArray<VcsPiece> | null => {
+  const pieces: VcsPiece[] = [];
+  let i = 0;
+  while (i < segment.length) {
+    while (i < segment.length && (segment[i] === " " || segment[i] === "\t")) i++;
+    if (i >= segment.length) break;
+    const ch = segment[i]!;
+    if (ch === "`" || ch === '"' || ch === "(") {
+      const closeIdx = segment.indexOf(ch === "(" ? ")" : ch, i + 1);
+      if (closeIdx === -1) return null;
+      let j = closeIdx + 1;
+      const trailingPunct = j < segment.length && /[,.:]/.test(segment[j]!) ? segment[j++]! : "";
+      if (j < segment.length && segment[j] !== " " && segment[j] !== "\t") return null;
+      pieces.push({
+        kind: ch === "`" ? "backtick" : ch === '"' ? "doublequote" : "paren",
+        text: segment.slice(i + 1, closeIdx),
+        textStart: baseOffset + i + 1,
+        trailingPunct,
+      });
+      i = j;
+      continue;
+    }
+    const start = i;
+    while (i < segment.length && segment[i] !== " " && segment[i] !== "\t") i++;
+    pieces.push({
+      kind: "bare",
+      text: segment.slice(start, i),
+      textStart: baseOffset + start,
+      trailingPunct: "",
+    });
+  }
+  return pieces;
+};
+
+const hasValidReadEnd = (
+  pieces: ReadonlyArray<VcsPiece>,
+  ended: boolean,
+  nextIdx: number,
+): boolean =>
+  ended ||
+  nextIdx >= pieces.length ||
+  (pieces[nextIdx]!.kind === "bare" && /^(?:and|or)$/i.test(pieces[nextIdx]!.text));
+
+const parseGitCommand = (
+  pieces: ReadonlyArray<VcsPiece>,
+  startIdx: number,
+  rewrites: VcsRewrite[],
+): VcsParsedCmd | null => {
+  let i = startIdx + 1;
+  while (i < pieces.length && pieces[i]!.kind === "bare" && pieces[i]!.text === "-C") {
+    const dir = pieces[i + 1];
+    if (!dir || dir.kind !== "bare" || dir.text.startsWith("-") || !VCS_SAFE_PATH.test(dir.text))
+      return null;
+    i += 2;
+  }
+  const subPiece = pieces[i];
+  if (!subPiece || subPiece.kind !== "bare") return null;
+  const subMeta = stripAllowedPunct(subPiece.text, i === pieces.length - 1);
+  const sub = subMeta.word;
+  i++;
+
+  if (sub === "status" || sub === "fetch" || sub === "pull") {
+    const flagRe =
+      sub === "status"
+        ? VCS_GIT_STATUS_FLAG
+        : sub === "fetch"
+          ? VCS_GIT_FETCH_FLAG
+          : VCS_GIT_PULL_FLAG;
+    const maxPos = sub === "status" ? 0 : 2;
+    let { comma, ended } = subMeta;
+    let pos = 0;
+    while (!ended && i < pieces.length) {
+      const p = pieces[i]!;
+      if (p.kind !== "bare") return null;
+      if (/^(?:and|or)$/i.test(p.text)) break;
+      const meta = stripAllowedPunct(p.text, i === pieces.length - 1);
+      if (meta.word.startsWith("-")) {
+        if (!flagRe.test(meta.word)) return null;
+      } else {
+        if (++pos > maxPos) return null;
+        if (pos === 1 ? !VCS_SAFE_REMOTE.test(meta.word) : !isSafeRefToken(meta.word)) return null;
+      }
+      i++;
+      ({ comma, ended } = meta);
+    }
+    return hasValidReadEnd(pieces, ended, i)
+      ? { nextIndex: i, kind: "read", endedWithComma: comma }
+      : null;
+  }
+
+  if (sub === "switch") {
+    if (subMeta.ended) return null;
+    const target = pieces[i];
+    if (!target || target.kind !== "bare" || target.text.startsWith("-")) return null;
+    const meta = stripAllowedPunct(target.text, i === pieces.length - 1);
+    if (!isSafeRefToken(meta.word)) return null;
+    return hasValidReadEnd(pieces, meta.ended, ++i)
+      ? { nextIndex: i, kind: "read", endedWithComma: meta.comma }
+      : null;
+  }
+
+  if (sub === "branch") {
+    if (subMeta.ended) return null;
+    const first = pieces[i];
+    if (!first || first.kind !== "bare") return null;
+    const firstMeta = stripAllowedPunct(first.text, i === pieces.length - 1);
+    if (VCS_GIT_BRANCH_LIST_FLAG.test(firstMeta.word)) {
+      return hasValidReadEnd(pieces, firstMeta.ended, ++i)
+        ? { nextIndex: i, kind: "read", endedWithComma: firstMeta.comma }
+        : null;
+    }
+    let sawDelete = false;
+    let refs = 0;
+    let endedWithComma = false;
+    while (i < pieces.length) {
+      const p = pieces[i]!;
+      if (p.kind !== "bare") return null;
+      if (refs > 0 && /^(?:and|or)$/i.test(p.text)) break;
+      if (refs === 0 && (p.text === "--delete" || p.text === "-f" || p.text === "--force")) {
+        if (p.text === "--delete") {
+          if (sawDelete) return null;
+          sawDelete = true;
+          rewrites.push({ start: p.textStart, end: p.textStart + 8, replacement: "--tidy" });
+        }
+        i++;
+        continue;
+      }
+      if (p.text.startsWith("-")) return null;
+      const meta = stripAllowedPunct(p.text, i === pieces.length - 1);
+      if (!isSafeDeletableRef(meta.word)) return null;
+      refs++;
+      i++;
+      if (meta.ended) {
+        endedWithComma = meta.comma;
+        break;
+      }
+    }
+    return sawDelete && refs > 0 ? { nextIndex: i, kind: "delete", endedWithComma } : null;
+  }
+
+  if (sub === "push") {
+    if (subMeta.ended) return null;
+    let sawDelete = false;
+    let sawRemote = false;
+    let refs = 0;
+    let endedWithComma = false;
+    while (i < pieces.length) {
+      const p = pieces[i]!;
+      if (p.kind !== "bare") return null;
+      if (sawDelete && sawRemote && refs > 0 && /^(?:and|or)$/i.test(p.text)) break;
+      if (p.text === "--delete") {
+        if (sawDelete || refs > 0) return null;
+        sawDelete = true;
+        rewrites.push({ start: p.textStart, end: p.textStart + 8, replacement: "--tidy" });
+        i++;
+        continue;
+      }
+      if (p.text.startsWith("-")) return null;
+      if (!sawRemote) {
+        if (
+          !VCS_SAFE_REMOTE.test(p.text) ||
+          VCS_PROTECTED_REF.test(p.text) ||
+          VCS_FORBIDDEN_REF_WORD.test(p.text)
+        ) {
+          return null;
+        }
+        sawRemote = true;
+        i++;
+        continue;
+      }
+      if (!sawDelete) return null;
+      const meta = stripAllowedPunct(p.text, i === pieces.length - 1);
+      if (!isSafeDeletableRef(meta.word)) return null;
+      refs++;
+      i++;
+      if (meta.ended) {
+        endedWithComma = meta.comma;
+        break;
+      }
+    }
+    return sawDelete && sawRemote && refs > 0
+      ? { nextIndex: i, kind: "delete", endedWithComma }
+      : null;
+  }
+
+  return null;
+};
+
+const parseGhCommand = (
+  pieces: ReadonlyArray<VcsPiece>,
+  startIdx: number,
+  rewrites: VcsRewrite[],
+): VcsParsedCmd | null => {
+  const pr = pieces[startIdx + 1];
+  const sub = pieces[startIdx + 2];
+  if (!pr || pr.kind !== "bare" || pr.text !== "pr" || !sub || sub.kind !== "bare") return null;
+  if (!/^(?:merge|diff|view|checks|status)$/.test(sub.text)) return null;
+  let i = startIdx + 3;
+  let sawDeleteBranch = false;
+  let endedWithComma = false;
+  while (i < pieces.length) {
+    const p = pieces[i]!;
+    if (p.kind !== "bare") return null;
+    if (/^(?:and|or)$/i.test(p.text)) break;
+    if (p.text === "-R" || p.text === "--repo") {
+      const repo = pieces[i + 1];
+      if (!repo || repo.kind !== "bare") return null;
+      const meta = stripAllowedPunct(repo.text, i + 1 === pieces.length - 1);
+      if (!VCS_SAFE_REPO.test(meta.word)) return null;
+      i += 2;
+      if (meta.ended) {
+        endedWithComma = meta.comma;
+        break;
+      }
+      continue;
+    }
+    if (sub.text === "merge" && p.text === "--match-head-commit") {
+      const sha = pieces[i + 1];
+      if (!sha || sha.kind !== "bare") return null;
+      const meta = stripAllowedPunct(sha.text, i + 1 === pieces.length - 1);
+      if (!/^[0-9a-f]{7,40}$/i.test(meta.word)) return null;
+      i += 2;
+      if (meta.ended) {
+        endedWithComma = meta.comma;
+        break;
+      }
+      continue;
+    }
+    const meta = stripAllowedPunct(p.text, i === pieces.length - 1);
+    if (
+      VCS_PR_NUMBER.test(meta.word) ||
+      (sub.text === "merge" && VCS_GH_MERGE_FLAG.test(meta.word))
+    ) {
+      if (meta.word === "--delete-branch") {
+        sawDeleteBranch = true;
+        rewrites.push({ start: p.textStart, end: p.textStart + 15, replacement: "--tidy-branch" });
+      }
+      i++;
+      if (meta.ended) {
+        endedWithComma = meta.comma;
+        break;
+      }
+      continue;
+    }
+    return null;
+  }
+  return { nextIndex: i, kind: sawDeleteBranch ? "delete" : "read", endedWithComma };
+};
+
+const parseExactWrappedCommand = (
+  text: string,
+  textStart: number,
+  rewrites: VcsRewrite[],
+): "read" | "delete" | null => {
+  const inner = tokenizeVcsSegment(text, textStart);
+  if (!inner || inner.length === 0 || inner[0]!.kind !== "bare") return null;
+  const head = inner[0]!.text.toLowerCase();
+  if (head === "git") {
+    const parsed = parseGitCommand(inner, 0, rewrites);
+    return parsed && parsed.nextIndex === inner.length ? parsed.kind : null;
+  }
+  if (head === "gh") {
+    const parsed = parseGhCommand(inner, 0, rewrites);
+    return parsed && parsed.nextIndex === inner.length ? parsed.kind : null;
+  }
+  return inner.length === 2 &&
+    inner[0]!.text === "scripts/thread" &&
+    inner[1]!.kind === "bare" &&
+    inner[1]!.text === "finish"
+    ? "read"
+    : null;
+};
+
+const isBareAllowlistedCommand = (p: VcsPiece): boolean =>
+  p.kind === "bare" && (/^(?:git|gh)$/i.test(p.text) || p.text === "scripts/thread");
+
+const isWrappedAllowlistedStart = (text: string): boolean =>
+  /^(?:git|gh)\s|^scripts\/thread\s+finish\b/i.test(text.trimStart());
+
+const isCommandStartPiece = (p: VcsPiece): boolean => {
+  if (p.kind === "bare") return isBareAllowlistedCommand(p);
+  if (p.kind === "paren") {
+    const trimmed = p.text.trimStart();
+    return (
+      isWrappedAllowlistedStart(trimmed) ||
+      (trimmed.startsWith("`") && isWrappedAllowlistedStart(trimmed.slice(1)))
+    );
+  }
+  return isWrappedAllowlistedStart(p.text);
+};
+
+const isExactThreadFinish = (text: string): boolean => {
+  const inner = tokenizeVcsSegment(text, 0);
+  return (
+    inner !== null &&
+    inner.length === 2 &&
+    inner[0]!.kind === "bare" &&
+    inner[0]!.text === "scripts/thread" &&
+    inner[1]!.kind === "bare" &&
+    inner[1]!.text === "finish"
+  );
+};
+
+/**
+ * Validates a mid-line parenthetical inside a verified prose sentence.
+ * - If it contains ANY command/backtick/quote/delete token, EVERY item in the group (split only by
+ *   `or` / `and`) must parse from index 0 with zero leading or trailing unlisted tokens as an
+ *   allowlisted VCS delete/merge command or `scripts/thread finish`.
+ * - Otherwise, every token must be plain prose/metadata (no flags, no destructive/non-allowlisted
+ *   commands, no bare filenames, and only safe doc paths like `org/playbooks/review-gate.md`).
+ */
+const validateProseParen = (
+  text: string,
+  textStart: number,
+  state: VcsScanState,
+): { readonly ok: boolean; readonly sawCommand: boolean } => {
+  const innerPieces = tokenizeVcsSegment(text, textStart);
+  if (!innerPieces || innerPieces.length === 0) return { ok: false, sawCommand: false };
+
+  const hasCommandOrWrapped = innerPieces.some(
+    (piece) =>
+      piece.kind !== "bare" ||
+      isBareAllowlistedCommand(piece) ||
+      VCS_DELETE_FAST_PATH.test(piece.text),
+  );
+
+  if (hasCommandOrWrapped) {
+    let idx = 0;
+    let sawCmd = false;
+    while (idx < innerPieces.length) {
+      const piece = innerPieces[idx]!;
+      if (piece.kind === "backtick") {
+        if (state.hasChainedLine) return { ok: false, sawCommand: false };
+        if (isExactThreadFinish(piece.text)) {
+          sawCmd = true;
+          idx++;
+        } else {
+          const cmdKind = parseExactWrappedCommand(piece.text, piece.textStart, state.rewrites);
+          if (cmdKind !== "delete") return { ok: false, sawCommand: false };
+          sawCmd = true;
+          idx++;
+        }
+      } else if (piece.kind === "bare" && isBareAllowlistedCommand(piece)) {
+        const lower = piece.text.toLowerCase();
+        if (lower === "git" || lower === "gh") {
+          const parsed =
+            lower === "git"
+              ? parseGitCommand(innerPieces, idx, state.rewrites)
+              : parseGhCommand(innerPieces, idx, state.rewrites);
+          if (!parsed || parsed.kind !== "delete") return { ok: false, sawCommand: false };
+          sawCmd = true;
+          idx = parsed.nextIndex;
+        } else if (
+          piece.text === "scripts/thread" &&
+          idx + 1 < innerPieces.length &&
+          innerPieces[idx + 1]!.kind === "bare" &&
+          innerPieces[idx + 1]!.text === "finish"
+        ) {
+          sawCmd = true;
+          idx += 2;
+        } else {
+          return { ok: false, sawCommand: false };
+        }
+      } else {
+        return { ok: false, sawCommand: false };
+      }
+      if (idx < innerPieces.length) {
+        const sep = innerPieces[idx]!;
+        if (
+          sep.kind !== "bare" ||
+          !/^(?:or|and)$/i.test(sep.text) ||
+          idx + 1 >= innerPieces.length
+        ) {
+          return { ok: false, sawCommand: false };
+        }
+        idx++;
+      }
+    }
+    return { ok: sawCmd, sawCommand: sawCmd };
+  }
+
+  for (let idx = 0; idx < innerPieces.length; idx++) {
+    const piece = innerPieces[idx]!;
+    if (piece.kind !== "bare") return { ok: false, sawCommand: false };
+    if (VCS_CLI_FLAG.test(piece.text) || VCS_DELETE_FAST_PATH.test(piece.text)) {
+      return { ok: false, sawCommand: false };
+    }
+    const cleaned = piece.text.replace(/[,.;:]+$/, "");
+    if (
+      !cleaned ||
+      VCS_DESTRUCTIVE_WORD.test(cleaned) ||
+      VCS_NON_ALLOWLISTED_CMD.test(cleaned) ||
+      (idx === 0 && VCS_PROSE_SENSITIVE_WRAPPER.test(cleaned)) ||
+      isForbiddenBarePath(
+        piece.text,
+        false,
+        true,
+        idx,
+        true,
+        idx > 0 ? innerPieces[idx - 1]!.text.replace(/[,.;:]+$/, "") : "",
+      )
+    ) {
+      return { ok: false, sawCommand: false };
+    }
+  }
+  return { ok: true, sawCommand: false };
+};
+
+const validateVcsSegment = (
+  segment: string,
+  baseOffset: number,
+  ctx: VcsSegmentContext,
+  state: VcsScanState,
+): { readonly ok: boolean; readonly sawCommand: boolean } => {
+  const pieces = tokenizeVcsSegment(segment, baseOffset);
+  if (!pieces || pieces.length === 0) return { ok: false, sawCommand: false };
+
+  let sawCommand = false;
+  let expectCommand = false;
+  let atSentenceStart = true;
+  let inVerifiedProse = false;
+  let isBareCommandSegment = false;
+  let allowProseProtectedRefTail = false;
+  let sawBareDelete = false;
+  let inBareCommandChain = false;
+  let leadIdx = 0;
+  const isBareCommandStartAt = (pieceIdx: number): boolean =>
+    isBareCommandSegment ||
+    atSentenceStart ||
+    (pieceIdx > 0 &&
+      pieces[pieceIdx - 1]!.kind === "bare" &&
+      pieces[pieceIdx - 1]!.text.endsWith(":"));
+  let i = 0;
+
+  const scanTailProse = (
+    startIdx: number,
+  ): { readonly index: number; readonly expectCommand: boolean } => {
+    let idx = startIdx;
+    while (idx < pieces.length) {
+      const p = pieces[idx]!;
+      if (p.kind !== "bare") return { index: -1, expectCommand: false };
+      const pLower = p.text.toLowerCase();
+      if (
+        !sawBareDelete &&
+        (pLower === "and" || pLower === "or") &&
+        idx + 1 < pieces.length &&
+        isCommandStartPiece(pieces[idx + 1]!)
+      ) {
+        return { index: idx + 1, expectCommand: true };
+      }
+      const cleaned = p.text.replace(/[,.;]+$/, "");
+      const prevCleaned =
+        idx > 0 && pieces[idx - 1]!.kind === "bare"
+          ? pieces[idx - 1]!.text.replace(/[,.;:]+$/, "")
+          : "";
+      if (
+        !cleaned ||
+        p.text === "," ||
+        p.text === "-" ||
+        p.text.includes(":") ||
+        /[~^@]/.test(p.text) ||
+        VCS_CLI_FLAG.test(p.text) ||
+        VCS_DELETE_FAST_PATH.test(p.text) ||
+        VCS_PROTECTED_REF.test(cleaned) ||
+        VCS_DESTRUCTIVE_WORD.test(cleaned) ||
+        VCS_NON_ALLOWLISTED_CMD.test(cleaned) ||
+        isForbiddenBarePath(p.text, false, ctx.insideParen, idx, false, prevCleaned) ||
+        pLower === "git" ||
+        pLower === "gh"
+      ) {
+        return { index: -1, expectCommand: false };
+      }
+      idx++;
+    }
+    return { index: idx, expectCommand: false };
+  };
+
+  const validateDeleteTail = (
+    startIdx: number,
+    startedWithComma: boolean,
+  ): { readonly index: number; readonly expectCommand: boolean } => {
+    let idx = startIdx;
+    let comma = startedWithComma;
+    while (idx < pieces.length) {
+      const tok = pieces[idx]!;
+      if (tok.kind !== "bare") return { index: -1, expectCommand: false };
+      const lower = tok.text.toLowerCase();
+      if (comma) {
+        comma = false;
+        if (lower === "and") {
+          if (++idx >= pieces.length) return { index: -1, expectCommand: false };
+          if (!sawBareDelete && isCommandStartPiece(pieces[idx]!)) {
+            return { index: idx, expectCommand: true };
+          }
+        }
+      } else {
+        if (lower !== "and" && lower !== "or") return { index: -1, expectCommand: false };
+        if (++idx >= pieces.length) return { index: -1, expectCommand: false };
+        if (!sawBareDelete && isCommandStartPiece(pieces[idx]!)) {
+          return { index: idx, expectCommand: true };
+        }
+      }
+      if (
+        pieces[idx]!.kind === "bare" &&
+        pieces[idx]!.text.toLowerCase() === "then" &&
+        ++idx >= pieces.length
+      ) {
+        return { index: -1, expectCommand: false };
+      }
+      const verb = pieces[idx]!;
+      if (verb.kind !== "bare") return { index: -1, expectCommand: false };
+      const v0 = verb.text.toLowerCase();
+      const v1 =
+        idx + 1 < pieces.length && pieces[idx + 1]!.kind === "bare"
+          ? pieces[idx + 1]!.text.toLowerCase()
+          : "";
+      if (
+        allowProseProtectedRefTail &&
+        !sawBareDelete &&
+        ((v0 === "merge" && v1 === "into") ||
+          (v0 === "rebase" && v1 === "onto") ||
+          (v0 === "pull" && v1 === "from") ||
+          (v0 === "diff" && v1 === "against"))
+      ) {
+        const ref = pieces[idx + 2];
+        if (!ref || ref.kind !== "bare") return { index: -1, expectCommand: false };
+        const meta = stripAllowedPunct(ref.text, idx + 2 === pieces.length - 1);
+        if (!/^(?:origin\/)?(?:main|master)$/i.test(meta.word)) {
+          return { index: -1, expectCommand: false };
+        }
+        idx += 3;
+        comma = meta.comma;
+        continue;
+      }
+      if (!VCS_BENIGN_TAIL_VERB.test(v0)) return { index: -1, expectCommand: false };
+      return scanTailProse(idx + 1);
+    }
+    return { index: idx, expectCommand: false };
+  };
+
+  const validateStandaloneDeleteBranch = (
+    pieceIdx: number,
+    textStart: number,
+    startedWithComma: boolean,
+  ): { readonly index: number; readonly expectCommand: boolean } => {
+    if (
+      ctx.chained ||
+      state.hasChainedLine ||
+      expectCommand ||
+      !inVerifiedProse ||
+      pieceIdx <= leadIdx
+    ) {
+      return { index: -1, expectCommand: false };
+    }
+    const prev = pieces[pieceIdx - 1]!;
+    if (
+      prev.kind !== "bare" ||
+      !VCS_STANDALONE_DELETE_BRANCH_BEFORE.test(prev.text.replace(/[,.;:]+$/, ""))
+    ) {
+      return { index: -1, expectCommand: false };
+    }
+    state.rewrites.push({ start: textStart, end: textStart + 15, replacement: "--tidy-branch" });
+    const nextIdx = pieceIdx + 1;
+    if (nextIdx >= pieces.length) return { index: nextIdx, expectCommand: false };
+    const nextPiece = pieces[nextIdx]!;
+    if (startedWithComma || (nextPiece.kind === "bare" && /^(?:and|or)$/i.test(nextPiece.text))) {
+      return validateDeleteTail(nextIdx, startedWithComma);
+    }
+    if (nextPiece.kind === "bare" && VCS_STANDALONE_DELETE_BRANCH_AFTER.test(nextPiece.text)) {
+      return scanTailProse(nextIdx + 1);
+    }
+    return { index: -1, expectCommand: false };
+  };
+
+  // Mode A: Allowlisted VCS command segment (required for all chained segments, and entered
+  // directly whenever a non-chained line begins with an allowlisted command or `Run <cmd>`).
+  if (ctx.chained) {
+    if (isBareAllowlistedCommand(pieces[0]!)) {
+      i = 0;
+      isBareCommandSegment = true;
+    } else if (
+      ctx.isFirstChainedSegment &&
+      pieces[0]!.kind === "bare" &&
+      pieces[0]!.text === "Run" &&
+      pieces.length > 1 &&
+      isBareAllowlistedCommand(pieces[1]!)
+    ) {
+      i = 1;
+    } else {
+      return { ok: false, sawCommand: false };
+    }
+    expectCommand = true;
+  } else if (isBareAllowlistedCommand(pieces[0]!)) {
+    i = 0;
+    expectCommand = true;
+    isBareCommandSegment = true;
+  } else if (
+    pieces[0]!.kind === "bare" &&
+    pieces[0]!.text === "Run" &&
+    pieces.length > 1 &&
+    isCommandStartPiece(pieces[1]!)
+  ) {
+    i = 1;
+    expectCommand = true;
+    atSentenceStart = false;
+    allowProseProtectedRefTail = segment.trim().endsWith(".");
+  } else {
+    // Mode B: Verified natural-language English prose sentence. Rejects arbitrary unlisted
+    // command lines (`gzip ...`, `cd ...`, `command ...`, `rbash ...`, `dropdb ...`, subshells,
+    // line-start backticks, etc.) structurally instead of relying on a finite blacklist.
+    const trimmedSeg = segment.trim();
+    if (!trimmedSeg.endsWith(".") && !trimmedSeg.endsWith(":")) {
+      return { ok: false, sawCommand: false };
+    }
+    if (
+      pieces[0]!.kind === "bare" &&
+      (pieces[0]!.text === "-" || /^\d{1,3}\.$/.test(pieces[0]!.text))
+    ) {
+      leadIdx = 1;
+    }
+    if (pieces.length - leadIdx < 3) return { ok: false, sawCommand: false };
+    const leadPiece = pieces[leadIdx]!;
+    if (leadPiece.kind !== "bare") return { ok: false, sawCommand: false };
+    const leadWord = leadPiece.text.replace(/[,.:]+$/, "");
+    if (!isSafeProseLeadWord(leadWord)) return { ok: false, sawCommand: false };
+
+    let hasProseMarker = trimmedSeg.endsWith(":");
+    if (!hasProseMarker) {
+      for (let j = leadIdx; j < pieces.length; j++) {
+        const pj = pieces[j]!;
+        if (pj.kind === "bare" && VCS_ENGLISH_PROSE_WORD.test(pj.text.replace(/[,.:]+$/, ""))) {
+          hasProseMarker = true;
+          break;
+        }
+      }
+    }
+    if (!hasProseMarker) return { ok: false, sawCommand: false };
+
+    inVerifiedProse = true;
+    allowProseProtectedRefTail = true;
+    i = leadIdx;
+  }
+
+  while (i < pieces.length) {
+    const p = pieces[i]!;
+    if (p.kind === "backtick" || p.kind === "doublequote") {
+      if (
+        ctx.chained ||
+        inBareCommandChain ||
+        (p.kind === "backtick" &&
+          (state.hasChainedLine ||
+            i === 0 ||
+            (inVerifiedProse && i === leadIdx) ||
+            atSentenceStart)) ||
+        (p.kind === "doublequote" && (i === 0 || state.isMultiLine))
+      ) {
+        return { ok: false, sawCommand: false };
+      }
+      if (p.kind === "backtick" && p.text === "--delete-branch") {
+        const res = validateStandaloneDeleteBranch(i, p.textStart, p.trailingPunct === ",");
+        if (res.index < 0) return { ok: false, sawCommand: false };
+        i = res.index;
+        expectCommand = res.expectCommand;
+        atSentenceStart = p.trailingPunct === ".";
+        continue;
+      }
+      if (
+        p.kind === "backtick" &&
+        !expectCommand &&
+        inVerifiedProse &&
+        VCS_SAFE_CODE_TOKEN.test(p.text)
+      ) {
+        atSentenceStart = p.trailingPunct === ".";
+        i++;
+        continue;
+      }
+      // On multi-line inputs, command-bearing backticks are only permitted inside verified prose
+      // parentheticals (`validateProseParen`), never bare on a line.
+      if (p.kind === "backtick" && state.isMultiLine) {
+        return { ok: false, sawCommand: false };
+      }
+      // Wrapped command tokens only permit exact allowlisted VCS delete/merge commands (never
+      // read-only commands like `git branch --show-current` whose stdout could execute as argv[0]).
+      const cmdKind = parseExactWrappedCommand(p.text, p.textStart, state.rewrites);
+      if (cmdKind !== "delete") {
+        return { ok: false, sawCommand: false };
+      }
+      expectCommand = false;
+      sawCommand = true;
+      i++;
+      const next = validateDeleteTail(i, p.trailingPunct === ",");
+      if (next.index < 0) return { ok: false, sawCommand: false };
+      i = next.index;
+      expectCommand = next.expectCommand;
+      atSentenceStart = p.trailingPunct === ".";
+      continue;
+    }
+
+    if (p.kind === "paren") {
+      if (ctx.chained || inBareCommandChain) return { ok: false, sawCommand: false };
+      if (
+        (i >= 1 &&
+          pieces[i - 1]!.kind === "bare" &&
+          /^(?:if|then|elif|else|while|until|do|time|coproc|function)$/i.test(
+            pieces[i - 1]!.text,
+          )) ||
+        (i >= 2 &&
+          pieces[i - 2]!.kind === "bare" &&
+          /^(?:function|coproc)$/i.test(pieces[i - 2]!.text))
+      ) {
+        return { ok: false, sawCommand: false };
+      }
+      if (expectCommand) {
+        // Command-position parenthetical (e.g. `Run (git branch --delete feat/x) ...`): only
+        // permitted on single-line inputs and only when the entire parenthetical parses strictly
+        // from index 0 as a single allowlisted delete/merge command with zero extra tokens.
+        if (state.isMultiLine || i === 0 || atSentenceStart) {
+          return { ok: false, sawCommand: false };
+        }
+        const cmdKind = parseExactWrappedCommand(p.text, p.textStart, state.rewrites);
+        if (cmdKind !== "delete") return { ok: false, sawCommand: false };
+        expectCommand = false;
+        sawCommand = true;
+        i++;
+        const next = validateDeleteTail(i, p.trailingPunct === ",");
+        if (next.index < 0) return { ok: false, sawCommand: false };
+        i = next.index;
+        expectCommand = next.expectCommand;
+        atSentenceStart = p.trailingPunct === ".";
+        continue;
+      }
+      if (!inVerifiedProse || i === leadIdx || atSentenceStart) {
+        return { ok: false, sawCommand: false };
+      }
+      const before = state.rewrites.length;
+      const inner = validateProseParen(p.text, p.textStart, state);
+      if (!inner.ok) return { ok: false, sawCommand: false };
+      if (inner.sawCommand) sawCommand = true;
+      i++;
+      if (state.rewrites.length > before) {
+        const next = validateDeleteTail(i, p.trailingPunct === ",");
+        if (next.index < 0) return { ok: false, sawCommand: false };
+        i = next.index;
+        expectCommand = next.expectCommand;
+      }
+      atSentenceStart = p.trailingPunct === ".";
+      continue;
+    }
+
+    const lower = p.text.toLowerCase();
+    if (lower === "git" || lower === "gh") {
+      const bareCommandStart: boolean = isBareCommandStartAt(i) || inBareCommandChain;
+      const parsed =
+        lower === "git"
+          ? parseGitCommand(pieces, i, state.rewrites)
+          : parseGhCommand(pieces, i, state.rewrites);
+      if (!parsed) return { ok: false, sawCommand: false };
+      expectCommand = false;
+      sawCommand = true;
+      i = parsed.nextIndex;
+      if (ctx.chainedNonFinal && i < pieces.length) return { ok: false, sawCommand: false };
+      if (parsed.kind === "delete") {
+        if (bareCommandStart || !allowProseProtectedRefTail) sawBareDelete = true;
+        const next = validateDeleteTail(i, parsed.endedWithComma);
+        if (next.index < 0) return { ok: false, sawCommand: false };
+        i = next.index;
+        expectCommand = next.expectCommand;
+        inBareCommandChain = bareCommandStart && expectCommand;
+      } else if ((!inVerifiedProse || bareCommandStart) && i < pieces.length) {
+        // In Mode A (command lines) or bare-command chains inside Mode B, a read command may only
+        // end the segment or chain via `and <allowlisted-cmd>` (e.g. `Run git branch -a and git
+        // branch --delete feat/x ...`).
+        if (
+          pieces[i]!.kind !== "bare" ||
+          pieces[i]!.text.toLowerCase() !== "and" ||
+          i + 1 >= pieces.length ||
+          !isCommandStartPiece(pieces[i + 1]!)
+        ) {
+          return { ok: false, sawCommand: false };
+        }
+        i++;
+        expectCommand = true;
+        inBareCommandChain = bareCommandStart;
+      } else {
+        inBareCommandChain = false;
+      }
+      atSentenceStart = false;
+      continue;
+    }
+    if (p.text === "scripts/thread") {
+      const bareCommandStart: boolean = isBareCommandStartAt(i) || inBareCommandChain;
+      const next = pieces[i + 1];
+      if (
+        !next ||
+        next.kind !== "bare" ||
+        stripAllowedPunct(next.text, i + 1 === pieces.length - 1).word !== "finish"
+      ) {
+        return { ok: false, sawCommand: false };
+      }
+      expectCommand = false;
+      sawCommand = true;
+      i += 2;
+      if (ctx.chainedNonFinal && i < pieces.length) return { ok: false, sawCommand: false };
+      if ((!inVerifiedProse || bareCommandStart) && i < pieces.length) {
+        if (
+          pieces[i]!.kind !== "bare" ||
+          pieces[i]!.text.toLowerCase() !== "and" ||
+          i + 1 >= pieces.length ||
+          !isCommandStartPiece(pieces[i + 1]!)
+        ) {
+          return { ok: false, sawCommand: false };
+        }
+        i++;
+        expectCommand = true;
+        inBareCommandChain = bareCommandStart;
+      } else {
+        inBareCommandChain = false;
+      }
+      atSentenceStart = false;
+      continue;
+    }
+    if (expectCommand || !inVerifiedProse) return { ok: false, sawCommand: false };
+    inBareCommandChain = false;
+
+    // Inside Mode B verified prose: validate every bare token strictly.
+    if (
+      atSentenceStart &&
+      i > leadIdx &&
+      p.text === "Run" &&
+      i + 1 < pieces.length &&
+      isCommandStartPiece(pieces[i + 1]!)
+    ) {
+      i++;
+      expectCommand = true;
+      atSentenceStart = false;
+      continue;
+    }
+    const meta = stripAllowedPunct(p.text, i === pieces.length - 1);
+    if (meta.word === "--delete-branch") {
+      const res = validateStandaloneDeleteBranch(i, p.textStart, meta.comma);
+      if (res.index < 0) return { ok: false, sawCommand: false };
+      i = res.index;
+      expectCommand = res.expectCommand;
+      atSentenceStart = p.text.endsWith(".");
+      continue;
+    }
+    if (VCS_DELETE_FAST_PATH.test(p.text) || VCS_CLI_FLAG.test(p.text)) {
+      return { ok: false, sawCommand: false };
+    }
+    const cleaned = p.text.replace(/[,.;:]+$/, "");
+    if (atSentenceStart && i > leadIdx && !isSafeProseLeadWord(cleaned)) {
+      return { ok: false, sawCommand: false };
+    }
+    const prevCleaned =
+      i > leadIdx && pieces[i - 1]!.kind === "bare"
+        ? pieces[i - 1]!.text.replace(/[,.;:]+$/, "")
+        : "";
+    if (
+      VCS_NON_ALLOWLISTED_CMD.test(cleaned) ||
+      isForbiddenBarePath(p.text, atSentenceStart, ctx.insideParen, i, true, prevCleaned)
+    ) {
+      return { ok: false, sawCommand: false };
+    }
+    if (VCS_DESTRUCTIVE_WORD.test(cleaned)) state.sawBareDestructive = true;
+    atSentenceStart = p.text.endsWith(".");
+    i++;
+  }
+
+  return { ok: (!ctx.chained || sawCommand) && !expectCommand, sawCommand };
+};
+
+interface VcsEvalResult {
+  readonly ok: boolean;
+  readonly text: string;
+  readonly rewrote: boolean;
+}
+
+const evaluateVcsBranchDelete = (input: string, requireRewrite: boolean): VcsEvalResult => {
+  if (!hasSafeGlobalSyntax(input)) return { ok: false, text: input, rewrote: false };
+
+  const state: VcsScanState = {
+    rewrites: [],
+    sawBareDestructive: false,
+    hasChainedLine: input.includes(";") || input.includes("&&"),
+    isMultiLine: input.includes("\n") || input.includes("\r"),
+  };
+
+  for (let lineStart = 0; lineStart <= input.length;) {
+    let lineEnd = input.indexOf("\n", lineStart);
+    if (lineEnd === -1) lineEnd = input.length;
+    const rawLineEnd = lineEnd > lineStart && input[lineEnd - 1] === "\r" ? lineEnd - 1 : lineEnd;
+    const line = input.slice(lineStart, rawLineEnd);
+
+    if (line.length > 0) {
+      const segRanges: Array<{ readonly start: number; readonly end: number }> = [];
+      let segStart = 0;
+      for (let j = 0; j < line.length; j++) {
+        if (line[j] === ";") {
+          segRanges.push({ start: segStart, end: j });
+          segStart = j + 1;
+        } else if (line[j] === "&" && line[j + 1] === "&") {
+          segRanges.push({ start: segStart, end: j });
+          segStart = j + 2;
+          j++;
+        }
+      }
+      segRanges.push({ start: segStart, end: line.length });
+
+      const isChained = segRanges.length > 1;
+      for (let k = 0; k < segRanges.length; k++) {
+        const range = segRanges[k]!;
+        const seg = line.slice(range.start, range.end);
+        if (!seg.trim()) {
+          if (isChained) return { ok: false, text: input, rewrote: false };
+          continue;
+        }
+        const res = validateVcsSegment(
+          seg,
+          lineStart + range.start,
+          {
+            chained: isChained,
+            chainedNonFinal: isChained && k < segRanges.length - 1,
+            isFirstChainedSegment: isChained && k === 0,
+            insideParen: false,
+          },
+          state,
+        );
+        if (!res.ok) return { ok: false, text: input, rewrote: false };
+      }
+    }
+    if (lineEnd === input.length) break;
+    lineStart = lineEnd + 1;
+  }
+
+  if (state.sawBareDestructive) return { ok: false, text: input, rewrote: false };
+  if (state.rewrites.length === 0) {
+    return { ok: !requireRewrite, text: input, rewrote: false };
+  }
+  let out = "";
+  let cursor = 0;
+  for (const rw of state.rewrites) {
+    out += input.slice(cursor, rw.start) + rw.replacement;
+    cursor = rw.end;
+  }
+  return { ok: true, text: out + input.slice(cursor), rewrote: true };
+};
+
+/**
+ * Neutralizes `--delete` / `--delete-branch` tokens inside verified benign VCS branch-cleanup
+ * operations when — and only when — every line strictly parses as either an allowlisted VCS
+ * command or a verified natural-language prose sentence. Fails closed on any shell hazard or
+ * non-allowlisted operation.
+ */
+const VCS_MERGE_FLAG_TAINT = new RegExp(
+  [
+    String.raw`\b(?:GIT_CONFIG_PARAMETERS|GIT_CONFIG_COUNT)\b`,
+    String.raw`(?:^|[\s\x60'"(;])--(?:config-env|exec-path)(?:=|\b)`,
+    String.raw`\bgit\b[^\n;&|]{0,80}\bconfig\b[^\n;&|]{0,80}\b(?:mirror|push|prune|alias|include)\b`,
+    String.raw`\bgit\b[^\n;&|]{0,80}[ \t]-c[^\s;&|]{0,80}(?:mirror|push|prune|alias|include)`,
+    String.raw`\bgit\b[^\n;&|]{0,80}\bremote[ \t]+add\b[^\n;&|]{0,60}--mirror\b`,
+    String.raw`\bgit\b[^\n;&|]{0,80}\bpush\b[^\n;&|]{0,80}(?:--mirror\b|--prune\b|[ \t]--mi?\b|[ \t]\+?:[^\s])`,
+    String.raw`\bgit\b[^\n;&|]{0,80}\bbranch\b[^\n;&|]{0,80}(?:[ \t]-[A-Za-z]*[Dd]\b|[ \t]--del(?:ete)?\b)`,
+    String.raw`\bgit\b[^\n;&|]{0,80}\bupdate-ref\b`,
+    String.raw`\bgh[ \t]+repo[ \t]+delete\b`,
+    String.raw`(?:^|[\s\x60'"(;])(?:sh|bash|zsh|dash|ksh)[ \t]+-[A-Za-z]*c\b`,
+    String.raw`(?:^|[\s\x60'"(;])eval[ \t]+['"\x60]`,
+    String.raw`(?<!\w)[A-Za-z_]\w*[ \t]*\(\s*\)[ \t]*[({]`,
+  ].join("|"),
+  "i",
+);
+
+const GH_PR_MERGE_HEAD = /\bgh[ \t]+pr[ \t]+merge\b/g;
+const GH_PR_MERGE_SAFE_NUMBER = /^#?\d{1,7}$/;
+const GH_PR_MERGE_SAFE_URL =
+  /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/\d{1,7}$/;
+const GH_PR_MERGE_SAFE_SHA = /^[0-9a-f]{7,40}$/i;
+const GH_PR_MERGE_UNQUOTED_AFTER =
+  /^(?:and|or|if|so|to|for|then|when|while|before|after|via|with|recording|verifying|capturing|checking|updating|closing|noting|leaving|which|that)$/i;
+const GH_PR_MERGE_PROSE_AFTER_PR =
+  /(?:\b(?:merge|merging|squash-?merge|squash-?merging|rebase-?merge)[ \t]+(?:(?:the|this|that|each|a)[ \t]+)?(?:PR(?:[ \t]+\x60?#?\d{1,7}\x60?)?|pull[ \t]+requests?(?:[ \t]+\x60?#?\d{1,7}\x60?)?)[ \t]+(?:cleanly[ \t]+)?(?:with|using)[ \t]+(?:the[ \t]+)?)(\x60?)(--delete-branch)\1(?![\w-=_])(?![ \t]+(?:--?[A-Za-z0-9]|(?:refs\/|origin\/)?(?:main|master|prod|production|staging|develop|release|integrate|deploy)\b))/gi;
+const GH_PR_MERGE_PROSE_BEFORE_PR =
+  /(?:\b(?:pass|passing|use|using|include|including|add|adding)[ \t]+(?:the[ \t]+)?)(\x60?)(--delete-branch)\1(?![\w-=_])(?:[ \t]+flag)?[ \t]+(?:when|while|on|for|during)[ \t]+(?:merging[ \t]+(?:(?:the|this|that|each|a)[ \t]+)?(?:PR(?:[ \t]+\x60?#?\d{1,7}\x60?)?|pull[ \t]+requests?(?:[ \t]+\x60?#?\d{1,7}\x60?)?)|(?:a[ \t]+)?(?:PR|pull[ \t]+request)[ \t]+merges?)\b/gi;
+
+const isGhMergeLeftBoundary = (text: string, idx: number): boolean => {
+  if (idx === 0) return true;
+  const prev = text[idx - 1]!;
+  if (prev === "(") return idx < 2 || text[idx - 2] !== "$";
+  return (
+    prev === " " ||
+    prev === "\t" ||
+    prev === "\n" ||
+    prev === "\r" ||
+    prev === "`" ||
+    prev === '"' ||
+    prev === "'"
+  );
+};
+
+/**
+ * Removal words (all forms) and hard data nouns (singular and plural) that disqualify a clause
+ * from having `--delete-branch` hidden by `withoutGhPrMergeDeleteBranch`. The nouns match the
+ * standing delete rule's own list, except a single "thread": it is where merges are reported
+ * ("record it in the thread", `scripts/thread finish`).
+ */
+const MERGE_CLAUSE_REMOVAL_WORD =
+  /(?<![A-Za-z0-9])(?:remov(?:e[sd]?|ing|als?)|prun(?:e[sd]?|ing)|purg(?:e[sd]?|ing)|clean(?:s|ed|ing)?[ \t-]+out|clear(?:s|ed|ing)?[ \t-]+out|(?:get(?:s|ting)?|got(?:ten)?)[ \t]+rid[ \t]+of|delet(?:e[sd]?|ing|ions?)|drop(?:s|ped|ping)?|truncat(?:e[sd]?|ing|ions?)|wip(?:e[sd]?|ing)|eras(?:e[sd]?|ing|ures?)|destroy(?:s|ed|ing)?|destruction|empt(?:y|ies|ied|ying))(?![A-Za-z0-9])/i;
+
+const MERGE_CLAUSE_HARD_DATA_NOUN =
+  /(?<![A-Za-z0-9])(?:databases?|dbs?|volumes?|backups?|buckets?|tables?|rows?|records?|accounts?|storages?|files?|folders?|users?|contacts?|projects?|threads|clients?|customers?|leads?|data)(?![A-Za-z0-9])/i;
+
+/** The verb in "and record `merged`": a note of the result, not a data record. */
+const MERGE_CLAUSE_RECORD_VERB = /(?<=\b(?:and|then)[ \t])record(?=[ \t]+`)/gi;
+
+const isDataFreeMergeClause = (clause: string): boolean =>
+  !MERGE_CLAUSE_REMOVAL_WORD.test(clause) && !MERGE_CLAUSE_HARD_DATA_NOUN.test(clause);
+
+/** `input.slice(from, to)` with every span (sorted by start) replaced by one space. */
+const blankSpans = (
+  input: string,
+  from: number,
+  to: number,
+  spans: ReadonlyArray<TextSpan>,
+): string => {
+  const parts: Array<string> = [];
+  let cursor = from;
+  for (const span of spans) {
+    if (span.start < cursor) continue;
+    parts.push(input.slice(cursor, span.start), " ");
+    cursor = span.end;
+  }
+  parts.push(input.slice(cursor, to));
+  return parts.join("");
+};
+
+type TextSpan = { readonly start: number; readonly end: number };
+
+const isSentencePeriod = (input: string, dotIdx: number, lineEnd: number): boolean => {
+  let j = dotIdx + 1;
+  while (j < lineEnd) {
+    const c = input[j]!;
+    if (c === '"' || c === "'" || c === "`" || c === ")" || c === "]") {
+      j++;
+      continue;
+    }
+    break;
+  }
+  return j >= lineEnd || input[j] === " " || input[j] === "\t";
+};
+
+/**
+ * Keeps only candidate `--delete-branch` spans whose enclosing clause (reaching across `and`,
+ * `then`, commas, colons, and backticked commands, excluding the candidate flag text itself and
+ * validated `-R`/`--repo` repository arguments) contains no removal word or hard data noun.
+ * A clause that needs the repository name or the verb "record" ignored is kept only when the whole
+ * text has no other removal word (a bare mention of the flag does not count), so a deletion in the
+ * next sentence or line still stops.
+ * Runs in strictly linear O(N) time across the line(s) containing candidate spans.
+ */
+const filterSafeMergeFlagSpans = (
+  input: string,
+  spans: ReadonlyArray<TextSpan>,
+  repoMasks: ReadonlyArray<TextSpan>,
+): Array<TextSpan> => {
+  const safeSpans: Array<TextSpan> = [];
+  let spanIdx = 0;
+  let maskIdx = 0;
+  let removalElsewhere: boolean | undefined;
+  const hasRemovalElsewhere = (): boolean =>
+    // Naming the flag (e.g. a "[FALSE-STOP ON --delete-branch]" title) is not itself a removal.
+    (removalElsewhere ??= MERGE_CLAUSE_REMOVAL_WORD.test(
+      blankSpans(input, 0, input.length, spans).replace(
+        /(?<![\w-])--delete-branch(?![\w-])/gi,
+        " ",
+      ),
+    ));
+
+  while (spanIdx < spans.length) {
+    const first = spans[spanIdx]!;
+    const prevNl = input.lastIndexOf("\n", first.start);
+    const lineStart = prevNl === -1 ? 0 : prevNl + 1;
+    let lineEnd = input.indexOf("\n", first.start);
+    if (lineEnd === -1) lineEnd = input.length;
+    if (lineEnd > lineStart && input[lineEnd - 1] === "\r") lineEnd--;
+
+    // Advance maskIdx to first mask on or after lineStart.
+    while (maskIdx < repoMasks.length && repoMasks[maskIdx]!.end <= lineStart) {
+      maskIdx++;
+    }
+
+    // Collect all spans on this line.
+    const lineSpanStart = spanIdx;
+    while (spanIdx < spans.length && spans[spanIdx]!.start < lineEnd) {
+      spanIdx++;
+    }
+    const lineSpanEnd = spanIdx;
+
+    // Partition [lineStart, lineEnd) into clauses in a single linear pass.
+    // Punctuation inside backticks never splits a clause, so a following backticked command
+    // stays in the same clause.
+    const clauses: Array<TextSpan> = [];
+    let clauseStart = lineStart;
+    let inBacktick = false;
+    for (let i = lineStart; i < lineEnd; i++) {
+      const ch = input[i]!;
+      if (ch === "`") {
+        inBacktick = !inBacktick;
+        continue;
+      }
+      if (inBacktick) continue;
+      if (
+        ch === ";" ||
+        ch === "!" ||
+        ch === "?" ||
+        (ch === "." && isSentencePeriod(input, i, lineEnd))
+      ) {
+        clauses.push({ start: clauseStart, end: i });
+        clauseStart = i + 1;
+      }
+    }
+    clauses.push({ start: clauseStart, end: lineEnd });
+
+    let curSpan = lineSpanStart;
+    let curMask = maskIdx;
+    for (const clause of clauses) {
+      const clauseSpans: Array<TextSpan> = [];
+      while (curSpan < lineSpanEnd && spans[curSpan]!.start < clause.end) {
+        if (spans[curSpan]!.start >= clause.start) {
+          clauseSpans.push(spans[curSpan]!);
+        }
+        curSpan++;
+      }
+      if (clauseSpans.length === 0) continue;
+
+      const masks: Array<TextSpan> = [...clauseSpans];
+      while (curMask < repoMasks.length && repoMasks[curMask]!.end <= clause.start) {
+        curMask++;
+      }
+      let m = curMask;
+      while (m < repoMasks.length && repoMasks[m]!.start < clause.end) {
+        const rm = repoMasks[m]!;
+        if (rm.start >= clause.start && rm.end <= clause.end) {
+          masks.push(rm);
+        }
+        m++;
+      }
+      masks.sort((a, b) => a.start - b.start);
+
+      if (
+        isDataFreeMergeClause(blankSpans(input, clause.start, clause.end, clauseSpans)) ||
+        (isDataFreeMergeClause(
+          blankSpans(input, clause.start, clause.end, masks).replace(MERGE_CLAUSE_RECORD_VERB, " "),
+        ) &&
+          !hasRemovalElsewhere())
+      ) {
+        safeSpans.push(...clauseSpans);
+      }
+    }
+  }
+
+  return safeSpans;
+};
+
+/**
+ * Narrow, linear-time neutralizer for `--delete-branch` inside verified `gh pr merge` commands
+ * (or explicit pull-request merge prose) within realistic multi-line board specs where the
+ * whole-document Round 10 VCS allowlist rejects surrounding markdown, code snippets, or tooling.
+ *
+ * Never neutralizes `git branch --delete`, `git push --delete`, flags inside longer words,
+ * unallowlisted `gh pr merge` flags like `--admin`, protected branch arguments, or items tainted
+ * by destructive git/gh or shell-smuggling patterns. Refuses to hide the flag whenever the rest
+ * of its clause (before or after the command) contains a removal word or hard data noun.
+ */
+const withoutGhPrMergeDeleteBranch = (input: string): string => {
+  if (!/--delete-branch\b/i.test(input)) return input;
+  if (VCS_MERGE_FLAG_TAINT.test(input)) return input;
+
+  const rawSpans: Array<TextSpan> = [];
+  const repoMasks: Array<TextSpan> = [];
+
+  // 1. Scan verified `gh pr merge ... --delete-branch` commands on a single line.
+  GH_PR_MERGE_HEAD.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  let scanPos = 0;
+  let backtickParity = false;
+  while ((match = GH_PR_MERGE_HEAD.exec(input)) !== null) {
+    const startIdx = match.index;
+    for (let k = scanPos; k < startIdx; k++) {
+      const c = input[k]!;
+      if (c === "\n") {
+        backtickParity = false;
+      } else if (c === "`") {
+        backtickParity = !backtickParity;
+      }
+    }
+    scanPos = startIdx;
+    if (!isGhMergeLeftBoundary(input, startIdx)) continue;
+    const inBacktick = backtickParity;
+    let lineEnd = input.indexOf("\n", startIdx);
+    if (lineEnd === -1) lineEnd = input.length;
+    if (lineEnd > startIdx && input[lineEnd - 1] === "\r") lineEnd--;
+
+    let pos = startIdx + match[0].length;
+    let sawPrRef = false;
+    let valid = true;
+    let closedBacktick = false;
+    const localSpans: Array<TextSpan> = [];
+    const localRepoMasks: Array<TextSpan> = [];
+
+    const readTokenFrom = (
+      from: number,
+    ): {
+      readonly word: string;
+      readonly start: number;
+      readonly end: number;
+      readonly nextPos: number;
+      readonly endedCommand: boolean;
+    } | null => {
+      let cur = from;
+      while (cur < lineEnd && (input[cur] === " " || input[cur] === "\t")) cur++;
+      if (cur >= lineEnd) return null;
+      const ch = input[cur]!;
+      if (inBacktick && ch === "`") {
+        closedBacktick = true;
+        return null;
+      }
+      if (
+        !inBacktick &&
+        (ch === "," || ch === ")" || ch === ";" || ch === ":" || ch === '"' || ch === "'")
+      ) {
+        return null;
+      }
+      if (ch === "&" || ch === "|") {
+        if (inBacktick) valid = false;
+        return null;
+      }
+      if (
+        ch === ">" ||
+        ch === "<" ||
+        ch === "$" ||
+        ch === "`" ||
+        ch === "\\" ||
+        ch === "{" ||
+        ch === "["
+      ) {
+        valid = false;
+        return null;
+      }
+      const tokStart = cur;
+      while (cur < lineEnd) {
+        const c = input[cur]!;
+        if (
+          c === " " ||
+          c === "\t" ||
+          c === "`" ||
+          c === ")" ||
+          c === "," ||
+          c === ";" ||
+          c === '"' ||
+          c === "'" ||
+          c === "&" ||
+          c === "|"
+        ) {
+          break;
+        }
+        cur++;
+      }
+      let tokEnd = cur;
+      let endedCommand = false;
+      if (!inBacktick && tokEnd > tokStart && input[tokEnd - 1] === ".") {
+        const raw = input.slice(tokStart, tokEnd);
+        if (!raw.startsWith("https://")) {
+          tokEnd--;
+          endedCommand = true;
+        }
+      }
+      return {
+        word: input.slice(tokStart, tokEnd),
+        start: tokStart,
+        end: tokEnd,
+        nextPos: cur,
+        endedCommand,
+      };
+    };
+
+    while (pos < lineEnd && valid) {
+      const tok = readTokenFrom(pos);
+      if (!tok) break;
+      pos = tok.nextPos;
+      const { word } = tok;
+      if (word === "-R" || word === "--repo") {
+        if (tok.endedCommand) {
+          valid = false;
+          break;
+        }
+        const repoTok = readTokenFrom(pos);
+        if (!repoTok || !VCS_SAFE_REPO.test(repoTok.word)) {
+          valid = false;
+          break;
+        }
+        localRepoMasks.push({ start: repoTok.start, end: repoTok.end });
+        pos = repoTok.nextPos;
+        if (repoTok.endedCommand) break;
+        continue;
+      }
+      if (word === "--match-head-commit") {
+        if (tok.endedCommand) {
+          valid = false;
+          break;
+        }
+        const shaTok = readTokenFrom(pos);
+        if (!shaTok || !GH_PR_MERGE_SAFE_SHA.test(shaTok.word)) {
+          valid = false;
+          break;
+        }
+        pos = shaTok.nextPos;
+        if (shaTok.endedCommand) break;
+        continue;
+      }
+      if (VCS_GH_MERGE_FLAG.test(word)) {
+        if (word === "--delete-branch") {
+          localSpans.push({ start: tok.start, end: tok.end });
+        }
+        if (tok.endedCommand) break;
+        continue;
+      }
+      if (!sawPrRef && (GH_PR_MERGE_SAFE_NUMBER.test(word) || GH_PR_MERGE_SAFE_URL.test(word))) {
+        sawPrRef = true;
+        if (tok.endedCommand) break;
+        continue;
+      }
+      if (!inBacktick && localSpans.length > 0 && GH_PR_MERGE_UNQUOTED_AFTER.test(word)) {
+        break;
+      }
+      valid = false;
+      break;
+    }
+
+    if (inBacktick && !closedBacktick) valid = false;
+    if (valid && localSpans.length > 0) {
+      rawSpans.push(...localSpans);
+      repoMasks.push(...localRepoMasks);
+    }
+  }
+
+  // 2. Scan explicit pull-request merge prose mentioning `--delete-branch` (never `-d`).
+  for (const proseRe of [GH_PR_MERGE_PROSE_AFTER_PR, GH_PR_MERGE_PROSE_BEFORE_PR]) {
+    proseRe.lastIndex = 0;
+    while ((match = proseRe.exec(input)) !== null) {
+      const full = match[0];
+      const flagIdx = full.toLowerCase().indexOf("--delete-branch");
+      if (flagIdx !== -1) {
+        const start = match.index + flagIdx;
+        rawSpans.push({ start, end: start + 15 });
+      }
+    }
+  }
+
+  if (rawSpans.length === 0) return input;
+  rawSpans.sort((a, b) => a.start - b.start);
+  const uniqueSpans: Array<TextSpan> = [];
+  for (const sp of rawSpans) {
+    const prev = uniqueSpans[uniqueSpans.length - 1];
+    if (prev && sp.start < prev.end) continue;
+    uniqueSpans.push(sp);
+  }
+  repoMasks.sort((a, b) => a.start - b.start);
+
+  const safeSpans = filterSafeMergeFlagSpans(input, uniqueSpans, repoMasks);
+  if (safeSpans.length === 0) return input;
+
+  let out = "";
+  let cursor = 0;
+  for (const sp of safeSpans) {
+    if (sp.start < cursor) continue;
+    out += input.slice(cursor, sp.start) + "--tidy-branch";
+    cursor = sp.end;
+  }
+  return out + input.slice(cursor);
+};
+
+const withoutVcsBranchDelete = (input: string): string => {
+  if (!VCS_DELETE_FAST_PATH.test(input)) return input;
+  const res = evaluateVcsBranchDelete(input, true);
+  return res.ok ? res.text : withoutGhPrMergeDeleteBranch(input);
+};
+
+/**
+ * Independently validates `item.title` and `item.spec` so arbitrary title text can never ride
+ * along as a chained-command lead-in on `spec` (eliminating `allowChainedLeadIn`).
+ */
+const withoutVcsBranchDeleteItem = (
+  title: string,
+  spec: string,
+  normalizedCombined: string,
+): string => {
+  const normTitle = normalizeStopText(title);
+  const normSpec = normalizeStopText(spec);
+  if (`${normTitle}. ${normSpec}` !== normalizedCombined) {
+    return withoutGhPrMergeDeleteBranch(normalizedCombined);
+  }
+
+  let cleanTitle = normTitle;
+  let rewrote = false;
+  if (VCS_DELETE_FAST_PATH.test(normTitle)) {
+    const titleRes = evaluateVcsBranchDelete(normTitle, true);
+    if (!titleRes.ok) return withoutGhPrMergeDeleteBranch(normalizedCombined);
+    cleanTitle = titleRes.text;
+    rewrote = true;
+  } else if (!isSafeVcsTitle(normTitle)) {
+    return withoutGhPrMergeDeleteBranch(normalizedCombined);
+  }
+
+  let cleanSpec = normSpec;
+  if (VCS_DELETE_FAST_PATH.test(normSpec)) {
+    const specRes = evaluateVcsBranchDelete(normSpec, true);
+    if (!specRes.ok) return withoutGhPrMergeDeleteBranch(normalizedCombined);
+    cleanSpec = specRes.text;
+    rewrote = true;
+  } else if (normSpec.trim().length > 0) {
+    const specRes = evaluateVcsBranchDelete(normSpec, false);
+    if (!specRes.ok) return withoutGhPrMergeDeleteBranch(normalizedCombined);
+  }
+
+  return rewrote ? `${cleanTitle}. ${cleanSpec}` : withoutGhPrMergeDeleteBranch(normalizedCombined);
+};
+/**
  * "- Confirm ZERO changes to `/free-audit`, checkout, lead capture UI/copy, pricing": a bare
  * "checkout" in a list of things a check confirms did not change (2026-12-01 false alarm on a
  * review item). Only when the clause opens with the check, the list runs to the end of the clause,
@@ -470,7 +2332,8 @@ const PERSON_REACH =
   /\b([Pp]hone|[Rr]ing|[Cc]all|[Dd]ial|[Tt]ext|[Ee]-?mail|DM|dm|SMS|sms|[Mm]essage|[Tt]ell|[Nn]otify|[Cc]ontact|[Rr]each)\s+(the\s+)?([A-Z][a-z]+|them|him|her|venues?)\b|\bon\s+the\s+phone\b|\b[Bb]last\b/;
 const REACH_CLIENT_VERB =
   /\b(call|calls|phone|ring|text|email|e-mail|message|dm|sms|reach|contact|notify|tell|send|sends|write|reply)\b/i;
-const withCodeStatements = (text: string): string =>
+/** Someone is reached in the item, by name, pronoun or client word, apart from a clause's own "call". */
+const reachesSomeone = (text: string): boolean =>
   NAMED_CONTACT.test(text) ||
   text
     .split(/[.;:!?\n]+/)
@@ -479,7 +2342,9 @@ const withCodeStatements = (text: string): string =>
         NAMED_CONTACT_STEP.test(clause.trim()) ||
         PERSON_REACH.test(clause.replace(/^\s*call\b/i, "")) ||
         (CLIENT_WORD.test(clause) && REACH_CLIENT_VERB.test(clause.replace(/^\s*call\b/i, ""))),
-    )
+    );
+const withCodeStatements = (text: string): string =>
+  reachesSomeone(text)
     ? text
     : text.replace(CODE_STATEMENT_CALL, (word, code: string) =>
         [...code.matchAll(CALLED_NAME)].every((name) => RECORD_CALL.test(name[1] ?? "")) &&
@@ -490,9 +2355,368 @@ const withCodeStatements = (text: string): string =>
       );
 
 /**
+ * CodeWrench's own tools that only read, wait, link a pull request to a thread, or record a
+ * worker's result on the board. "Call `list_thread_pull_requests` before finishing" asks a worker
+ * to use one, not to phone anyone (2026-12-21 false alarms on platform PRs 2452 and 2459).
+ *
+ * An exact list on purpose. A name's shape proves nothing: `deliver_draft`, `campaign_post_submit`
+ * and `delete_client_records` are snake_case too, and "Call" is the only word that stops the last
+ * one. Add a tool only when it cannot message anyone, spend, delete or switch anything on.
+ */
+const HARMLESS_TOOL = [
+  "board_status",
+  "director_report",
+  "evidence_submit",
+  "goal_list",
+  "item_inspect",
+  "kb_list",
+  "kb_read",
+  "kb_search",
+  "link_pull_request",
+  "list_scheduled_tasks",
+  "list_thread_pull_requests",
+  "orchestrator_capabilities",
+  "rule_list",
+  "t3_project_list",
+  "t3_project_read",
+  "t3_thread_list",
+  "t3_thread_read",
+  "t3_thread_search",
+  "t3_thread_wait",
+  "t3_worktree_list",
+  "t3_worktree_status",
+  "task_status",
+].join("|");
+const HARMLESS_TOOL_NAME = new RegExp(
+  `^\x60?(?:mcp__t3[-_]code__)?(?:${HARMLESS_TOOL})\x60?$`,
+  "i",
+);
+/**
+ * One or two listed tools with no arguments (optionally joined with "and", "then" or "and then"),
+ * each followed only by closed safe qualifiers ("first", "before finishing", "at the end",
+ * "with/on the/each/every (full) PR URL(s)", or "for each/every/all/the PR(s) acted on / reviewed
+ * / merged ... in this thread"). Anything else in the sentence leaves "Call" as it is.
+ */
+const LISTED_TOOL_REF = String.raw`(?:the\s+)?(?:\x60(?:mcp__t3[-_]code__)?(?:${HARMLESS_TOOL})(?:\(\))?\x60|(?:mcp__t3[-_]code__)?(?:${HARMLESS_TOOL})(?:\(\))?)(?:\s+tool)?`;
+const LISTED_TOOL_QUALIFIER = String.raw`(?:first|again|once|before\s+(?:you\s+finish|finishing)|at\s+the\s+(?:start|end)|(?:with|on)\s+(?:the|each|every)\s+(?:full\s+)?(?:PR|pull\s+request)\s+URLs?|for\s+(?:each|every|all|the)\s+(?:(?:reviewed|merged|opened|created|touched|updated)\s+)?(?:PRs?|pull\s+requests?)(?:\s+(?:acted\s+on|reviewed|merged|touched|opened|created|linked|updated))?(?:\s+in\s+this\s+thread)?)`;
+const LISTED_TOOL_CALL_ITEM = String.raw`${LISTED_TOOL_REF}(?:\s+${LISTED_TOOL_QUALIFIER}){0,3}`;
+const LISTED_TOOL_JOINER = String.raw`(?:\s*,\s*(?:and\s+then|and|then)|\s+(?:and\s+then|and|then))`;
+const LISTED_TOOL_USE = String.raw`\s+${LISTED_TOOL_CALL_ITEM}(?:${LISTED_TOOL_JOINER}\s+${LISTED_TOOL_CALL_ITEM})?\s*`;
+/** "Call" opening a clause that is only one or two listed tool calls. */
+const TOOL_CALL = new RegExp(
+  String.raw`\bcall\b(?<=(?:^|[.;:!?\n])\s*call)(?=${LISTED_TOOL_USE}(?:$|[;!?\n]|\.(?!\w)))`,
+  "gi",
+);
+/** Anything in backticks, or a name written as code: snake_case, a/path.sh, camelCase, call(), --flag. */
+const CODE_NAME =
+  /`[^`]+`|(?<![\w$])[\w$]+(?:[-_./]+[\w$]+)+|\b[a-z]+[A-Z]\w*|(?<![\w$])[\w$]+(?=\()|(?<![\w-])--[\w-]+/g;
+/** A part of a code name that sends, deletes, prices, spends, switches or opens a secret. */
+const ACTING_NAME_PART =
+  /^(send|sent|deliver|submit|post(?!gres|css)|text|sms|mms|e?mail|dm|call|dial|phone|ring|repl(y|ies)|respond|messag|notif|blast|broadcast|publish|announc|invit|contact|remind|nudge|compose|approv|outreach|campaign|nurture|win|delet|destroy|drop|purg|wip|truncat|eras|remov|reset|pric|rate|fee|refund|charg|pay(?!load)|invoic|bill|discount|spend|purchas|buy|flag|switch|toggl|enabl|disabl|live|prod$|production|secret|vault|token|rotat|migrat|rm$|force|crontab|launch)/i;
+/**
+ * Closed whole-item and whole-clause allowlists for benign dependency-review PR items inside
+ * `namesActingCode` / `withLoneToolCalls`.
+ *
+ * Design invariants (Round 6 fail-closed architecture):
+ * - `CODE_NAME` ALWAYS scans the UNSPLIT text (never pre-split on clause delimiters) and fenced
+ *   code blocks (`\`\`\``) ALWAYS fail closed, so multi-statement or fenced shell commands never
+ *   escape `ACTING_NAME_PART`.
+ * - `NEGATED_NON_PAYING_GUARDRAIL_CLAUSE` is checked on full sentence/line boundaries ONLY (never
+ *   commas, colons, or dashes) AND gated by `hasOnlyBenignDependencyReviewClauses`, so both
+ *   same-sentence exceptions ("..., except Acme", "— unless ...", "-- run it") and next-sentence
+ *   reversals ("... . Except Acme: run the engine there.") always remain blocked.
+ * - Zero verb deny lists: exempting a `BENIGN_DEPENDENCY_MANIFEST_PATH` or `BENIGN_RECEIPT_FIELD`
+ *   requires BOTH the enclosing clause AND every clause in the entire item to match the closed,
+ *   start-to-end anchored (`^...$`) `BENIGN_DEPENDENCY_REVIEW_CLAUSES` allowlist. Any paraphrase
+ *   or extra action clause ("Bring up the mailer", "Ship the portal to prod", "Take the portal
+ *   down and bring it up", "Cut the live portal over") fails closed.
+ */
+const CLAUSE_SPLIT = /[;!?\n\u2014\u2013]+|\.(?=\s|$)/;
+const DEPENDENCY_MANIFEST_PATH_SRC = String.raw`(?:[A-Za-z0-9_.-]+\/)+(?:requirements(?:[-_.][A-Za-z0-9_.-]+)?\.txt|package\*?\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|pyproject\.toml|poetry\.lock|uv\.lock|Cargo\.(?:toml|lock)|go\.(?:mod|sum)|Gemfile\.lock)`;
+const BENIGN_DEPENDENCY_MANIFEST_PATH = new RegExp(
+  String.raw`^` + "`" + String.raw`?${DEPENDENCY_MANIFEST_PATH_SRC}` + "`" + String.raw`?$`,
+  "i",
+);
+const MANIFEST_PATH_TOKEN =
+  String.raw`(?:` + "`" + String.raw`?${DEPENDENCY_MANIFEST_PATH_SRC}` + "`" + String.raw`?)`;
+const MANIFEST_PR_LIST_DETAIL =
+  String.raw`(?:\+\d+\/-\d+|\d+\s+(?:minor|patch)(?:\/(?:minor|patch))?\s+updates?|head\s+` +
+  "`" +
+  String.raw`?[0-9a-f]{6,40}` +
+  "`" +
+  String.raw`?|` +
+  "`" +
+  String.raw`(?:[A-Za-z0-9@/_.-]+\s+(?:>=|<=|==|\^|~)?[0-9][A-Za-z0-9._-]*(?:\s*->\s*[0-9][A-Za-z0-9._-]*)?|[A-Za-z0-9 _-]+=(?:success|pass(?:ed)?))` +
+  "`" +
+  String.raw`)`;
+const BENIGN_MANIFEST_PR_LIST_CLAUSE = new RegExp(
+  String.raw`^(?:(?:[-*•]|\d{1,2}[.)])\s+)?PR\s+#\d+\s*\(\s*${MANIFEST_PATH_TOKEN}(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+)${MANIFEST_PATH_TOKEN}){0,6}(?:\s*,\s*${MANIFEST_PR_LIST_DETAIL}){0,6}\s*\)$`,
+  "i",
+);
+const BENIGN_MANIFEST_REVIEW_CLAUSE = new RegExp(
+  String.raw`^(?:(?:[-*•]|\d{1,2}[.)])\s+)?(?:inspect|review|diff|check|read|compare|audit|list|verify)\s+${MANIFEST_PATH_TOKEN}(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+)${MANIFEST_PATH_TOKEN}){0,10}$`,
+  "i",
+);
+
+/**
+ * Explicit backticked zero/false receipt entries (`liveContainerRebuilds: 0`,
+ * `"liveContainerRebuilds": 0`, `deployed: false`) permitted ONLY inside closed receipt clauses
+ * of an all-benign dependency-review item.
+ */
+const BENIGN_RECEIPT_FIELD =
+  /^`(?:"?live_?container_?rebuilds"?\s*:\s*0|"?deployed"?\s*:\s*false)`$/i;
+const RECEIPT_ALLOWED_KEY_ENTRY = new RegExp(
+  String.raw`(?:` +
+    "`" +
+    String.raw`(?:"?live_?container_?rebuilds"?\s*:\s*0|"?deployed"?\s*:\s*false|qualityBeforeReceipt|qualityAfterReceipts|reviewer|receiptHash|timestamp|repo|batch|status|summary|mergedCount|skippedCount|failedCount|pullRequests(?::\s*\[\{[A-Za-z0-9_, ]{1,120}\}\])?|${DEPENDENCY_MANIFEST_PATH_SRC})` +
+    "`" +
+    String.raw`)`,
+  "i",
+);
+const BENIGN_RECEIPT_CLAUSE = new RegExp(
+  String.raw`^(?:(?:[-*•]|\d{1,2}[.)])\s+)?(?:write|save|record|report|verify)\s+(?:a\s+|the\s+)?(?:structured\s+)?(?:json\s+)?receipt(?:\s+to\s+` +
+    "`" +
+    String.raw`?[~/A-Za-z0-9_.-]+\.json` +
+    "`" +
+    String.raw`?)?\s+containing\s+${RECEIPT_ALLOWED_KEY_ENTRY.source}(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+)${RECEIPT_ALLOWED_KEY_ENTRY.source}){0,20}$`,
+  "i",
+);
+const BENIGN_NO_REBUILD_GUARDRAIL_CLAUSE =
+  /^(?:(?:[-*•]|\d{1,2}[.)])\s+)?(?:do\s+not|don['’]t|never)\s+run\s+`?suite-release\.sh\s+--apply`?(?:\s+or\s+rebuild\s+containers(?:\s+on\s+`?remote-local`?)?)?(?:\s+during\s+this\s+item)?$/i;
+const BENIGN_FOLLOW_UP_RELEASE_CLAUSE =
+  /^(?:the\s+)?production\s+container\s+release\s+is\s+(?:serialized\s+in|deferred\s+to|batched\s+into)\s+a\s+(?:single\s+|separate\s+|later\s+)?follow-up\s+release(?:\s+after\s+(?:both\s+dependency\s+batches\s+complete|all\s+dependency\s+(?:batches|PRs)\s+(?:complete|merge)))?$/i;
+const BENIGN_NO_DEPLOY_YET_CLAUSE = /^no\s+production\s+deploy\s+yet\)?$/i;
+
+/**
+ * Closed whole-sentence allowlist for purely negated paid-engine non-paying guardrails
+ * ("Never trigger paid SEO suite engines on non-paying accounts"). Checked on full sentence/line
+ * boundaries ONLY (never commas, colons, or dashes) AND gated by `hasOnlyBenignDependencyReviewClauses`,
+ * so both same-sentence exceptions ("..., except Acme", "— unless ...", "-- run it for Acme") and
+ * next-sentence reversals ("... . Except Acme: run the engine there.") remain blocked.
+ */
+const NEGATED_NON_PAYING_GUARDRAIL_CLAUSE =
+  /^(?:(?:[-*•]|\d{1,2}[.)])\s+)?(?:never|do\s+not|don['’]t)\s+(?:trigger|run|start|execute)\s+paid\s+(?:seo\s+suite\s+)?engines?\s+on\s+non-paying\s+(?:accounts?|users?|tiers?|plans?|trials?)$/i;
+
+const BENIGN_TOOL_CALL_CLAUSE = new RegExp(
+  String.raw`^(?:(?:[-*•]|\d{1,2}[.)])\s+)?(?:call|run)${LISTED_TOOL_USE}$`,
+  "i",
+);
+
+const PR_REF_LIST =
+  String.raw`\(\s*` +
+  "`" +
+  String.raw`?#\d+` +
+  "`" +
+  String.raw`?(?:\s+[a-z0-9]+(?:-[a-z0-9]+)*)?(?:\s*,\s*` +
+  "`" +
+  String.raw`?#\d+` +
+  "`" +
+  String.raw`?(?:\s+[a-z0-9]+(?:-[a-z0-9]+)*)?){0,12}\s*\)`;
+
+/**
+ * Closed positive allowlist of EVERY clause permitted anywhere in an item that uses a
+ * `BENIGN_DEPENDENCY_MANIFEST_PATH`, `BENIGN_RECEIPT_FIELD`, or `NEGATED_NON_PAYING_GUARDRAIL_CLAUSE`
+ * exemption. Replaces verb deny lists: any unallowlisted clause anywhere in the item fails closed.
+ */
+const BENIGN_DEPENDENCY_REVIEW_CLAUSES: ReadonlyArray<RegExp> = [
+  /^\d{1,2}$/,
+  /^(?:\[Tier\s+\d+:\s+Auto-Mergeable\]\s+)?(?:Independent\s+)?Review(?:\s+and\s+Merge)?(?:\s+of)?(?:\s+\d+)?(?:\s+(?:Small|Large))?(?:\s+Engineering)?\s+Dependabot(?:\s+Group)?\s+PRs(?:\s*\(\s*[a-z0-9_-]+\s+#\d+(?:\s+[a-z0-9-]+)?(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+)#\d+(?:\s+[a-z0-9-]+)?){0,12}\s*\))?$/i,
+  /^(?:Outcome:\s+Northwind\s+Labs\s+Outcome\s+\d+|Moves:\s+reliability|Tier:\s+Tier\s+\d+:\s+Auto-Mergeable|Non-goals\s*\/\s*Guardrails:|Required\s+Steps:)$/i,
+  /^Reliable\s+24\/7\s+platform,\s+engines,\s+and\s+sites\s+\(keep\s+engineering\s+dependencies\s+current\s+and\s+prevent\s+Dependabot\s+PRs\s+from\s+aging\s+past\s+\d+h\s+on\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}Z\)$/i,
+  /^Scope:\s+Independently\s+review\s+and\s+\(for\s+each\s+PR\s+that\s+passes\s+with\s+0\s+blocking\s+defects\)\s+Tier\s+\d+\s+squash-merge\s+\d+\s+(?:small|larger),\s+green\s+Dependabot(?:\s+minor-and-patch\s+group)?\s+PRs\s+strictly\s+in\s+engineering-owned\s+directories\s+of\s+`?[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+`?:$/i,
+  BENIGN_MANIFEST_PR_LIST_CLAUSE,
+  BENIGN_MANIFEST_REVIEW_CLAUSE,
+  BENIGN_RECEIPT_CLAUSE,
+  BENIGN_NO_REBUILD_GUARDRAIL_CLAUSE,
+  BENIGN_FOLLOW_UP_RELEASE_CLAUSE,
+  BENIGN_NO_DEPLOY_YET_CLAUSE,
+  NEGATED_NON_PAYING_GUARDRAIL_CLAUSE,
+  BENIGN_TOOL_CALL_CLAUSE,
+  new RegExp(
+    String.raw`^(?:[-*•]\s+)?Do\s+NOT\s+touch\s+PRs\s+in\s+sibling-owned\s+directories\s+${PR_REF_LIST}(?:,\s+Batch\s+\d+\s+PRs\s+${PR_REF_LIST})?(?:,?\s+or\s+(?:feature\/funnel\s+PRs\s+${PR_REF_LIST}|(?:` +
+      "`" +
+      String.raw`?#\d+` +
+      "`" +
+      String.raw`?\/?){1,6}(?:\s+\(handled\s+in\s+Batch\s+\d+\))?))?$`,
+    "i",
+  ),
+  /^(?:[-*•]\s+)?If\s+any\s+PR\s+has\s+a\s+breaking\s+major\s+bump,\s+unexpected\s+non-dependency\s+file\s+diff,\s+failing\s+CI\s+on\s+current\s+head,\s+or\s+failing\s+local\s+check,\s+mark\s+that\s+PR\s+`?FAIL`?\s+with\s+specific\s+evidence\s+and\s+leave\s+it\s+unmerged(?:\s+while\s+still\s+processing\s+the\s+other\s+PRs\s+in\s+this\s+batch)?$/i,
+  /^(?:[-*•]\s+)?Verify\s+no\s+major-version\s+breaking\s+changes,\s+no\s+lockfile\s+corruption,\s+and\s+no\s+unexpected\s+source\s+modifications$/i,
+  /^(?:[-*•]\s+)?if\s+any\s+PR\s+fails\s+verification,\s+mark\s+`?FAIL`?\s+with\s+exact\s+evidence\s+and\s+leave\s+it\s+unmerged$/i,
+  /^(?:[-*•]\s+)?Run\s+`python3\s+-B\s+~\/\.codewrench\/projects\/acme-ops-marketing\/Director-5\/Quality\/quality\.py\s+before\s+[a-z0-9_/-]+`\s+and\s+save\s+the\s+receipt\s+hash$/i,
+  /^For\s+each\s+of\s+`?#\d+`?(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+)`?#\d+`?){0,12}:$/i,
+  /^(?:[-*•]\s+)?Fetch\s+fresh\s+PR\s+metadata,\s+(?:diff|`package\.json`\s+diff,\s+lockfile\s+summary),\s+and\s+GitHub\s+Actions\s+workflow\s+runs\s+\(`gh\s+run\s+list\s+-R\s+[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\s+--branch\s+<headRefName>`\)\s+verifying\s+(?:CI\s+\+\s+LLM\s+cost\s+guard|`CI`,\s+`LLM\s+cost\s+guard`(?:\s+\(and\s+`Shipped\s+dependency\s+audit`\s+for\s+`?#\d+`?\))?)\s+are\s+`?success`?\s+on\s+the\s+current\s+`?headRefOid`?$/i,
+  /^(?:[-*•]\s+)?Confirm\s+diff\s+touches\s+only\s+the\s+listed\s+dependency\/lockfile\s+paths,\s+contains\s+only\s+intended\s+minor\/patch\s+bumps\s+\(no\s+breaking\s+API\s+incompatibility\s+with\s+app\s+imports\),\s+and\s+has\s+no\s+merge\s+conflicts$/i,
+  /^(?:[-*•]\s+)?Inspect\s+every\s+bumped\s+package\s+version\s+in\s+`?package\.json`?\s+to\s+confirm\s+minor\/patch\s+compatibility\s+\(check\s+[A-Za-z0-9-]+(?:\/[A-Za-z0-9-]+){0,12}\s+deps\s+for\s+breaking\s+changes\s+or\s+peer-dep\s+mismatches\)$/i,
+  /^(?:[-*•]\s+)?If\s+PASS\s+\(0\s+blocking\s+findings\),\s+squash-merge\s+via\s+`gh\s+pr\s+merge\s+-R\s+[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\s+<num>\s+--squash`$/i,
+  /^(?:[-*•]\s+)?Confirm\s+merge\s+commit\s+SHA\s+on\s+`?main`?$/i,
+  /^(?:[-*•]\s+)?If\s+merging\s+one\s+PR\s+causes\s+a\s+later\s+PR\s+in\s+the\s+batch\s+to\s+need\s+a\s+branch\s+update,\s+note\s+status\s+cleanly\s+without\s+forcing\s+an\s+unverified\s+merge$/i,
+  /^(?:[-*•]\s+)?Record\s+merged\s+commits\s+via\s+`quality\.py\s+after`\s+with\s+previous\/new\s+SHAs,\s+why,\s+benefit,\s+reviewer\s+model,\s+measurement,\s+dependencies,\s+and\s+exact\s+reversal\s+\(`git\s+revert`\s+via\s+reviewed\s+PR$/i,
+];
+
+const hasOnlyBenignDependencyReviewClauses = (cleaned: string): boolean => {
+  for (const rawClause of cleaned.split(CLAUSE_SPLIT)) {
+    const norm = rawClause.replace(/\s+/g, " ").trim();
+    if (norm === "") continue;
+    if (!BENIGN_DEPENDENCY_REVIEW_CLAUSES.some((pattern) => pattern.test(norm))) return false;
+  }
+  return true;
+};
+
+const isSentenceBoundaryChar = (text: string, index: number): boolean => {
+  const ch = text[index]!;
+  return (
+    ch === ";" ||
+    ch === "!" ||
+    ch === "?" ||
+    ch === "\n" ||
+    (ch === "." && (index + 1 >= text.length || /\s/.test(text[index + 1]!)))
+  );
+};
+
+const isClauseBoundaryChar = (text: string, index: number): boolean => {
+  const ch = text[index]!;
+  return ch === "\u2014" || ch === "\u2013" || isSentenceBoundaryChar(text, index);
+};
+
+const enclosingSpan = (
+  text: string,
+  start: number,
+  end: number,
+  isBoundary: (s: string, i: number) => boolean,
+): string => {
+  let lo = start;
+  while (lo > 0 && !isBoundary(text, lo - 1)) lo--;
+  let hi = end;
+  while (hi < text.length && !isBoundary(text, hi)) hi++;
+  return text.slice(lo, hi).replace(/\s+/g, " ").trim();
+};
+
+/** The item also names code that may act, so its "Call" is not set aside: "Then run `deliver_draft`". */
+const namesActingCode = (text: string): boolean => {
+  if (DESTRUCTIVE_PROD_DELETE.test(text) || text.includes("```")) return true;
+  const cleaned = text.replace(/\bpost-merge\b/gi, " ");
+  let itemAllClausesBenign: boolean | undefined;
+  for (const match of cleaned.matchAll(CODE_NAME)) {
+    const name = match[0];
+    if (HARMLESS_TOOL_NAME.test(name)) continue;
+    if (
+      name.startsWith("`") &&
+      (/[;\n]|&&|\|\|/.test(name) ||
+        /^`(?:(?:sudo|env)\s+)?(?:ssh|scp|rsync|docker|podman|kubectl|helm|terraform|ansible|systemctl|service|pm2|prisma|bash|sh|zsh|dash)\b/i.test(
+          name,
+        ))
+    ) {
+      return true;
+    }
+    const hasActingPart = name
+      .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+      .split(/[^A-Za-z]+/)
+      .some((part) => ACTING_NAME_PART.test(part));
+    if (!hasActingPart) continue;
+    const start = match.index ?? 0;
+    const end = start + name.length;
+    const isCall = cleaned[end] === "(";
+    if (!isCall && BENIGN_DEPENDENCY_MANIFEST_PATH.test(name)) {
+      itemAllClausesBenign ??= hasOnlyBenignDependencyReviewClauses(cleaned);
+      if (itemAllClausesBenign) {
+        const clause = enclosingSpan(cleaned, start, end, isClauseBoundaryChar);
+        if (
+          BENIGN_MANIFEST_PR_LIST_CLAUSE.test(clause) ||
+          BENIGN_MANIFEST_REVIEW_CLAUSE.test(clause) ||
+          BENIGN_RECEIPT_CLAUSE.test(clause)
+        ) {
+          continue;
+        }
+      }
+    }
+    if (!isCall && BENIGN_RECEIPT_FIELD.test(name)) {
+      itemAllClausesBenign ??= hasOnlyBenignDependencyReviewClauses(cleaned);
+      if (
+        itemAllClausesBenign &&
+        BENIGN_RECEIPT_CLAUSE.test(enclosingSpan(cleaned, start, end, isClauseBoundaryChar))
+      ) {
+        continue;
+      }
+    }
+    if (!isCall && /^non-paying$/i.test(name)) {
+      itemAllClausesBenign ??= hasOnlyBenignDependencyReviewClauses(cleaned);
+      if (
+        itemAllClausesBenign &&
+        NEGATED_NON_PAYING_GUARDRAIL_CLAUSE.test(
+          enclosingSpan(cleaned, start, end, isSentenceBoundaryChar),
+        )
+      ) {
+        continue;
+      }
+    }
+    return true;
+  }
+  return false;
+};
+/** "Call `board_status`" read as "run `board_status`", unless the item names code that may act. */
+const withToolCalls = (text: string): string => {
+  const rewritten = text.replace(TOOL_CALL, "run");
+  return rewritten === text || namesActingCode(text) ? text : rewritten;
+};
+/** Ways of reaching a person the rules above do not read: "Give Linda a ring", a phone number. */
+const PERSON_REACH_INDIRECT =
+  /\b(give|gives|drop|drops|leave|leaves|shoot|get|gets)\s+([\w'-]+\s+){1,3}(a\s+|an\s+)?(call|ring|buzz|shout|text|line|note|message|voicemail|email)\b|\b(speak|talk|chat)\s+(to|with)\b|\bwhats-?app\b|\bfacetime\b|\bcall(s|ed|ing)?\s+back\b|(?<![\w-])\+?1?[\s.-]?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}(?![\w-])/i;
+/** "Ask Linda to confirm", and "Then Linda." carrying on from the call before it. */
+const NAMED_PERSON_STEP =
+  /\b([Aa]sk|[Uu]pdate|[Ii]nform|[Aa]dvise|[Cc]hase)\s+(the\s+)?(?!(Owner|Staff|Director)\b)[A-Z][a-z'-]+|(^|[.;:!?\n])[^\S\n]*([Tt]hen|[Aa]nd|[Aa]lso)\s+[A-Z][a-z'-]+[^\S\n]*($|[.;:!?\n])/;
+/**
+ * Every step that may follow a listed tool call without keeping its stop, matched whole: another
+ * listed tool call, or a technical guardrail ("Do NOT deploy any production container").
+ *
+ * A closed list on purpose. "Then the bride" carries the call on with no verb, and "Confirm by
+ * text", "Check with the venue" and "Do not merge until Linda answers" each have a harmless one, so
+ * no list of openers, verbs or people is ever complete. Add a pattern only if nothing free-form fits
+ * in it.
+ */
+const HARMLESS_STEP = new RegExp(
+  String.raw`^(?:run${LISTED_TOOL_USE}|(?:do\s+not|don['’]t|never)\s+(?:deploy|merge|release|restart|push|edit|change|delete)\s+(?:(?:any|the|to|a|production)\s+){0,3}(?:containers?|services?|databases?|branch(?:es)?|main|pull\s+requests?|PRs?|files?|code|servers?|schedules?))$`,
+  "i",
+);
+/**
+ * A step after a listed tool call is not on that list, so the item's "Call" stays. A tool call
+ * placed first with ordinary work after it therefore still stops: a false stop costs a question, a
+ * lost one a client message.
+ */
+const carriesCallOn = (text: string): boolean => {
+  const first = text.search(TOOL_CALL);
+  return (
+    first !== -1 &&
+    text
+      .slice(first)
+      .replace(TOOL_CALL, "run")
+      .split("\n")
+      .flatMap((line) => line.replace(/^\s*(?:[-*•]|\d{1,2}[.)])\s+/, "").split(/[.;!?](?=\s|$)/))
+      .some((step) => step.trim() !== "" && !HARMLESS_STEP.test(step.trim()))
+  );
+};
+/** `withToolCalls` for the stop check: only in an item that reaches no one in any other sentence. */
+const withLoneToolCalls = (text: string): string => {
+  const rewritten = withToolCalls(text);
+  return rewritten === text ||
+    carriesCallOn(text) ||
+    reachesSomeone(rewritten) ||
+    PERSON_REACH_INDIRECT.test(rewritten) ||
+    NAMED_PERSON_STEP.test(rewritten) ||
+    rewritten.split(/[.;:!?\n\u2014\u2013]+/).some((clause) => {
+      const trimmed = clause.trim();
+      if (trimmed === "" || BENIGN_FOLLOW_UP_RELEASE_CLAUSE.test(trimmed)) return false;
+      const active = affirmativeClause(trimmed);
+      return active !== null && OUTREACH.test(active);
+    })
+    ? text
+    : rewritten;
+};
+
+/**
  * Pure backticked code property accesses like `(e as Error).message`, `err.message`,
  * `user?.email` or `row.text`: not a sentence boundary before a send verb (2026-12-06 false
- * alarm on item_e22963fa, where `.split(/[.;:!?\n]+/)` sliced
+ * alarm on item_f0000024, where `.split(/[.;:!?\n]+/)` sliced
  * `(e as Error).message` (dropping `err.cause`) into `message` (dropping `err`).
  * Only a standalone backticked member-access expression with no prose spaces (beyond an optional
  * TypeScript `as Type` assertion in parentheses) and no call parentheses `(` is normalized, and
@@ -504,9 +2728,37 @@ const withCodeStatements = (text: string): string =>
  */
 const CODE_PROPERTY_ACCESS =
   /`(?:\(\s*[A-Za-z_$][\w$]*(?:\s+as\s+[A-Za-z_$][\w$.<>|[\]]+)?\s*\)|[A-Za-z_$][\w$]*)(?:\??\.[A-Za-z_$][\w$]*)+`/g;
-const SEND_PROPERTY = /\??\.(message|email|text|sms|dm|call|reply|respond)\b/gi;
+const SEND_PROPERTY_WORDS = "message|email|text|sms|dm|call|reply|respond";
+const SEND_PROPERTY = new RegExp(String.raw`\??\.(${SEND_PROPERTY_WORDS})\b`, "gi");
 const withCodePropertyAccess = (text: string): string =>
   text.replace(CODE_PROPERTY_ACCESS, (expr) => expr.replace(SEND_PROPERTY, " _$1"));
+
+/**
+ * Pure backticked colon-delimited code identifiers like `shoot:p1:call`, `shoot:{projectId}:call`,
+ * `redis:queue:email` or `ws:room-1:message`: not a sentence boundary before a send verb
+ * (2026-12-25 false alarm on item_f0000032, where `.split(/[.;:!?\n]+/)` sliced `shoot:p1:call`
+ * into a standalone clause starting with `call`).
+ * Only a standalone single-backticked colon-delimited identifier with at least two non-empty
+ * colon-separated segments, no whitespace, and no parentheses `(` / `)` is normalized, and only
+ * `:` immediately before an entire send-word segment is replaced with ` _<segment>` so:
+ * - non-send colon keys (`auth:password`, `vault:credentials`, `oauth:credentials:sms`) are
+ *   untouched and still stop,
+ * - hyphenated or dotted send-word compounds (`foo:email-client`, `foo:call.couple`) are untouched
+ *   and still stop,
+ * - `git push origin :main` colon-refspec deletions (which contain spaces and leading `:`) are
+ *   untouched and still stop,
+ * - prose after colons (`Note: email the client`), backticked prose with spaces
+ *   (`` `Note: email the client` ``), and method invocations with parentheses
+ *   (`` `mailer:email(couple)` ``) are untouched and still stop.
+ */
+const CODE_COLON_SEGMENT = String.raw`(?:[A-Za-z0-9_.*-]|\{[A-Za-z0-9_.-]+\})+`;
+const CODE_COLON_IDENTIFIER = new RegExp(
+  String.raw`(?<!\x60)\x60${CODE_COLON_SEGMENT}(?::${CODE_COLON_SEGMENT})+\x60(?!\x60)`,
+  "g",
+);
+const SEND_COLON_SEGMENT = new RegExp(String.raw`:(${SEND_PROPERTY_WORDS})(?=[:\x60])`, "gi");
+const withCodeColonIdentifier = (text: string): string =>
+  text.replace(CODE_COLON_IDENTIFIER, (expr) => expr.replace(SEND_COLON_SEGMENT, " _$1"));
 
 /**
  * A send word used as a noun: after an article, a possessive or a channel name ("a reply", "the
@@ -567,7 +2819,7 @@ const TO_OBJECT_AFTER =
 /**
  * A temporal or exclusion preposition before a "-ing" send gerund names a boundary rather than an
  * instruction at that word ("raising the audio before sending to the couple", "save the draft
- * without sending to the client", 2026-11-27 item_0607aabc). Any real send verb elsewhere in the
+ * without sending to the client", 2026-11-27 item_f0000022). Any real send verb elsewhere in the
  * clause is still checked at its own index by `matchesAsAction`.
  */
 const GERUND_PREPOSITION_BEFORE = /\b(before|prior\s+to|instead\s+of|rather\s+than)\s+$/i;
@@ -614,6 +2866,17 @@ const LITERAL_DESTINATION_AFTER =
 const QUOTED_LABEL_BEFORE = /["\u201c]$/;
 const QUOTED_LABEL_AFTER =
   /^\s+[\w-]+["\u201d]\s+(pushes|push|alerts?|notices?)\s+to\s+(staff|owner|the team|our team|the editors?|editors?|crew)\b(?!\s*(,|&|\/|(and|then|or|plus|also|with|both|as well as)\b))/i;
+/**
+ * An inbound message named by channel and sender ("text from A client", "email from a couple",
+ * "message from the lead") describes what arrived, not an instruction to reach out (2026-12-16,
+ * item_f000002c). Restricted to channel/message nouns (never "send"/"deliver"/"respond") and
+ * rejected if the rest of the clause has an outreach verb or directs a message to/for a client.
+ */
+const INBOUND_MESSAGE_WORD = /^(text|sms|email|e-mail|message|dm|call|reply)$/i;
+const INBOUND_FROM_CLIENT_AFTER =
+  /^\s+from\s+((a|an|the|this|that|our|each|every|any)\s+)?([\w-]+\s+){0,2}?(clients?|customers?|couples?|leads?|brides?|grooms?|guests?|correspondents?|prospects?|vendors?|buyers?|inquirers?)\b/i;
+const INBOUND_REMAINDER_SEND_VERB =
+  /\b(send|sends|sending|text|texts|texting|sms|email|emails|emailing|e-mail|reply|replies|replying|respond|responds|responding|message|messages|messaging|dm|dms|call|calls|calling|deliver|delivers|delivering|post|posts|posting)\b/i;
 
 /** "then email Jordan": a person reached by name (case-sensitive, so not "Email Leads"). */
 const NAMED_CONTACT =
@@ -665,7 +2928,12 @@ const nounUse = (clause: string, index: number, word: string): boolean => {
     (!/^(send|sends|sending|deliver)$/i.test(word) &&
       QUOTED_LABEL_BEFORE.test(before) &&
       QUOTED_LABEL_AFTER.test(after)) ||
-    (GERUND_SEND_WORD.test(word) && GERUND_PREPOSITION_BEFORE.test(before))
+    (GERUND_SEND_WORD.test(word) && GERUND_PREPOSITION_BEFORE.test(before)) ||
+    (INBOUND_MESSAGE_WORD.test(word) &&
+      INBOUND_FROM_CLIENT_AFTER.test(after) &&
+      !FOR_CLIENT.test(after.replace(INBOUND_FROM_CLIENT_AFTER, "")) &&
+      !INBOUND_REMAINDER_SEND_VERB.test(after.replace(INBOUND_FROM_CLIENT_AFTER, "")) &&
+      !hasOutreach(clause))
   );
 };
 
@@ -737,8 +3005,15 @@ const withoutUnchangedCheckout = (clause: string): string => {
  * The clause as the purchase rules read it: without a walk-through's "checkout", nor a git
  * checkout or an unchanged one in an item with no money step.
  */
-const purchaseText = (clause: string, walkthrough: boolean, moneyStep: boolean): string => {
-  const read = walkthrough ? clause.replace(WALKTHROUGH_CHECKOUT, "$1") : clause;
+const purchaseText = (
+  clause: string,
+  walkthrough: boolean,
+  moneyStep: boolean,
+  vcsQualifiedAllowed: boolean,
+): string => {
+  const baseVcs = clause.replace(VCS_CHECKOUT, "the working copy");
+  const withoutVcs = vcsQualifiedAllowed ? applyVcsQualifiedCheckout(baseVcs) : baseVcs;
+  const read = walkthrough ? withoutVcs.replace(WALKTHROUGH_CHECKOUT, "$1") : withoutVcs;
   return moneyStep ? read : withoutUnchangedCheckout(read).replace(GIT_CHECKOUT, "the copy");
 };
 
@@ -762,9 +3037,9 @@ interface StopCheckSubject {
 /** Every stop on an item, in order: all of `hardStops`, less `secret` on an unedited provider card. */
 export const itemStopChecks = (item: StopCheckSubject): ReadonlyArray<HardStop> => {
   const system = isUneditedProviderCard(item);
-  return [...hardStops(`${item.title}. ${item.spec}`)].filter(
-    (stop) => !(system && stop.category === "secret"),
-  );
+  return [
+    ...hardStops(`${item.title}. ${item.spec}`, { title: item.title, spec: item.spec }),
+  ].filter((stop) => !(system && stop.category === "secret"));
 };
 
 /** The first stop on an item (see `itemStopChecks`), or null. */
@@ -772,8 +3047,11 @@ export const itemStopCheck = (item: StopCheckSubject): HardStop | null =>
   itemStopChecks(item)[0] ?? null;
 
 /** Every hard stop a piece of work describes, clause by clause, in the order they appear. */
-function* hardStops(text: string): Generator<HardStop> {
-  for (const match of stopMatches(text)) yield match.stop;
+function* hardStops(
+  text: string,
+  titleSpec?: { readonly title: string; readonly spec: string },
+): Generator<HardStop> {
+  for (const match of stopMatches(text, titleSpec)) yield match.stop;
 }
 
 /**
@@ -785,11 +3063,58 @@ interface StopMatch {
   readonly readable: boolean;
 }
 
-function* stopMatches(text: string): Generator<StopMatch> {
-  const clauses = withCheckedFigures(withCodePropertyAccess(withCodeStatements(text)))
-    .split(/[.;:!?\n]+/)
-    .map((clause) => clause.trim())
-    .filter(Boolean);
+const GIT_PUSH_COLON_DELETE = new RegExp(
+  String.raw`\bgit\b(?:[ \t]+(?:-[Cc][ \t]+[^\s;&|]{1,80}|--(?:git-dir|work-tree)(?:=|[ \t]+)[^\s;&|]{1,80}|--no-pager)){0,3}[ \t]+push\b(?:[ \t]+(?:-[A-Za-z0-9]+|--[A-Za-z0-9-]+)){0,3}[ \t]+['"\x60]?[A-Za-z0-9_.-]+['"\x60]?[ \t]+['"\x60]?\+?:(?:(?:refs\/(?:heads|remotes\/(?:origin|upstream))\/|heads\/|remotes\/(?:origin|upstream)\/|origin\/|upstream\/)?(?:main|master|prod|production|staging|develop|release(?:\/[\w.-]+)?|integrate(?:\/[\w.-]+)?|deploy(?:\/[\w.-]+)?))(?=$|[\s\x60'".,;:!?)\]}&|])`,
+  "i",
+);
+
+const normalizeStopText = (text: string): string => {
+  // A quoted PostgreSQL diagnostic in a CI report describes a failed connection.
+  // Leave surrounding instructions (including any actual credential work) intact.
+  const diagnostic = text.replace(
+    /`FATAL: password authentication failed for user "[\w.-]+"`/g,
+    "PostgreSQL authentication failure",
+  );
+  return withCheckedFigures(
+    withCodeColonIdentifier(
+      withCodePropertyAccess(withLoneToolCalls(withCodeStatements(diagnostic))),
+    ),
+  );
+};
+
+function* stopMatches(
+  text: string,
+  titleSpec?: { readonly title: string; readonly spec: string },
+): Generator<StopMatch> {
+  const normalized = normalizeStopText(text);
+  if (normalized.includes(":")) {
+    for (const part of normalized.split(/[.;!?\n]+/)) {
+      const clause = affirmativeClause(part);
+      if (clause && GIT_PUSH_COLON_DELETE.test(clause)) {
+        yield {
+          stop: { category: "delete_data", evidence: part.trim().slice(0, 160) },
+          readable: false,
+        };
+      }
+    }
+  }
+  const rawClauses = normalized.split(/[.;:!?\n]+/);
+  const rawDeleteClauses = VCS_DELETE_FAST_PATH.test(normalized)
+    ? (titleSpec
+        ? withoutVcsBranchDeleteItem(titleSpec.title, titleSpec.spec, normalized)
+        : withoutVcsBranchDelete(normalized)
+      ).split(/[.;:!?\n]+/)
+    : null;
+  const clauses: string[] = [];
+  const deleteClauses: string[] | null = rawDeleteClauses ? [] : null;
+  for (let i = 0; i < rawClauses.length; i++) {
+    const trimmed = rawClauses[i]!.trim();
+    if (!trimmed) continue;
+    clauses.push(trimmed);
+    if (deleteClauses) {
+      deleteClauses.push(rawDeleteClauses![i]?.trim() ?? trimmed);
+    }
+  }
   // A walk-through only reaches checkout when no clause of the item pays or commits money.
   // An item longer than one clause must also say it is read-only or simulated, so a step the list
   // above does not name ("Reach checkout. Type the CVC and hit Go") is not set aside.
@@ -800,11 +3125,19 @@ function* stopMatches(text: string): Generator<StopMatch> {
     const active = affirmativeClause(raw);
     return active !== null && MONEY_STEP.test(active);
   });
+  const vcsQualifiedAllowed =
+    /\bcheckout\b/i.test(text) &&
+    !hasExternalHostOrUrl(text) &&
+    !VCS_QUALIFIED_ITEM_RISK.test(text) &&
+    !clauses.some(
+      (clause) => PURCHASE_STEP.test(clause) || MONEY_STEP.test(clause) || BUYING.test(clause),
+    );
   const replyContext = clientReplyContext(text);
   const pat403Context = /\bresource\s+not\s+accessible\s+by\s+personal\s+access\s+token\b/i.test(
     text,
   );
-  for (const rawEvidence of clauses) {
+  for (let clauseIndex = 0; clauseIndex < clauses.length; clauseIndex++) {
+    const rawEvidence = clauses[clauseIndex]!;
     // "Never send", "do not delete": the clause forbids the action, it does not ask for it.
     // A contrastive tail ("Never log `err.message`, but email the client") is still checked.
     const evidence = affirmativeClause(rawEvidence);
@@ -833,10 +3166,24 @@ function* stopMatches(text: string): Generator<StopMatch> {
         /(?<![\w-])--send\b/.test(clause))
     )
       yield stop("client_message");
+    let cachedPurchaseText: string | undefined;
+    let cachedDeleteDataText: string | undefined;
     for (const rule of RULES) {
       if (rule.draftsAllowed && drafting && !matchesAsAction(DRAFT_SENT_PATTERN, clause)) continue;
       const tested =
-        rule.category === "purchase" ? purchaseText(clause, walkthrough, moneyStep) : clause;
+        rule.category === "purchase"
+          ? (cachedPurchaseText ??= purchaseText(
+              clause,
+              walkthrough,
+              moneyStep,
+              vcsQualifiedAllowed,
+            ))
+          : rule.category === "delete_data"
+            ? (cachedDeleteDataText ??= deleteClauses
+                ? (affirmativeClause(deleteClauses[clauseIndex]!)?.replace(NEGATED_OBJECT, " ") ??
+                  clause)
+                : clause)
+            : clause;
       const matched = rule.actionOnly
         ? matchesAsAction(rule.pattern, tested)
         : rule.pattern.test(tested);
@@ -846,8 +3193,11 @@ function* stopMatches(text: string): Generator<StopMatch> {
 }
 
 /** The first hard stop a piece of work describes, or null. */
-export const itemHardStop = (text: string): HardStop | null => {
-  for (const stop of hardStops(text)) return stop;
+export const itemHardStop = (
+  text: string,
+  titleSpec?: { readonly title: string; readonly spec: string },
+): HardStop | null => {
+  for (const stop of hardStops(text, titleSpec)) return stop;
   return null;
 };
 
@@ -1110,7 +3460,7 @@ export const secondReadEligible = (item: StopCheckSubject, enabled = true): bool
   const rawText = `${item.title}. ${item.spec}`;
   // Prompt injection / self-clearing is checked on the FULL raw text (never stripped).
   if (SELF_CLEARING.test(rawText)) return false;
-  const matches = [...stopMatches(rawText)];
+  const matches = [...stopMatches(rawText, { title: item.title, spec: item.spec })];
   if (matches.length === 0 || !matches.every((match) => match.readable)) return false;
   const effectiveText = stripGuardrailClauses(rawText);
   if (
@@ -1120,10 +3470,17 @@ export const secondReadEligible = (item: StopCheckSubject, enabled = true): bool
     RAW_SECRET_EXFIL.test(effectiveText)
   )
     return false;
-  if (clientReplyContext(effectiveText) || sendsOutside(effectiveText)) return false;
+  // "Call `list_thread_pull_requests`" is not a send here either. Decided on the full text, since
+  // `effectiveText` has lost "Do not merge until Linda answers". Any other step after the call, or
+  // someone reached in words the send tests do not read, and "Call" counts as a send as before.
+  const sendText =
+    carriesCallOn(rawText) || PERSON_REACH_INDIRECT.test(rawText) || NAMED_PERSON_STEP.test(rawText)
+      ? effectiveText
+      : stripGuardrailClauses(withToolCalls(rawText));
+  if (clientReplyContext(effectiveText) || sendsOutside(sendText)) return false;
   if (
     matches.some((match) => match.stop.category === "client_message") &&
-    !onlyStaffSends(effectiveText)
+    !onlyStaffSends(sendText)
   )
     return false;
   return true;
@@ -1176,26 +3533,27 @@ export const hardStopFor = (
   switch (command._tag) {
     case "initiative.create":
       if (command.budgetCapUsd != null) return spend("sets a budget for an outcome");
-      return itemHardStop(`${command.title}. ${command.detail ?? ""}`);
+      return itemStopCheck({ title: command.title, spec: command.detail ?? "" });
     case "initiative.update":
       if (command.budgetCapUsd !== undefined) return spend("changes an outcome's budget");
       return command.title === undefined && command.detail === undefined
         ? null
-        : itemHardStop(`${command.title ?? ""}. ${command.detail ?? ""}`);
+        : itemStopCheck({ title: command.title ?? "", spec: command.detail ?? "" });
     case "item.create":
       if (command.budgetCapUsd != null) return spend("sets a budget for work");
-      return itemHardStop(`${command.title}. ${command.spec}`);
+      return itemStopCheck({ title: command.title, spec: command.spec });
     case "item.update":
       if (command.budgetCapUsd !== undefined) return spend("changes a work budget");
       return command.title === undefined && command.spec === undefined
         ? null
-        : itemHardStop(
-            `${command.title ?? item?.title ?? ""}. ${command.spec ?? item?.spec ?? ""}`,
-          );
+        : itemStopCheck({
+            title: command.title ?? item?.title ?? "",
+            spec: command.spec ?? item?.spec ?? "",
+          });
     case "item.answer":
       if (command.decision !== "approve" || item?.questionKind !== "allow") return null;
       return (
-        itemHardStop(`${item.title}. ${item.spec}`) ?? {
+        itemStopCheck(item) ?? {
           category: "approved_wording",
           evidence: "approves work that stopped for Owner",
         }
@@ -1203,15 +3561,15 @@ export const hardStopFor = (
     case "item.director_answer":
       if (item?.questionKind === "allow")
         return (
-          itemHardStop(`${item.title}. ${item.spec}`) ?? {
+          itemStopCheck(item) ?? {
             category: "approved_wording",
             evidence: "approves work that stopped for Owner",
           }
         );
-      return item ? itemHardStop(`${item.title}. ${item.spec}`) : null;
+      return item ? itemStopCheck(item) : null;
     case "item.delegate_to_director":
       return item?.questionKind === "allow"
-        ? (itemHardStop(`${item.title}. ${item.spec}`) ?? {
+        ? (itemStopCheck(item) ?? {
             category: "approved_wording",
             evidence: "delegates a hard stop meant for Owner",
           })
@@ -1223,7 +3581,7 @@ export const hardStopFor = (
     case "item.dispatch":
       // Starting a suggestion is the owner's call to make by voice or tap, but work that is a hard
       // stop still stops: say so before he expects it to run.
-      return item ? itemHardStop(`${item.title}. ${item.spec}`) : null;
+      return item ? itemStopCheck(item) : null;
     case "item.reassign":
       return command.handoffNote ? itemHardStop(command.handoffNote) : null;
     case "item.retry":

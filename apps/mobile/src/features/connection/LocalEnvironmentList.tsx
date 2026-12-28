@@ -16,6 +16,7 @@ export function LocalEnvironmentList({
   ...rowActions
 }: Pick<
   EnvironmentRowProps,
+  | "onPairAgain"
   | "onReconnect"
   | "onRemove"
   | "onSetEnabled"

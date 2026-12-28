@@ -4,7 +4,7 @@ const T3CODE_CODEX_LAUNCH_ARGS_ENV = "T3CODE_CODEX_LAUNCH_ARGS";
 
 /**
  * Top-level `codex` CLI flags that are rejected when placed after the `app-server`
- * subcommand (verified against bundled `codex-cli` 0.156.1–0.169.1:
+ * subcommand (verified against bundled `codex-cli` 0.156.1–0.177.4:
  * `codex app-server --dangerously-bypass-hook-trust` exits 2, whereas
  * `codex --dangerously-bypass-hook-trust app-server` is accepted).
  *
@@ -63,4 +63,17 @@ export const codexExecLaunchArgs = (launchArgs?: string) => {
   }
 
   return execArgs;
+};
+
+const CALL_CONFIG_KEY = /^(?:model_providers?|openai_base_url|chatgpt_base_url)(?:[.=]|\s|$)/;
+
+/** Of a person's launch arguments, a Director call keeps only where Codex sends its questions. */
+export const codexCallLaunchArgs = (launchArgs?: string) => {
+  const args = codexExecLaunchArgs(launchArgs);
+  return args.flatMap((arg, index) => {
+    const joined = /^(?:--config|-c)=(.*)$/s.exec(arg)?.[1];
+    if (joined !== undefined) return CALL_CONFIG_KEY.test(joined) ? [arg] : [];
+    const value = arg === "--config" || arg === "-c" ? args[index + 1] : undefined;
+    return value !== undefined && CALL_CONFIG_KEY.test(value) ? [arg, value] : [];
+  });
 };

@@ -6,7 +6,10 @@ import { CircleAlertIcon, XIcon } from "lucide-react";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { OpenAI } from "../Icons";
 import { ChatGptUsageButton } from "../settings/ChatGptUsageButton";
-import { threadFailureReason } from "@t3tools/shared/orchestrationV2ThreadError";
+import {
+  threadFailureReason,
+  WORKTREE_NOT_CREATED_TITLE,
+} from "@t3tools/shared/orchestrationV2ThreadError";
 
 export function getThreadErrorBannerKey(threadKey: string, error: string | null): string | null {
   return error === null ? null : `${threadKey}\u0000${error}`;
@@ -41,6 +44,7 @@ export const ThreadErrorBanner = memo(function ThreadErrorBanner({
   error,
   onDismiss,
   onContinue,
+  onRetryWorktree,
   onSignIn,
   signInLabel = "Sign in",
   errorClass,
@@ -51,6 +55,8 @@ export const ThreadErrorBanner = memo(function ThreadErrorBanner({
   onDismiss?: () => void;
   /** Picks the failed run back up; omitted when there is nothing to continue. */
   onContinue?: () => void;
+  /** Set when the thread's own worktree was never created; opens the message in a new thread. */
+  onRetryWorktree?: () => void;
   /** Opens the provider's sign-in, offered when the error says it is signed out. */
   onSignIn?: () => void;
   /** "Sign in" where the app can sign the provider in; otherwise it opens its settings. */
@@ -59,11 +65,13 @@ export const ThreadErrorBanner = memo(function ThreadErrorBanner({
 }) {
   if (!error) return null;
   const variant = errorClass === "usage_limit" ? "warning" : "error";
-  const reason = threadFailureReason(errorClass, error);
+  const reason = onRetryWorktree
+    ? { title: WORKTREE_NOT_CREATED_TITLE, signIn: false }
+    : threadFailureReason(errorClass, error);
   const signIn = reason.signIn && onSignIn !== undefined;
   return (
-    <div className="pointer-events-auto mx-auto w-fit max-w-[min(48rem,calc(100%-2rem))] pt-3">
-      <Alert variant={variant} surface="glass" controlAlignment="first-line" data-variant={variant}>
+    <div className="mx-auto w-full max-w-3xl px-3 pt-3 pb-2 sm:px-4">
+      <Alert variant={variant} controlAlignment="first-line" data-variant={variant}>
         {chatGptUsageLimit ? (
           <OpenAI className="size-4 text-foreground!" aria-hidden="true" />
         ) : (
@@ -79,7 +87,7 @@ export const ThreadErrorBanner = memo(function ThreadErrorBanner({
             <div className="space-y-1">
               <p className="font-medium">{reason.title}</p>
               <Tooltip>
-                <TooltipTrigger render={<div className="line-clamp-2 opacity-80" />}>
+                <TooltipTrigger render={<div className="line-clamp-2 text-foreground/80" />}>
                   {error}
                 </TooltipTrigger>
                 <TooltipPopup side="top" className="whitespace-pre-wrap">
@@ -89,7 +97,7 @@ export const ThreadErrorBanner = memo(function ThreadErrorBanner({
             </div>
           )}
         </AlertDescription>
-        {(chatGptUsageLimit || onDismiss || onContinue || signIn) && (
+        {(chatGptUsageLimit || onDismiss || onContinue || onRetryWorktree || signIn) && (
           <AlertAction>
             {chatGptUsageLimit ? <ChatGptUsageButton variant="default" size="sm" /> : null}
             {signIn ? (
@@ -100,6 +108,11 @@ export const ThreadErrorBanner = memo(function ThreadErrorBanner({
             {onContinue ? (
               <Button variant={signIn ? "outline" : "default"} size="xs" onClick={onContinue}>
                 Continue
+              </Button>
+            ) : null}
+            {onRetryWorktree ? (
+              <Button variant="default" size="xs" onClick={onRetryWorktree}>
+                Try Again
               </Button>
             ) : null}
             {onDismiss ? (

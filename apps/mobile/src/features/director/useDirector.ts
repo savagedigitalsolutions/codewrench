@@ -32,9 +32,9 @@ export function useDirectorBoard(environmentId: EnvironmentId) {
     serverEnvironment.directorBoardLive({ environmentId, input: {} }),
   );
   return {
-    board: query.data,
+    board: query.error === null ? query.data : null,
     loading: query.data === null && query.error === null,
-    error: query.data === null ? query.error : null,
+    error: query.error,
     retry: query.refresh,
   };
 }

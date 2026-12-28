@@ -93,7 +93,12 @@ const make = Effect.gen(function* () {
     const board = yield* store.board;
     if (saved === undefined) saved = yield* readSaved;
     const previous = saved;
-    const next = diffDirectorAsks(previous.seen, directorAsks(board));
+    const next = diffDirectorAsks(
+      previous.seen,
+      directorAsks(board),
+      // Absent until the scout's first good read after a start, which is not the same as none open.
+      board.waitingOnYou?.externalQuestions !== undefined,
+    );
     // Every new question is seen; only urgent ones go out now, the rest wait for the digest.
     const asking = new Map(board.items.map((item) => [item.id as string, item]));
     const sourceKeys =
@@ -149,6 +154,7 @@ const make = Effect.gen(function* () {
           collapseId: `director-ask-${ask.itemId}`,
           threadId: ask.threadId === null ? null : ThreadId.make(ask.threadId),
           decisionKey: ask.itemId,
+          topicId: ask.itemId,
           event: "director_ask",
         }),
       { discard: true },

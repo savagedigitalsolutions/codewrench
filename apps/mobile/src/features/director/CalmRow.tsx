@@ -1,13 +1,20 @@
 import type { WorkspaceAgent } from "@t3tools/contracts";
 import type { DecisionUrgencyReason } from "@t3tools/shared/calmInbox";
-import { useEffect, useState, type ReactNode } from "react";
-import { Modal, Pressable, ScrollView, Text, View } from "react-native";
+import { useState, type ReactNode } from "react";
+import {
+  KeyboardAvoidingView,
+  Modal,
+  Platform,
+  Pressable,
+  ScrollView,
+  Text,
+  View,
+} from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { SymbolView } from "../../components/AppSymbol";
 import { ThreadContextSnippet } from "../../components/ThreadContextSnippet";
 import { AgentAvatar } from "../settings/AgentAvatar";
-import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 
 export function CalmButton(props: {
   label: string;
@@ -16,8 +23,6 @@ export function CalmButton(props: {
   primary?: boolean;
   accessibilityLabel?: string;
 }) {
-  const { themeAppearance } = useAppearancePreferences();
-  const blue = themeAppearance === "dark" ? "#0a84ff" : "#0071e3";
   return (
     <Pressable
       accessibilityRole="button"
@@ -25,14 +30,17 @@ export function CalmButton(props: {
       accessibilityState={{ disabled: !!props.disabled }}
       disabled={props.disabled}
       onPress={props.onPress}
-      className="min-h-11 justify-center self-start active:opacity-70"
+      className="min-h-[44px] min-w-[44px] justify-center items-center active:opacity-70"
       style={{ opacity: props.disabled ? 0.5 : 1 }}
     >
-      <View
-        className="rounded-full px-3.5 py-1.5"
-        style={props.primary ? { backgroundColor: blue } : undefined}
-      >
-        <Text className="text-sm font-semibold" style={{ color: props.primary ? "white" : blue }}>
+      <View className={props.primary ? "rounded-full bg-foreground px-4 py-2" : "px-2.5 py-2"}>
+        <Text
+          className={
+            props.primary
+              ? "text-sm font-semibold text-sheet-solid"
+              : "text-sm font-medium text-foreground"
+          }
+        >
           {props.label}
         </Text>
       </View>
@@ -67,19 +75,17 @@ export function CalmRow(props: {
   evidence?: readonly string[];
   children?: (dismiss: () => void) => ReactNode;
 }) {
-  const [panel, setPanel] = useState<"detail" | "menu" | null>(
-    props.onSheetClose || props.focusNonce ? "detail" : null,
+  const [localPanel, setPanel] = useState<"detail" | "menu" | null>(
+    props.onSheetClose ? "detail" : null,
   );
-  useEffect(() => {
-    if (!props.focusNonce) return;
-    setPanel("detail");
-    props.onFocusConsumed?.();
-  }, [props.focusNonce]);
+  // A linked sheet stays selected through reconnects until the user leaves it.
+  const panel = props.focusNonce ? "detail" : localPanel;
   const [technicalOpen, setTechnicalOpen] = useState(false);
   const insets = useSafeAreaInsets();
   const dismiss = () => {
     setPanel(null);
     setTechnicalOpen(false);
+    if (props.focusNonce) props.onFocusConsumed?.();
     props.onSheetClose?.();
   };
   const details = () => setPanel("detail");
@@ -203,7 +209,11 @@ export function CalmRow(props: {
           onRequestClose={dismiss}
           statusBarTranslucent
         >
-          <View className="flex-1 justify-end bg-black/40" style={{ paddingTop: insets.top + 12 }}>
+          <KeyboardAvoidingView
+            behavior={Platform.OS === "android" ? "height" : undefined}
+            className="flex-1 justify-end bg-black/40"
+            style={{ paddingTop: insets.top + 12 }}
+          >
             <Pressable accessible={false} onPress={dismiss} className="absolute inset-0" />
             <View
               accessibilityViewIsModal
@@ -294,7 +304,7 @@ export function CalmRow(props: {
                 )}
               </ScrollView>
             </View>
-          </View>
+          </KeyboardAvoidingView>
         </Modal>
       )}
     </View>

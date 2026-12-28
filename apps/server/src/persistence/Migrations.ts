@@ -122,6 +122,20 @@ import Migration0126 from "./Migrations/126_DirectorAskRepeatAndSecondRead.ts";
 import Migration0127 from "./Migrations/127_DirectorStandingRules.ts";
 import Migration0128 from "./Migrations/128_DirectorTriageAndRecommendation.ts";
 import Migration0129 from "./Migrations/129_ScheduledTaskJobKind.ts";
+import Migration0130 from "./Migrations/130_DirectorConcurrencyCeilings.ts";
+import Migration0131 from "./Migrations/131_LinkedPullRequestThreadsIndex.ts";
+import Migration0132 from "./Migrations/132_DirectorItemsClosedUpdatedIndex.ts";
+import Migration0133 from "./Migrations/133_SubagentResultsRecoveryIndex.ts";
+import Migration0134 from "./Migrations/134_ProviderAutoUpdateAndThreadSearchIndexes.ts";
+import Migration0135 from "./Migrations/135_RestartStoppedRecoveryIndex.ts";
+import Migration0136 from "./Migrations/136_ThreadTurnItemCounts.ts";
+import Migration0137 from "./Migrations/137_DeduplicateLinkedPullRequestNumbers.ts";
+import Migration0138 from "./Migrations/138_VoiceCallMemories.ts";
+import Migration0139 from "./Migrations/139_DirectorRings.ts";
+import Migration0140 from "./Migrations/140_DirectorVoiceWork.ts";
+import Migration0141 from "./Migrations/141_DirectorUsageLimitHold.ts";
+import Migration0142 from "./Migrations/142_DirectorEventsKindAtIndex.ts";
+import Migration0143 from "./Migrations/143_DirectorReminders.ts";
 import Migration0108 from "./Migrations/108_DirectorHandling.ts";
 import Migration0107 from "./Migrations/107_DirectorItemModel.ts";
 import Migration0105 from "./Migrations/105_DirectorItemRunAgains.ts";
@@ -290,6 +304,20 @@ export const migrationEntries = [
   [127, "DirectorStandingRules", Migration0127],
   [128, "DirectorTriageAndRecommendation", Migration0128],
   [129, "ScheduledTaskJobKind", Migration0129],
+  [130, "DirectorConcurrencyCeilings", Migration0130],
+  [131, "LinkedPullRequestThreadsIndex", Migration0131],
+  [132, "DirectorItemsClosedUpdatedIndex", Migration0132],
+  [133, "SubagentResultsRecoveryIndex", Migration0133],
+  [134, "ProviderAutoUpdateAndThreadSearchIndexes", Migration0134],
+  [135, "RestartStoppedRecoveryIndex", Migration0135],
+  [136, "ThreadTurnItemCounts", Migration0136],
+  [137, "DeduplicateLinkedPullRequestNumbers", Migration0137],
+  [138, "VoiceCallMemories", Migration0138],
+  [139, "DirectorRings", Migration0139],
+  [140, "DirectorVoiceWork", Migration0140],
+  [141, "DirectorUsageLimitHold", Migration0141],
+  [142, "DirectorEventsKindAtIndex", Migration0142],
+  [143, "DirectorReminders", Migration0143],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

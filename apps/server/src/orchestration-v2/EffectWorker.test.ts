@@ -184,6 +184,7 @@ function makeExecutorLayer(input: {
       ProviderSessionManager.ProviderSessionManagerV2,
       ProviderSessionManager.ProviderSessionManagerV2.of({
         shutdown: Effect.void,
+        renewTokenForOwner: () => Effect.void,
         open: () => Effect.die("unused open"),
         get: () => Effect.succeed(Option.none()),
         close: () => Effect.void,
@@ -839,78 +840,81 @@ it.effect("safely retries after replacement cleanup succeeds and start fails", (
   }),
 );
 
-it.effect("puts a run start back untried when the cap on runs has no free slot", () =>
-  Effect.gen(function* () {
-    const now = DateTime.formatIso(yield* DateTime.now);
-    const start: EffectOutbox.OrchestrationEffectV2 = {
-      id: "effect:admission:start",
-      commandId: CommandId.make("command:admission:start"),
-      threadId,
-      request: { type: "provider-turn.start", runId },
-      status: "running",
-      attemptCount: 1,
-      availableAt: now,
-      leaseOwner: "admission-worker",
-      leaseExpiresAt: now,
-      createdAt: now,
-      updatedAt: now,
-      completedAt: null,
-      lastError: null,
-    };
-    const free = yield* Ref.make(false);
-    const held = yield* Ref.make<
-      ReadonlyArray<Parameters<EffectOutbox.EffectOutboxV2["Service"]["retry"]>[0]>
-    >([]);
-    const executed = yield* Ref.make(0);
-    const outbox = Layer.mock(EffectOutbox.EffectOutboxV2)({
-      claimNext: () => Effect.succeed(Option.some(start)),
-      get: () => Effect.succeed(Option.some(start)),
-      awaitCancellation: () => Effect.never,
-      clearCancellation: () => Effect.void,
-      succeed: () => Effect.succeed(true),
-      retry: (input) => Ref.update(held, (all) => [...all, input]).pipe(Effect.as(true)),
-    });
-    const executor = Layer.succeed(EffectWorker.OrchestrationEffectExecutorV2, {
-      reportTimeout: () => Effect.void,
-      execute: () => Ref.update(executed, (count) => count + 1),
-    });
-    const admission = Layer.succeed(RunAdmission.RunAdmission, {
-      check: () =>
-        Ref.get(free).pipe(
-          Effect.map((isFree) =>
-            isFree
-              ? ({ admit: true } as const)
-              : ({
-                  admit: false,
-                  kind: "slots",
-                  reason: "Waiting for a free slot (12 running)",
-                } as const),
+it.effect.each([undefined, 2000] as const)(
+  "puts a capped start back untried with retry delay %s",
+  (delay) =>
+    Effect.gen(function* () {
+      const now = DateTime.formatIso(yield* DateTime.now);
+      const start: EffectOutbox.OrchestrationEffectV2 = {
+        id: "effect:admission:start",
+        commandId: CommandId.make("command:admission:start"),
+        threadId,
+        request: { type: "provider-turn.start", runId },
+        status: "running",
+        attemptCount: 1,
+        availableAt: now,
+        leaseOwner: "admission-worker",
+        leaseExpiresAt: now,
+        createdAt: now,
+        updatedAt: now,
+        completedAt: null,
+        lastError: null,
+      };
+      const free = yield* Ref.make(false);
+      const held = yield* Ref.make<
+        ReadonlyArray<Parameters<EffectOutbox.EffectOutboxV2["Service"]["retry"]>[0]>
+      >([]);
+      const executed = yield* Ref.make(0);
+      const outbox = Layer.mock(EffectOutbox.EffectOutboxV2)({
+        claimNext: () => Effect.succeed(Option.some(start)),
+        get: () => Effect.succeed(Option.some(start)),
+        awaitCancellation: () => Effect.never,
+        clearCancellation: () => Effect.void,
+        succeed: () => Effect.succeed(true),
+        retry: (input) => Ref.update(held, (all) => [...all, input]).pipe(Effect.as(true)),
+      });
+      const executor = Layer.succeed(EffectWorker.OrchestrationEffectExecutorV2, {
+        reportTimeout: () => Effect.void,
+        execute: () => Ref.update(executed, (count) => count + 1),
+      });
+      const admission = Layer.succeed(RunAdmission.RunAdmission, {
+        check: () =>
+          Ref.get(free).pipe(
+            Effect.map((isFree) =>
+              isFree
+                ? ({ admit: true } as const)
+                : ({
+                    admit: false,
+                    kind: "slots",
+                    ...(delay === undefined ? {} : { retryMs: delay }),
+                    reason: "Waiting for a free slot (12 running)",
+                  } as const),
+            ),
           ),
+      });
+      // The cap is provided from outside the worker's own layer, as the server does.
+      const worker = Layer.mergeAll(
+        EffectWorker.layerWithOptions({ workerId: "admission-worker" }).pipe(
+          Layer.provide(Layer.merge(outbox, executor)),
         ),
-    });
-    // The cap is provided from outside the worker's own layer, as the server does.
-    const worker = Layer.mergeAll(
-      EffectWorker.layerWithOptions({ workerId: "admission-worker" }).pipe(
-        Layer.provide(Layer.merge(outbox, executor)),
-      ),
-    ).pipe(Layer.provide(admission));
-    yield* Effect.gen(function* () {
-      const { runOnce } = yield* EffectWorker.OrchestrationEffectWorkerV2;
-      assert.isTrue(yield* runOnce);
-      assert.equal(yield* Ref.get(executed), 0);
-      assert.deepEqual(yield* Ref.get(held), [
-        {
-          effectId: start.id,
-          workerId: "admission-worker",
-          error: "Waiting for a free slot (12 running)",
-          delayMs: RunAdmission.RUN_ADMISSION_RETRY_MS,
-          notAttempted: true,
-        },
-      ]);
-      yield* Ref.set(free, true);
-      assert.isTrue(yield* runOnce);
-      assert.equal(yield* Ref.get(executed), 1);
-      assert.equal((yield* Ref.get(held)).length, 1);
-    }).pipe(Effect.provide(worker));
-  }),
+      ).pipe(Layer.provide(admission));
+      yield* Effect.gen(function* () {
+        const { runOnce } = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        assert.isTrue(yield* runOnce);
+        assert.equal(yield* Ref.get(executed), 0);
+        assert.deepEqual(yield* Ref.get(held), [
+          {
+            effectId: start.id,
+            workerId: "admission-worker",
+            error: "Waiting for a free slot (12 running)",
+            delayMs: delay ?? RunAdmission.RUN_ADMISSION_RETRY_MS,
+            notAttempted: true,
+          },
+        ]);
+        yield* Ref.set(free, true);
+        assert.isTrue(yield* runOnce);
+        assert.equal(yield* Ref.get(executed), 1);
+        assert.equal((yield* Ref.get(held)).length, 1);
+      }).pipe(Effect.provide(worker));
+    }),
 );

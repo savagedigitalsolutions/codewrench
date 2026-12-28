@@ -74,16 +74,13 @@ export function useComposerDictationPolish(options: {
   return {
     polish,
     active: activeDraft !== null,
-    record: (session: DictationSession, newRecording: boolean) => {
+    record: (session: DictationSession, final: boolean) => {
+      // A preview belongs to the recognizer. Never race it with a model rewrite.
+      if (!final || session.detached || !session.piece) return;
       const text = session.piece.startsWith("\n") ? session.piece.slice(1) : session.piece;
-      const prior = range.current;
       range.current = { scope, written: session.written, base: session.base, text };
-      if (!newRecording && prior?.scope === scope && prior.text === text) return;
       polish.reject();
-      const sessionId =
-        newRecording || !activeDraft
-          ? `${scope}:${++recordingSequence.current}`
-          : activeDraft.sessionId;
+      const sessionId = `${scope}:${++recordingSequence.current}`;
       setDraft((previous) => ({
         scope,
         sessionId,

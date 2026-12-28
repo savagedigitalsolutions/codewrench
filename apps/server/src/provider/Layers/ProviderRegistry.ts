@@ -41,6 +41,7 @@ import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import * as Semaphore from "effect/Semaphore";
 
+import { makeKeyedSerialExecutor } from "../../orchestration-v2/KeyedSerialExecutor.ts";
 import * as ModelManifest from "../ModelManifest.ts";
 import { applyProviderCompatibility } from "../providerCompatibility.ts";
 import { isCustomOnlyClaudeModelList } from "../ClaudeEndpointScope.ts";
@@ -391,6 +392,8 @@ export const ProviderRegistryLive = Layer.effect(
       fallbackByInstance.set(source.instanceId, provider);
     }
 
+    const bootTime = yield* Clock.currentTimeMillis;
+    const restoredFailures = new Map<ProviderInstanceId, SignInFailure>();
     const cachedProviders = yield* Effect.forEach(
       bootSources,
       (source) =>
@@ -428,6 +431,21 @@ export const ProviderRegistryLive = Layer.effect(
                   cachedDriver: cachedProvider.driver ?? null,
                 }).pipe(Effect.as(undefined as ServerProvider | undefined));
               }
+              // Restore before the first live snapshot. Neither the cached status nor
+              // a fresh probe's checkedAt tells us when the turn was refused.
+              const failedAt = cachedProvider.signInFailedAt;
+              if (
+                failedAt !== undefined &&
+                failedAt >= 0 &&
+                failedAt <= bootTime &&
+                bootTime - failedAt < SIGN_IN_FAILURE_HOLD_MS
+              ) {
+                restoredFailures.set(source.instanceId, {
+                  failedAt,
+                  message: "A recent turn failed because the provider refused sign-in.",
+                  probe: undefined,
+                });
+              }
               return Effect.succeed(hydrateCachedProvider(correlation));
             }),
           );
@@ -459,9 +477,8 @@ export const ProviderRegistryLive = Layer.effect(
     const maintenanceActionStatesRef = yield* Ref.make<
       ReadonlyMap<ProviderInstanceId, { readonly update?: ServerProviderUpdateState | undefined }>
     >(new Map());
-    const signInFailuresRef = yield* Ref.make<ReadonlyMap<ProviderInstanceId, SignInFailure>>(
-      new Map(),
-    );
+    const signInFailuresRef =
+      yield* Ref.make<ReadonlyMap<ProviderInstanceId, SignInFailure>>(restoredFailures);
 
     // Live-source registry — the dynamic counterpart to the boot-time
     // `bootSources`. Keyed by `instanceId`; the stored `ProviderInstance`
@@ -478,27 +495,39 @@ export const ProviderRegistryLive = Layer.effect(
       liveSubsRef,
     ).pipe(Effect.map((map) => Array.from(map.values(), buildSnapshotSource)));
 
-    const persistProvider = (provider: ServerProvider) =>
-      Effect.gen(function* () {
-        // Persist every instance — the file name is the instance id, so
-        // multi-instance setups (e.g. `codex_personal`, `codex_work`) each
-        // get their own cache. We resolve the path fresh so snapshots
-        // produced by newly-added instances post-boot still land on disk
-        // without the aggregator holding a stale `cachePathByInstance`
-        // entry.
-        const key = snapshotInstanceKey(provider);
-        const filePath = yield* resolveProviderStatusCachePath({
-          cacheDir: config.providerStatusCacheDir,
-          instanceId: key,
-        }).pipe(Effect.provideService(Path.Path, path));
-        const { workspaceSnapshots: _workspaceSnapshots, ...machineProvider } = provider;
-        yield* writeProviderStatusCache({ filePath, provider: machineProvider }).pipe(
-          Effect.provideService(FileSystem.FileSystem, fileSystem),
-          Effect.provideService(Path.Path, path),
-          Effect.tapError(Effect.logError),
-          Effect.ignore,
-        );
-      });
+    // A slow probe write must not replace a newer refusal or resurrect a
+    // cleared one. Read both parts of the snapshot inside the per-file lock.
+    const cacheWrites = yield* makeKeyedSerialExecutor<ProviderInstanceId>();
+    const persistProvider = (key: ProviderInstanceId) =>
+      cacheWrites.withLock(
+        key,
+        Effect.gen(function* () {
+          const provider = (yield* Ref.get(providersRef)).find((p) => p.instanceId === key);
+          if (!provider) return;
+          const signInFailedAt = (yield* Ref.get(signInFailuresRef)).get(key)?.failedAt;
+          // Persist every instance — the file name is the instance id, so
+          // multi-instance setups (e.g. `codex_personal`, `codex_work`) each
+          // get their own cache. We resolve the path fresh so snapshots
+          // produced by newly-added instances post-boot still land on disk
+          // without the aggregator holding a stale `cachePathByInstance`
+          // entry.
+          const filePath = yield* resolveProviderStatusCachePath({
+            cacheDir: config.providerStatusCacheDir,
+            instanceId: key,
+          }).pipe(Effect.provideService(Path.Path, path));
+          const { workspaceSnapshots: _workspaceSnapshots, ...machineProvider } = provider;
+          yield* writeProviderStatusCache({
+            filePath,
+            provider: machineProvider,
+            signInFailedAt,
+          }).pipe(
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+            Effect.tapError(Effect.logError),
+            Effect.ignore,
+          );
+        }),
+      );
 
     const applyProviderUpdateState = Effect.fn("applyProviderUpdateState")(function* (
       provider: ServerProvider,
@@ -604,10 +633,14 @@ export const ProviderRegistryLive = Layer.effect(
 
       if (haveProvidersChanged(previousProviders, providers)) {
         if (options?.persist !== false) {
-          yield* Effect.forEach(providersToPersist, persistProvider, {
-            concurrency: "unbounded",
-            discard: true,
-          });
+          yield* Effect.forEach(
+            providersToPersist,
+            (provider) => persistProvider(provider.instanceId),
+            {
+              concurrency: "unbounded",
+              discard: true,
+            },
+          );
         }
         if (options?.publish !== false) {
           yield* PubSub.publish(changesPubSub, providers);
@@ -711,6 +744,9 @@ export const ProviderRegistryLive = Layer.effect(
         if (current !== undefined)
           yield* upsertProviders([withSignInFailure(current, message)], { persist: false });
       }
+      // The timestamp can change without changing the visible status. Commit it
+      // (or its removal) even when the follow-up probe fails or never returns.
+      yield* persistProvider(input.instanceId);
       // A probe that can tell (a signed-out CLI, a rejected key check) now speaks for itself.
       yield* refreshInstance(input.instanceId).pipe(
         Effect.catchCause(recoverRefreshFailure),

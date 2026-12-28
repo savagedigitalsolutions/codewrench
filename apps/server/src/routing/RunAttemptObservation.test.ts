@@ -223,3 +223,125 @@ it.effect("bounds a stuck observation without delaying manual dispatch indefinit
     expect(yield* rows).toHaveLength(0);
   }).pipe(Effect.provide(Sqlite.SqlitePersistenceMemory)),
 );
+it.effect("does not execute SELECT count(*) on every attempt insert", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(now);
+    const sql = yield* SqlClient.SqlClient;
+    const queries: Array<string> = [];
+    const spyingSql = new Proxy(sql, {
+      apply(target, thisArg, args) {
+        if (Array.isArray(args[0])) {
+          queries.push((args[0] as ReadonlyArray<string>).join("?"));
+        }
+        return Reflect.apply(target as unknown as (...a: unknown[]) => unknown, thisArg, args);
+      },
+    });
+    const snapshot = yield* Ref.make<readonly ServerProvider[]>([provider]);
+    const spyLayer = makeLayer(Ref.get(snapshot)).pipe(
+      Layer.provide(Layer.succeed(SqlClient.SqlClient, spyingSql)),
+    );
+    yield* Effect.gen(function* () {
+      const observer = yield* Observation.RunAttemptObserver;
+      // 5 distinct inserts + 1 identical replay + 1 conflicting replay
+      for (let i = 0; i < 5; i += 1) {
+        yield* observer.capture({
+          ...input,
+          attemptId: RunAttemptId.make(`attempt-${i}`),
+        });
+      }
+      yield* observer.capture({ ...input, attemptId: RunAttemptId.make("attempt-0") });
+      yield* Ref.set(snapshot, [
+        { ...provider, auth: { status: "authenticated", profileId: "other-account" } },
+      ]);
+      yield* observer.capture({ ...input, attemptId: RunAttemptId.make("attempt-0") });
+    }).pipe(Effect.provide(spyLayer));
+
+    const countQueries = queries.filter((q) => /select\s+count\(\*\)/i.test(q));
+    expect(countQueries).toHaveLength(1);
+    const allRows = yield* rows;
+    expect(allRows).toHaveLength(5);
+    expect(allRows[0]?.conflicted).toBe(1);
+    expect(allRows.slice(1).every((row) => row.conflicted === 0)).toBe(true);
+  }).pipe(Effect.provide(Sqlite.SqlitePersistenceMemory)),
+);
+it.effect("enforces the 100,000-row cap while still poisoning conflicting replays at the cap", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(now);
+    const sql = yield* SqlClient.SqlClient;
+    // Seed 99,999 rows so the very next fresh capture reaches the exact 100,000 cap.
+    yield* sql`
+      WITH RECURSIVE seq(n) AS (
+        SELECT 1
+        UNION ALL
+        SELECT n + 1 FROM seq WHERE n < 99999
+      )
+      INSERT INTO workbench_run_observations
+        (attempt_id, run_id, thread_id, instance_id, selection_json, observed_at, snapshot_checked_at, binding, state, conflicted)
+      SELECT
+        'seed-' || n, 'run-seed', 'thread-seed', ${id}, '{}', 1, NULL, NULL, 'snapshot_only', 0
+      FROM seq
+    `;
+
+    const snapshot = yield* Ref.make<readonly ServerProvider[]>([provider]);
+    yield* Effect.gen(function* () {
+      const observer = yield* Observation.RunAttemptObserver;
+
+      // 100,000th row is accepted.
+      yield* observer.capture(input);
+      const [countAtCap] = yield* sql<{ readonly count: number }>`
+        SELECT count(*) AS count FROM workbench_run_observations`;
+      expect(countAtCap?.count).toBe(100_000);
+      const [initial] = yield* sql<{
+        binding: string | null;
+        observed_at: number;
+        conflicted: number;
+      }>`SELECT binding, observed_at, conflicted FROM workbench_run_observations WHERE attempt_id = ${input.attemptId}`;
+      expect(initial?.conflicted).toBe(0);
+      expect(initial?.binding).toMatch(/^[a-f0-9]{64}$/);
+
+      // A new attempt beyond the 100,000-row cap is dropped.
+      const overflowId = RunAttemptId.make("attempt-overflow");
+      yield* observer.capture({ ...input, attemptId: overflowId });
+      const [countAfterOverflow] = yield* sql<{ readonly count: number }>`
+        SELECT count(*) AS count FROM workbench_run_observations`;
+      expect(countAfterOverflow?.count).toBe(100_000);
+      const overflowRows = yield* sql`
+        SELECT 1 FROM workbench_run_observations WHERE attempt_id = ${overflowId}`;
+      expect(overflowRows).toHaveLength(0);
+
+      // Identical replay at cap leaves conflicted = 0.
+      yield* observer.capture(input);
+      const [sameReplay] = yield* sql<{ readonly conflicted: number }>`
+        SELECT conflicted FROM workbench_run_observations WHERE attempt_id = ${input.attemptId}`;
+      expect(sameReplay?.conflicted).toBe(0);
+
+      // Conflicting replay of an existing attempt at cap still sets conflicted = 1
+      // without overwriting its original binding or observed_at.
+      yield* Ref.set(snapshot, [
+        { ...provider, auth: { status: "authenticated", profileId: "different-account" } },
+      ]);
+      yield* observer.capture(input);
+      const [poisoned] = yield* sql<{
+        binding: string | null;
+        observed_at: number;
+        conflicted: number;
+      }>`SELECT binding, observed_at, conflicted FROM workbench_run_observations WHERE attempt_id = ${input.attemptId}`;
+      expect(poisoned?.conflicted).toBe(1);
+      expect(poisoned?.binding).toBe(initial?.binding);
+      expect(poisoned?.observed_at).toBe(initial?.observed_at);
+
+      // Replaying with the original account keeps it poisoned at conflicted = 1.
+      yield* Ref.set(snapshot, [provider]);
+      yield* observer.capture(input);
+      const [stillPoisoned] = yield* sql<{ readonly conflicted: number }>`
+        SELECT conflicted FROM workbench_run_observations WHERE attempt_id = ${input.attemptId}`;
+      expect(stillPoisoned?.conflicted).toBe(1);
+
+      // Conflicting replay of a pre-existing seeded row at cap also sets conflicted = 1.
+      yield* observer.capture({ ...input, attemptId: RunAttemptId.make("seed-1") });
+      const [seededPoisoned] = yield* sql<{ readonly conflicted: number }>`
+        SELECT conflicted FROM workbench_run_observations WHERE attempt_id = 'seed-1'`;
+      expect(seededPoisoned?.conflicted).toBe(1);
+    }).pipe(Effect.provide(makeLayer(Ref.get(snapshot))));
+  }).pipe(Effect.provide(Sqlite.SqlitePersistenceMemory)),
+);

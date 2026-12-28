@@ -33,15 +33,11 @@ import * as AgentAwarenessRelay from "../relay/AgentAwarenessRelay.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import { forkParked } from "../serverActivation.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
+import { ownsEnding, runQueued } from "../voice/voiceWork.ts";
 import * as AgentDirector from "./AgentDirector.ts";
 import * as AgentWorkspace from "./AgentWorkspace.ts";
-import { collectBriefFacts } from "./agentBriefFacts.ts";
-import {
-  AGENT_BRIEF_PROMPT,
-  AGENT_BRIEF_TITLE,
-  briefSchedule,
-  headlineTasks,
-} from "./agentBriefPrompt.ts";
+import { collectOwnerHeadlineTasks } from "./agentBriefFacts.ts";
+import { AGENT_BRIEF_PROMPT, AGENT_BRIEF_TITLE, briefSchedule } from "./agentBriefPrompt.ts";
 import { readBriefRun } from "./agentBriefRun.ts";
 
 const MAX_BRIEF_PUSH_CHARS = 400;
@@ -103,6 +99,13 @@ const quiet =
           : Effect.logWarning(message, { cause: Cause.pretty(cause) }).pipe(Effect.as(fallback)),
       ),
     );
+
+/** A headline need as `threadEnding` names it. A plan that waits was reported as a finished run. */
+const needEnding = (threadId: string, needKey: string) =>
+  needKey
+    .slice(threadId.length + 1)
+    .replace(/^request:/, "asked:")
+    .replace(/^plan:/, "completed:");
 
 const make = Effect.gen(function* () {
   const settings = yield* ServerSettingsService;
@@ -266,7 +269,7 @@ const make = Effect.gen(function* () {
   )(
     headlineLock.withPermit(
       Effect.gen(function* () {
-        const preferences = (yield* settings.getSettings).agentBrief;
+        const { agentBrief: preferences, director2 } = yield* settings.getSettings;
         if (!preferences.notifyNeedsYou && !preferences.notifyDone && !preferences.notifyFailed) {
           // Nothing is wanted: read nothing, and start from a fresh baseline when it is again.
           previousSnapshot = null;
@@ -274,13 +277,47 @@ const make = Effect.gen(function* () {
           return null;
         }
         const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-        const facts = yield* collectBriefFacts({ threads, agents, director, sql });
+        const tasks = yield* collectOwnerHeadlineTasks({ threads, agents, director, sql }, nowMs);
         // Main's own runs (the brief among them) are not news: the brief has its own alert.
-        const counted = headlineTasks(facts, nowMs).map((task) =>
+        const counted = tasks.map((task) =>
           task.id === briefThreadId ? { ...task, finishedRunKey: null } : task,
         );
         const snapshot = headlineSnapshot(counted);
-        const events = headlineEvents(previousSnapshot, snapshot);
+        // How work asked for on a Director call ends has its own alert: it counts here, but is
+        // not news. Whatever its thread does after that is.
+        const asked = director2.voiceDirectorReportsBack
+          ? yield* sql<{
+              readonly thread_id: string;
+              readonly state: string;
+              readonly result_key: string | null;
+            }>`
+              SELECT thread_id, state, result_key FROM director_voice_work
+              WHERE thread_id IS NOT NULL AND NOT ${runQueued(sql)}
+            `.pipe(Effect.orElseSucceed(() => []))
+          : [];
+        const askedByThread = Map.groupBy(asked, (row) => row.thread_id);
+        const reported = headlineSnapshot(
+          counted.flatMap((task) => {
+            const rows = askedByThread.get(task.id);
+            if (rows === undefined) return [];
+            const owned = (key: string) => rows.some((row) => ownsEnding(row, key));
+            const { need, finishedRunKey } = task;
+            return {
+              ...task,
+              need: need && owned(needEnding(task.id, need.key)) ? need : null,
+              finishedRunKey:
+                finishedRunKey && owned(`completed:${finishedRunKey}`) ? finishedRunKey : null,
+            };
+          }),
+        );
+        const events = headlineEvents(
+          previousSnapshot && {
+            ...previousSnapshot,
+            needKeys: new Map([...previousSnapshot.needKeys, ...reported.needKeys]),
+            finishedRuns: new Map([...previousSnapshot.finishedRuns, ...reported.finishedRuns]),
+          },
+          snapshot,
+        );
         previousSnapshot = snapshot;
         const decision = decideHeadlineAlert({
           state: alertState,

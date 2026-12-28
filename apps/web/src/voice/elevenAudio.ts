@@ -1,8 +1,9 @@
 import captureUrl from "./elevenPcm.worklet.js?url&no-inline";
 
 export interface ElevenAudio {
-  start(onChunk: (base64: string) => void): Promise<void>;
-  play(base64: string, sampleRate?: number): void;
+  /** `frameSamples` is how much 16 kHz audio each chunk holds; 2048 when left out. */
+  start(onChunk: (base64: string) => void, frameSamples?: number): Promise<void>;
+  play(base64: string, sampleRate?: number, onComplete?: () => void): void;
   interrupt(): void;
   mute(muted: boolean): void;
   resume(): Promise<void>;
@@ -45,7 +46,7 @@ export function createElevenAudio(): ElevenAudio {
     nextTime = 0;
   };
   return {
-    async start(onChunk) {
+    async start(onChunk, frameSamples) {
       await context.resume();
       if (closed) return;
       const acquired = await navigator.mediaDevices.getUserMedia({
@@ -62,7 +63,11 @@ export function createElevenAudio(): ElevenAudio {
       await context.audioWorklet.addModule(captureUrl);
       if (closed) return;
       source = context.createMediaStreamSource(stream);
-      capture = new AudioWorkletNode(context, "eleven-pcm-capture");
+      capture = frameSamples
+        ? new AudioWorkletNode(context, "eleven-pcm-capture", {
+            processorOptions: { frameSamples },
+          })
+        : new AudioWorkletNode(context, "eleven-pcm-capture");
       capture.port.onmessage = (event: MessageEvent<ArrayBuffer>) => {
         if (closed) return;
         // The worklet produces signed PCM, little endian on supported client platforms.
@@ -73,7 +78,7 @@ export function createElevenAudio(): ElevenAudio {
       // The processor leaves its output silent; connecting it keeps capture rendering.
       capture.connect(context.destination);
     },
-    play(base64, sampleRate = 24000) {
+    play(base64, sampleRate = 24000, onComplete) {
       if (closed) return;
       const samples = pcm16Samples(base64);
       if (!samples.length) return;
@@ -84,10 +89,16 @@ export function createElevenAudio(): ElevenAudio {
       node.buffer = buffer;
       node.connect(context.destination);
       playing.add(node);
-      node.onended = () => {
-        playing.delete(node);
-        node.disconnect();
-      };
+      node.addEventListener(
+        "ended",
+        () => {
+          // stop() also fires ended after interrupt() has cleared the set.
+          if (!playing.delete(node)) return;
+          node.disconnect();
+          onComplete?.();
+        },
+        { once: true },
+      );
       const start = Math.max(context.currentTime + 0.03, nextTime);
       nextTime = start + buffer.duration;
       node.start(start);

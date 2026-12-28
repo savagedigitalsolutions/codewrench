@@ -4,6 +4,7 @@ import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import { ChildProcessSpawner } from "effect/unstable/process";
@@ -721,7 +722,10 @@ layer("GitHubPullRequestCli.layer", (it) => {
 
       const read = yield* cli
         .getPullRequestSummary({ cwd: "/w", repository: "acme/web", host: "github.com", number: 7 })
-        .pipe(Effect.forkChild);
+        .pipe(
+          Effect.provideService(SourceControlRateLimit.CredentialScope, "summary-checks-refusal"),
+          Effect.forkChild,
+        );
       yield* TestClock.adjust("10 millis");
       const summary = yield* Fiber.join(read);
 
@@ -740,15 +744,17 @@ layer("GitHubPullRequestCli.layer", (it) => {
       mockedExecute.mockReturnValueOnce(Effect.succeed(output(pullRequests(2, 1))));
       const cli = yield* GitHubPullRequestCli.GitHubPullRequestCli;
 
-      const batch = yield* cli.listPullRequests({
-        cwd: "/w",
-        repository: "acme/web",
-        host: "github.com",
-        state: "open",
-        involvement: "all",
-        viewer: "bilal",
-        limit: 10,
-      });
+      const batch = yield* cli
+        .listPullRequests({
+          cwd: "/w",
+          repository: "acme/web",
+          host: "github.com",
+          state: "open",
+          involvement: "all",
+          viewer: "bilal",
+          limit: 10,
+        })
+        .pipe(Effect.provideService(SourceControlRateLimit.CredentialScope, "list-checks-refusal"));
 
       assert.strictEqual(batch.items.length, 2);
       assert.strictEqual(mockedExecute.mock.calls.length, 2);
@@ -3455,12 +3461,16 @@ layer("GitHubPullRequestCli.layer", (it) => {
         );
         const cli = yield* GitHubPullRequestCli.GitHubPullRequestCli;
 
-        const detail = yield* cli.getPullRequestDetail({
-          cwd: "/w",
-          repository: "acme/web",
-          host: "github.com",
-          number: 7,
-        });
+        const detail = yield* cli
+          .getPullRequestDetail({
+            cwd: "/w",
+            repository: "acme/web",
+            host: "github.com",
+            number: 7,
+          })
+          .pipe(
+            Effect.provideService(SourceControlRateLimit.CredentialScope, "detail-checks-refusal"),
+          );
 
         assert.strictEqual(detail.title, "Visible");
         assert.strictEqual(detail.checksUnavailable, "permission-denied");
@@ -3480,12 +3490,19 @@ layer("GitHubPullRequestCli.layer", (it) => {
       const cli = yield* GitHubPullRequestCli.GitHubPullRequestCli;
 
       const error = yield* Effect.flip(
-        cli.getPullRequestDetail({
-          cwd: "/w",
-          repository: "acme/web",
-          host: "github.com",
-          number: 7,
-        }),
+        cli
+          .getPullRequestDetail({
+            cwd: "/w",
+            repository: "acme/web",
+            host: "github.com",
+            number: 7,
+          })
+          .pipe(
+            Effect.provideService(
+              SourceControlRateLimit.CredentialScope,
+              "detail-checks-refusal-twice",
+            ),
+          ),
       );
 
       assert.strictEqual(error._tag, "GitHubCliCommandError");
@@ -4572,3 +4589,304 @@ layer("GitHubPullRequestCli.layer", (it) => {
     }),
   );
 });
+
+const makeIsolatedPullRequestCli = () =>
+  GitHubPullRequestCli.make.pipe(
+    Effect.provide(
+      Layer.merge(
+        Layer.mock(GitHubCli.GitHubCli)({
+          execute: (input) =>
+            input.args.some((arg) => arg.includes("query PullRequestStackMemberships"))
+              ? mockedStackMemberships(input)
+              : mockedExecute(input),
+          getPullRequest: mockedGetPullRequest,
+        }),
+        GitHubGraphQlBudget.layer,
+      ),
+    ),
+  );
+
+it.effect(
+  "caches check-access denials within TTL and skips withChecks probes across reads for the same scope",
+  () =>
+    Effect.gen(function* () {
+      const cli = yield* makeIsolatedPullRequestCli();
+
+      // First detail read hits check-access denial, retries without checks, and caches the denial.
+      mockedExecute.mockReturnValueOnce(Effect.fail(ghFailure(checksRefusal)));
+      mockedExecute.mockReturnValueOnce(
+        Effect.succeed(output(encodeJson(coreResponse({ commits: undefined, title: "First" })))),
+      );
+      const first = yield* cli.getPullRequestDetail({
+        cwd: "/w",
+        repository: "acme/web",
+        host: "github.com",
+        number: 7,
+      });
+
+      assert.strictEqual(first.title, "First");
+      assert.strictEqual(first.checksUnavailable, "permission-denied");
+      assert.strictEqual(mockedExecute.mock.calls.length, 2);
+      expect(callAt(0).args.at(-1)).toContain("statusCheckRollup");
+      expect(callAt(1).args.at(-1)).not.toContain("statusCheckRollup");
+
+      // Repeated detail read within TTL (with different host/repo casing) skips read(true) directly.
+      mockedExecute.mockReturnValueOnce(
+        Effect.succeed(output(encodeJson(coreResponse({ commits: undefined, title: "Cached" })))),
+      );
+      const second = yield* cli.getPullRequestDetail({
+        cwd: "/w",
+        repository: "Acme/Web",
+        host: "GitHub.COM",
+        number: 8,
+      });
+
+      assert.strictEqual(second.title, "Cached");
+      assert.strictEqual(second.checksUnavailable, "permission-denied");
+      assert.strictEqual(mockedExecute.mock.calls.length, 3);
+      expect(callAt(2).args.at(-1)).not.toContain("statusCheckRollup");
+
+      // List read on the same normalized scope also reuses the cached denial (1 call, not 2).
+      mockedExecute.mockReturnValueOnce(Effect.succeed(output(pullRequests(1, 10))));
+      const batch = yield* cli.listPullRequests({
+        cwd: "/w",
+        repository: "acme/web",
+        host: "github.com",
+        state: "open",
+        involvement: "all",
+        viewer: "bilal",
+        limit: 10,
+      });
+
+      assert.strictEqual(batch.items.length, 1);
+      assert.strictEqual(mockedExecute.mock.calls.length, 4);
+      expect(callAt(3).args.at(-1)).not.toContain("statusCheckRollup");
+
+      // Summary fallback on the same scope skips the failing full `gh pr view` probe too.
+      mockedExecute
+        .mockReturnValueOnce(Effect.succeed(output('{"data":{"s0":{"pullRequest":null}}}')))
+        .mockReturnValueOnce(
+          Effect.succeed(
+            output(
+              // @effect-diagnostics-next-line preferSchemaOverJson:off
+              JSON.stringify({
+                number: 7,
+                title: "Summary cached",
+                url: "https://github.com/acme/web/pull/7",
+                baseRefName: "main",
+                headRefName: "feat/summary",
+                state: "OPEN",
+                isDraft: false,
+                mergeable: "MERGEABLE",
+                additions: 5,
+                deletions: 1,
+                changedFiles: 1,
+                createdAt: "2026-08-20T00:00:00.000Z",
+                updatedAt: "2026-08-24T12:34:56.000Z",
+                reviewRequests: [],
+                labels: [],
+                body: "",
+              }),
+            ),
+          ),
+        );
+      const summaryFiber = yield* cli
+        .getPullRequestSummary({ cwd: "/w", repository: "acme/web", host: "github.com", number: 7 })
+        .pipe(Effect.forkChild);
+      yield* TestClock.adjust("10 millis");
+      const summary = yield* Fiber.join(summaryFiber);
+
+      assert.strictEqual(summary.title, "Summary cached");
+      // Batch GraphQL read + single `gh pr view` without checks (no wasted probe).
+      assert.strictEqual(mockedExecute.mock.calls.length, 6);
+      expect(callAt(5).args.at(-1)).not.toContain("statusCheckRollup");
+    }),
+);
+
+it.effect(
+  "partitions cached check-access denials by repository, host, and active account scope",
+  () =>
+    Effect.gen(function* () {
+      const cli = yield* makeIsolatedPullRequestCli();
+      const baseScope = {
+        cwd: "/w",
+        repository: "acme/web",
+        host: "github.com",
+        number: 7,
+      };
+      const pinnedA = {
+        host: "github.com",
+        token: Redacted.make("scope-a"),
+        credentialFingerprint: "github.com:fp-a",
+      };
+      const pinnedB = {
+        host: "github.com",
+        token: Redacted.make("scope-b"),
+        credentialFingerprint: "github.com:fp-b",
+      };
+
+      // Record a denial under pinnedA + CredentialScope "acct-a".
+      mockedExecute.mockReturnValueOnce(Effect.fail(ghFailure(checksRefusal)));
+      mockedExecute.mockReturnValueOnce(
+        Effect.succeed(output(encodeJson(coreResponse({ commits: undefined })))),
+      );
+      const denied = yield* cli
+        .getPullRequestDetail(baseScope)
+        .pipe(
+          Effect.provideService(GitHubCli.PinnedGitHubCredential, pinnedA),
+          Effect.provideService(SourceControlRateLimit.CredentialScope, "acct-a"),
+        );
+      assert.strictEqual(denied.checksUnavailable, "permission-denied");
+      assert.strictEqual(mockedExecute.mock.calls.length, 2);
+
+      // Different repository under the same account scope still probes withChecks = true.
+      mockedExecute.mockReturnValueOnce(Effect.succeed(output(encodeJson(coreResponse()))));
+      const otherRepo = yield* cli
+        .getPullRequestDetail({ ...baseScope, repository: "acme/api" })
+        .pipe(
+          Effect.provideService(GitHubCli.PinnedGitHubCredential, pinnedA),
+          Effect.provideService(SourceControlRateLimit.CredentialScope, "acct-a"),
+        );
+      assert.isUndefined(otherRepo.checksUnavailable);
+      expect(callAt(2).args.at(-1)).toContain("statusCheckRollup");
+
+      // Different host for the same repository and account scope still probes withChecks = true.
+      mockedExecute.mockReturnValueOnce(Effect.succeed(output(encodeJson(coreResponse()))));
+      const otherHost = yield* cli
+        .getPullRequestDetail({ ...baseScope, host: "ghe.example.com" })
+        .pipe(
+          Effect.provideService(GitHubCli.PinnedGitHubCredential, pinnedA),
+          Effect.provideService(SourceControlRateLimit.CredentialScope, "acct-a"),
+        );
+      assert.isUndefined(otherHost.checksUnavailable);
+      expect(callAt(3).args.at(-1)).toContain("statusCheckRollup");
+
+      // Switching PinnedGitHubCredential fingerprint probes withChecks = true immediately.
+      mockedExecute.mockReturnValueOnce(Effect.succeed(output(encodeJson(coreResponse()))));
+      const switchedPinned = yield* cli
+        .getPullRequestDetail(baseScope)
+        .pipe(
+          Effect.provideService(GitHubCli.PinnedGitHubCredential, pinnedB),
+          Effect.provideService(SourceControlRateLimit.CredentialScope, "acct-a"),
+        );
+      assert.isUndefined(switchedPinned.checksUnavailable);
+      expect(callAt(4).args.at(-1)).toContain("statusCheckRollup");
+
+      // Switching SourceControlRateLimit.CredentialScope probes withChecks = true immediately.
+      mockedExecute.mockReturnValueOnce(Effect.succeed(output(encodeJson(coreResponse()))));
+      const switchedScope = yield* cli
+        .getPullRequestDetail(baseScope)
+        .pipe(
+          Effect.provideService(GitHubCli.PinnedGitHubCredential, pinnedA),
+          Effect.provideService(SourceControlRateLimit.CredentialScope, "acct-b"),
+        );
+      assert.isUndefined(switchedScope.checksUnavailable);
+      expect(callAt(5).args.at(-1)).toContain("statusCheckRollup");
+
+      // Original scope is still cached and skips withChecks = true.
+      mockedExecute.mockReturnValueOnce(
+        Effect.succeed(output(encodeJson(coreResponse({ commits: undefined })))),
+      );
+      const stillCached = yield* cli
+        .getPullRequestDetail(baseScope)
+        .pipe(
+          Effect.provideService(GitHubCli.PinnedGitHubCredential, pinnedA),
+          Effect.provideService(SourceControlRateLimit.CredentialScope, "acct-a"),
+        );
+      assert.strictEqual(stillCached.checksUnavailable, "permission-denied");
+      assert.strictEqual(mockedExecute.mock.calls.length, 7);
+      expect(callAt(6).args.at(-1)).not.toContain("statusCheckRollup");
+    }),
+);
+
+it.effect(
+  "re-probes withChecks after TTL expiry and clears the cached denial once access is restored",
+  () =>
+    Effect.gen(function* () {
+      const cli = yield* makeIsolatedPullRequestCli();
+      const input = { cwd: "/w", repository: "acme/web", host: "github.com", number: 7 };
+
+      // Initial refusal caches the denial at t = 0.
+      mockedExecute.mockReturnValueOnce(Effect.fail(ghFailure(checksRefusal)));
+      mockedExecute.mockReturnValueOnce(
+        Effect.succeed(output(encodeJson(coreResponse({ commits: undefined })))),
+      );
+      const denied = yield* cli.getPullRequestDetail(input);
+      assert.strictEqual(denied.checksUnavailable, "permission-denied");
+      assert.strictEqual(mockedExecute.mock.calls.length, 2);
+
+      // Midway through the TTL window: cache hit skips read(true) and does NOT extend the TTL.
+      const halfTtl = Math.floor(GitHubPullRequestCli.CHECK_ACCESS_DENIAL_CACHE_TTL_MS / 2);
+      yield* TestClock.adjust(`${halfTtl} millis`);
+      mockedExecute.mockReturnValueOnce(
+        Effect.succeed(output(encodeJson(coreResponse({ commits: undefined })))),
+      );
+      const midWindow = yield* cli.getPullRequestDetail(input);
+      assert.strictEqual(midWindow.checksUnavailable, "permission-denied");
+      assert.strictEqual(mockedExecute.mock.calls.length, 3);
+      expect(callAt(2).args.at(-1)).not.toContain("statusCheckRollup");
+
+      // Reaching full TTL from the original denial triggers a re-probe of read(true).
+      yield* TestClock.adjust(
+        `${GitHubPullRequestCli.CHECK_ACCESS_DENIAL_CACHE_TTL_MS - halfTtl} millis`,
+      );
+      mockedExecute.mockReturnValueOnce(Effect.succeed(output(encodeJson(coreResponse()))));
+      const restored = yield* cli.getPullRequestDetail(input);
+      assert.isUndefined(restored.checksUnavailable);
+      assert.strictEqual(mockedExecute.mock.calls.length, 4);
+      expect(callAt(3).args.at(-1)).toContain("statusCheckRollup");
+
+      // Subsequent call continues probing withChecks = true since the stale denial was cleared.
+      mockedExecute.mockReturnValueOnce(Effect.succeed(output(encodeJson(coreResponse()))));
+      const followUp = yield* cli.getPullRequestDetail(input);
+      assert.isUndefined(followUp.checksUnavailable);
+      assert.strictEqual(mockedExecute.mock.calls.length, 5);
+      expect(callAt(4).args.at(-1)).toContain("statusCheckRollup");
+    }),
+);
+
+it.effect("bounds the check-access denial cache to its max capacity with LRU eviction", () =>
+  Effect.gen(function* () {
+    const cli = yield* makeIsolatedPullRequestCli();
+    const probesWithChecks = new Map<string, number>();
+
+    mockedExecute.mockImplementation((input) => {
+      const repoArg = input.args.find((arg) => arg.startsWith("name="));
+      const repo = repoArg ? `acme/${repoArg.slice("name=".length)}` : "unknown";
+      const query = input.args.at(-1) ?? "";
+      if (query.includes("statusCheckRollup")) {
+        probesWithChecks.set(repo, (probesWithChecks.get(repo) ?? 0) + 1);
+        return Effect.fail(ghFailure(checksRefusal));
+      }
+      return Effect.succeed(output(encodeJson(coreResponse({ commits: undefined }))));
+    });
+
+    const readRepo = (index: number) =>
+      cli.getPullRequestDetail({
+        cwd: "/w",
+        repository: `acme/repo-${index}`,
+        host: "github.com",
+        number: 7,
+      });
+
+    // Fill the cache to exact capacity: repo-0 (oldest) through repo-(CAPACITY - 1).
+    for (let i = 0; i < GitHubPullRequestCli.CHECK_ACCESS_DENIAL_CACHE_CAPACITY; i += 1) {
+      const detail = yield* readRepo(i);
+      assert.strictEqual(detail.checksUnavailable, "permission-denied");
+    }
+    // Touch repo-0 so repo-1 becomes least recently used.
+    yield* readRepo(0);
+    assert.strictEqual(probesWithChecks.get("acme/repo-0"), 1);
+
+    // Inserting one more distinct repository evicts repo-1, not the recently used repo-0.
+    yield* readRepo(GitHubPullRequestCli.CHECK_ACCESS_DENIAL_CACHE_CAPACITY);
+
+    // repo-0 is still cached (no new withChecks probe).
+    yield* readRepo(0);
+    assert.strictEqual(probesWithChecks.get("acme/repo-0"), 1);
+
+    // repo-1 was evicted, so reading it re-probes withChecks = true.
+    yield* readRepo(1);
+    assert.strictEqual(probesWithChecks.get("acme/repo-1"), 2);
+  }),
+);

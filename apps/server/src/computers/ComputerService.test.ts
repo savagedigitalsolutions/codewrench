@@ -17,6 +17,8 @@ import * as ServerConfig from "../config.ts";
 import {
   AGENT_LABEL,
   CONTAINER_LABEL,
+  MEMORY_LABEL,
+  MEMORY_SWAP_LABEL,
   PIDS_LABEL,
   SHARED_BROWSER_AGENT_ID,
   type ComputerLayoutConfig,
@@ -195,6 +197,9 @@ beforeEach(() => {
     image: "localhost/codewrench-agent-computer:latest",
     cpus: 2,
     memory: "4g",
+    memorySwap: "5g",
+    sharedBrowserMemory: "6g",
+    sharedBrowserMemorySwap: "7g",
     pidsLimit: 1024,
     sharedBrowserPidsLimit: 4096,
   };
@@ -249,6 +254,7 @@ describe("ComputerService", () => {
           "--network=pasta",
           "--cpus=2",
           "--memory=4g",
+          "--memory-swap=5g",
           "--pids-limit=1024",
           "--userns=keep-id:uid=1000,gid=1000",
         ]) {
@@ -361,16 +367,14 @@ describe("ComputerService", () => {
     },
   );
 
-  it.live("keeps at most six running", () =>
+  it.live("keeps at most four running", () =>
     withService((service) =>
       Effect.gen(function* () {
-        yield* Effect.forEach(["a1", "a2", "a3", "a4", "a5", "a6"], (agentId) =>
-          service.start(agentId),
-        );
-        const exit = yield* Effect.exit(service.start("a7"));
+        yield* Effect.forEach(["a1", "a2", "a3", "a4"], (agentId) => service.start(agentId));
+        const exit = yield* Effect.exit(service.start("a5"));
         expect(Exit.isFailure(exit) && JSON.stringify(exit.cause)).toContain("at_capacity");
         yield* service.stop("a1");
-        expect((yield* service.start("a7")).state).toBe("running");
+        expect((yield* service.start("a5")).state).toBe("running");
       }),
     ),
   );
@@ -392,7 +396,7 @@ describe("ComputerService", () => {
     ),
   );
 
-  it.live("gives the shared browser room for every thread's tabs", () =>
+  it.live("gives the shared browser room for every thread's tabs and caps container swap", () =>
     withService(
       (service) =>
         Effect.gen(function* () {
@@ -401,9 +405,17 @@ describe("ComputerService", () => {
           const runs = fake.calls.filter((call) => call[0] === "run");
           expect(runs[0]).toContain("--pids-limit=4096");
           expect(runs[0]).toContain(`${PIDS_LABEL}=4096`);
+          expect(runs[0]).toContain("--memory=6g");
+          expect(runs[0]).toContain("--memory-swap=7g");
+          expect(runs[0]).toContain(`${MEMORY_LABEL}=6g`);
+          expect(runs[0]).toContain(`${MEMORY_SWAP_LABEL}=7g`);
           // One agent's own computer keeps the smaller limit.
           expect(runs[1]).toContain("--pids-limit=1024");
           expect(runs[1]).toContain(`${PIDS_LABEL}=1024`);
+          expect(runs[1]).toContain("--memory=4g");
+          expect(runs[1]).toContain("--memory-swap=5g");
+          expect(runs[1]).toContain(`${MEMORY_LABEL}=4g`);
+          expect(runs[1]).toContain(`${MEMORY_SWAP_LABEL}=5g`);
         }),
       { sharedBrowserEnabled: Effect.succeed(true) },
     ),
@@ -415,7 +427,7 @@ describe("ComputerService", () => {
         Effect.gen(function* () {
           yield* service.start(SHARED_BROWSER_AGENT_ID);
           yield* service.start("agent-1");
-          // Containers from before the label: both were created with 1024.
+          // Containers from before the pids label: both were created with 1024.
           for (const container of fake.containers.values()) delete container.Labels[PIDS_LABEL];
           yield* service.stop(SHARED_BROWSER_AGENT_ID);
           yield* service.stop("agent-1");
@@ -431,6 +443,68 @@ describe("ComputerService", () => {
         }),
       { sharedBrowserEnabled: Effect.succeed(true) },
     ),
+  );
+
+  it.live("replaces stopped computers created without the memory-swap label", () =>
+    withService(
+      (service) =>
+        Effect.gen(function* () {
+          yield* service.start(SHARED_BROWSER_AGENT_ID);
+          yield* service.start("agent-1");
+          for (const container of fake.containers.values()) {
+            delete container.Labels[MEMORY_LABEL];
+            delete container.Labels[MEMORY_SWAP_LABEL];
+          }
+          yield* service.stop(SHARED_BROWSER_AGENT_ID);
+          yield* service.stop("agent-1");
+          yield* service.start(SHARED_BROWSER_AGENT_ID);
+          yield* service.start("agent-1");
+          const runs = fake.calls.filter((call) => call[0] === "run");
+          expect(runs).toHaveLength(4);
+          expect(runs[2]).toContain("--memory=6g");
+          expect(runs[2]).toContain("--memory-swap=7g");
+          expect(runs[3]).toContain("--memory=4g");
+          expect(runs[3]).toContain("--memory-swap=5g");
+        }),
+      { sharedBrowserEnabled: Effect.succeed(true) },
+    ),
+  );
+
+  it.live(
+    "replaces a stopped computer with a stale memory-swap label when memorySwap is omitted",
+    () => {
+      const {
+        memorySwap: _droppedSwap,
+        sharedBrowserMemorySwap: _droppedSharedSwap,
+        ...noSwapLayout
+      } = layout;
+      layout = noSwapLayout;
+      return withService((service) =>
+        Effect.gen(function* () {
+          yield* service.start("agent-1");
+          yield* service.start("agent-2");
+          yield* service.stop("agent-1");
+          yield* service.stop("agent-2");
+
+          // agent-1 carries a stale swap cap label; agent-2 has none.
+          fake.containers.get("codewrench-computer-agent-1")!.Labels[MEMORY_SWAP_LABEL] = "5g";
+          delete fake.containers.get("codewrench-computer-agent-2")!.Labels[MEMORY_SWAP_LABEL];
+
+          yield* service.start("agent-1");
+          yield* service.start("agent-2");
+
+          expect(fake.calls.filter((args) => args[0] === "rm")).toEqual([
+            ["rm", "--force", "codewrench-computer-agent-1"],
+          ]);
+          expect(fake.calls.filter((args) => args[0] === "start")).toEqual([
+            ["start", "codewrench-computer-agent-2"],
+          ]);
+          const runs = fake.calls.filter((call) => call[0] === "run");
+          expect(runs).toHaveLength(3);
+          expect(runs[2]!.some((arg) => arg.startsWith("--memory-swap="))).toBe(false);
+        }),
+      );
+    },
   );
 
   it.live("raises the limit of a shared browser left running by an older release, once", () =>
@@ -476,8 +550,12 @@ describe("ComputerService", () => {
             expect(service.humanInControl("agent-1")).toBe(true);
             yield* service.releaseControl("agent-1", "viewer-b");
             expect(service.hasControl("agent-1", "viewer-a")).toBe(true);
+            expect(service.resumeControl("agent-1", "viewer-b")).toBe(false);
             yield* service.releaseControl("agent-1", "viewer-a");
             expect(service.humanInControl("agent-1")).toBe(false);
+            expect(service.resumeControl("agent-1", "viewer-b")).toBe(true);
+            expect(service.hasControl("agent-1", "viewer-b")).toBe(true);
+            yield* service.releaseControl("agent-1", "viewer-b");
           }),
         );
         expect((yield* service.status("agent-1")).viewers).toBe(0);
@@ -508,6 +586,111 @@ describe("ComputerService", () => {
         }),
       ),
   );
+
+  describe("control after a dropped connection", () => {
+    const viewer = (view: string, connection: number) =>
+      ComputerService.computerViewerId("session-1", view, connection);
+    const dropped = viewer("window-a", 1);
+    const returning = viewer("window-a", 2);
+    /** The first window has control and its connection drops. */
+    const drop = (service: ComputerService.ComputerService["Service"]) =>
+      Effect.andThen(
+        service.takeControl("agent-1", dropped),
+        service.releaseControl("agent-1", dropped),
+      );
+
+    it.effect("comes back to the same window within two minutes, and not after", () =>
+      withService((service) =>
+        Effect.gen(function* () {
+          yield* drop(service);
+          yield* TestClock.adjust(Duration.seconds(119));
+          expect(yield* service.returnControl("agent-1", returning)).toBe(true);
+          expect(service.hasControl("agent-1", returning)).toBe(true);
+          expect(service.agentMayAct("agent-1")).toBe(false);
+
+          yield* service.releaseControl("agent-1", returning);
+          yield* TestClock.adjust(Duration.seconds(121));
+          expect(yield* service.returnControl("agent-1", viewer("window-a", 3))).toBe(false);
+          expect(service.humanInControl("agent-1")).toBe(false);
+        }),
+      ),
+    );
+
+    it.effect("comes back while the dropped connection still looks open here", () =>
+      withService((service) =>
+        Effect.gen(function* () {
+          yield* service.takeControl("agent-1", dropped);
+          expect(yield* service.returnControl("agent-1", returning)).toBe(true);
+          // The old socket is noticed as gone only now, and takes nothing with it.
+          yield* service.releaseControl("agent-1", dropped);
+          expect(service.hasControl("agent-1", returning)).toBe(true);
+        }),
+      ),
+    );
+
+    it.effect("stays with whoever took it meanwhile, and is over once they leave", () =>
+      withService((service) =>
+        Effect.gen(function* () {
+          yield* drop(service);
+          const other = viewer("window-b", 2);
+          yield* service.takeControl("agent-1", other);
+          expect(yield* service.returnControl("agent-1", returning)).toBe(false);
+          expect(service.hasControl("agent-1", other)).toBe(true);
+          yield* service.releaseControl("agent-1", other);
+          expect(yield* service.returnControl("agent-1", returning)).toBe(false);
+        }),
+      ),
+    );
+
+    it.effect("does not come back once the agent has carried on", () =>
+      withService((service) =>
+        Effect.gen(function* () {
+          yield* drop(service);
+          expect(service.agentMayAct("agent-1")).toBe(true);
+          expect(yield* service.returnControl("agent-1", returning)).toBe(false);
+        }),
+      ),
+    );
+
+    it.effect("an agent refused while someone has control does not end their claim", () =>
+      withService((service) =>
+        Effect.gen(function* () {
+          yield* service.takeControl("agent-1", dropped);
+          expect(service.agentMayAct("agent-1")).toBe(false);
+          yield* service.releaseControl("agent-1", dropped);
+          expect(yield* service.returnControl("agent-1", returning)).toBe(true);
+        }),
+      ),
+    );
+
+    it.effect("does not come back from another session or window, or after a restart", () =>
+      withService((service) =>
+        Effect.gen(function* () {
+          // A server that just started knows of nobody.
+          expect(yield* service.returnControl("agent-1", returning)).toBe(false);
+          yield* drop(service);
+          const elsewhere = ComputerService.computerViewerId("session-2", "window-a", 2);
+          expect(yield* service.returnControl("agent-1", elsewhere)).toBe(false);
+          expect(yield* service.returnControl("agent-1", viewer("window-b", 2))).toBe(false);
+          expect(yield* service.returnControl("agent-1", returning)).toBe(true);
+        }),
+      ),
+    );
+
+    it.live("an agent action ends the claim, and so does stopping the computer", () =>
+      withService((service) =>
+        Effect.gen(function* () {
+          yield* service.start("agent-1");
+          yield* drop(service);
+          yield* service.act("agent-1", { _tag: "screenshot" });
+          expect(yield* service.returnControl("agent-1", returning)).toBe(false);
+          yield* drop(service);
+          yield* service.stop("agent-1");
+          expect(yield* service.returnControl("agent-1", returning)).toBe(false);
+        }),
+      ),
+    );
+  });
 
   it.live("moves files in and out of the computer's home", () =>
     withService((service) =>
@@ -554,7 +737,7 @@ describe("computer names", () => {
 });
 
 describe("idle stop", () => {
-  it.effect("stops a computer nobody used for 30 minutes, but not one being watched", () =>
+  it.effect("stops a computer nobody used for 20 minutes, but not one being watched", () =>
     withService((service) =>
       Effect.gen(function* () {
         yield* service.start("idle");
@@ -562,7 +745,7 @@ describe("idle stop", () => {
         yield* Effect.scoped(
           Effect.gen(function* () {
             yield* service.openStream("watched", RFB_UPGRADE);
-            yield* TestClock.adjust(Duration.minutes(31));
+            yield* TestClock.adjust(Duration.minutes(21));
             yield* service.checkIdle;
             expect((yield* service.status("idle")).state).toBe("stopped");
             expect((yield* service.status("watched")).state).toBe("running");
@@ -581,7 +764,7 @@ describe("idle stop", () => {
           Effect.gen(function* () {
             yield* service.start("signing-in");
             yield* service.start("idle");
-            yield* TestClock.adjust(Duration.minutes(31));
+            yield* TestClock.adjust(Duration.minutes(21));
             yield* service.checkIdle;
             expect((yield* service.status("signing-in")).state).toBe("running");
             expect((yield* service.status("idle")).state).toBe("stopped");
@@ -591,7 +774,7 @@ describe("idle stop", () => {
             yield* TestClock.adjust(Duration.minutes(5));
             yield* service.checkIdle;
             expect((yield* service.status("signing-in")).state).toBe("running");
-            yield* TestClock.adjust(Duration.minutes(26));
+            yield* TestClock.adjust(Duration.minutes(16));
             yield* service.checkIdle;
             expect((yield* service.status("signing-in")).state).toBe("stopped");
           }),

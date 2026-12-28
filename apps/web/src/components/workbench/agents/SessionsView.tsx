@@ -1,4 +1,6 @@
 /* oxlint-disable shadcn/no-unknown-classes -- The shared Calm Inbox classes are defined in workbench.css. */
+import { useNowMinute } from "../../../hooks/useNowMinute";
+import { sessionAge } from "@t3tools/shared/calmInbox";
 import { ThreadId, type EnvironmentId } from "@t3tools/contracts";
 import { useId, useMemo, useState } from "react";
 
@@ -12,10 +14,10 @@ import { SessionStopButton } from "./SessionStopButton";
 import { useDirectorSessions, type DirectorSession } from "./useDirectorSessions";
 
 const groups = [
-  ["stopped", "Stopped Mid-Work"],
   ["waiting", "Waiting on You"],
   ["running", "Running"],
-  ["finished", "Finished Today"],
+  ["stopped", "Stopped Mid-Work"],
+  ["finished", "Recently Finished"],
 ] as const;
 const filters = [
   ["all", "All"],
@@ -39,6 +41,8 @@ export function SessionsView({
   onAnswerBoardItem?: (itemId: string) => boolean;
 }) {
   const id = useId();
+  const now = Date.parse(useNowMinute() + ":00Z");
+  const [finishedLimit, setFinishedLimit] = useState(12);
   const [filter, setFilter] = useState<(typeof filters)[number][0]>("all");
   const sessions = useDirectorSessions(environmentId, filter === "agent" ? "agents" : "all");
   const shown = useMemo(
@@ -51,26 +55,25 @@ export function SessionsView({
     [sessions.sessions, filter, companyIds],
   );
   return (
-    <section className="calm-page" aria-labelledby={`${id}-heading`}>
-      <h1 className="calm-heading" id={`${id}-heading`}>
-        Sessions
-      </h1>
-      <p className="calm-summary">
-        Every session in one place: the ones the agents started and your own.
-      </p>
-      <div className="calm-actions" role="group" aria-label="Started By">
-        {filters.map(([value, label]) => (
-          <Button
-            key={value}
-            size="sm"
-            variant={filter === value ? "secondary" : "ghost"}
-            aria-pressed={filter === value}
-            onClick={() => setFilter(value)}
-          >
-            {label}
-          </Button>
-        ))}
-      </div>
+    <section data-wb-sessions="" className="calm-page" aria-labelledby={`${id}-heading`}>
+      <header>
+        <h1 className="calm-heading" id={`${id}-heading`}>
+          Sessions
+        </h1>
+        <div className="calm-actions" role="group" aria-label="Started By">
+          {filters.map(([value, label]) => (
+            <Button
+              key={value}
+              size="sm"
+              variant={filter === value ? "secondary" : "ghost"}
+              aria-pressed={filter === value}
+              onClick={() => setFilter(value)}
+            >
+              {label}
+            </Button>
+          ))}
+        </div>
+      </header>
       {!environmentId ? (
         <p className="calm-empty">Connect an environment to see its sessions.</p>
       ) : (
@@ -105,8 +108,15 @@ export function SessionsView({
           {groups.map(([group, label]) => {
             const rows = shown.filter((session) => session.group === group);
             if (!rows.length) return null;
+            const more = group === "finished" && rows.length > finishedLimit;
+            const page = more ? rows.slice(0, finishedLimit) : rows;
             return (
-              <section key={group} className="calm-section" aria-labelledby={`${id}-${group}`}>
+              <section
+                data-group={group}
+                key={group}
+                className="calm-section"
+                aria-labelledby={`${id}-${group}`}
+              >
                 <div className="calm-section-head">
                   <h2 id={`${id}-${group}`}>{label}</h2>
                   <span className="calm-count">{rows.length}</span>
@@ -119,12 +129,16 @@ export function SessionsView({
                         void sessions.archiveAll(rows.map((session) => session.threadId))
                       }
                     >
-                      {sessions.pending === "archive-all" ? "Archiving…" : "Archive All"}
+                      {sessions.pending === "archive-all"
+                        ? "Archiving…"
+                        : more
+                          ? `Archive All ${rows.length}`
+                          : "Archive All"}
                     </Button>
                   )}
                 </div>
-                <ul className="calm-list">
-                  {rows.map((session) => {
+                <ul>
+                  {page.map((session) => {
                     const profile = session.agentId ? profiles.get(session.agentId) : undefined;
                     const target = { environmentId, threadId: ThreadId.make(session.threadId) };
                     const open = () => onOpen(target, session.agentId);
@@ -133,15 +147,24 @@ export function SessionsView({
                     return (
                       <li className="calm-row" key={`${environmentId}:${session.threadId}`}>
                         {profile && <AgentAvatar agent={profile} size={32} />}
-                        <div className="calm-copy">
+                        <button type="button" className="calm-copy" onClick={open}>
                           <strong>{title}</strong>
-                          <small>{sessionDescription(session, profile)}</small>
-                        </div>
-                        {session.startedBy === "you" && <span className="calm-count">Yours</span>}
+                          <small>
+                            {sessionDescription(session, profile)}{" "}
+                            <time
+                              dateTime={session.lastActivity}
+                              aria-label={new Date(session.lastActivity).toLocaleString()}
+                            >
+                              {" "}
+                              · {sessionAge(session.lastActivity, now)}
+                            </time>
+                          </small>
+                        </button>
                         <div className="calm-actions">
                           {group === "stopped" && (
                             <Button
                               size="sm"
+                              variant="ghost"
                               disabled={busy}
                               onClick={() => void sessions.act(session.threadId, "resume")}
                             >
@@ -190,6 +213,11 @@ export function SessionsView({
                     );
                   })}
                 </ul>
+                {more && (
+                  <Button variant="ghost" size="lg" onClick={() => setFinishedLimit((n) => n + 12)}>
+                    Show More Finished Sessions
+                  </Button>
+                )}
               </section>
             );
           })}
@@ -205,13 +233,11 @@ function sessionDescription(session: DirectorSession, profile: AgentProfile | un
     : session.startedBy === "you"
       ? "Your Session"
       : "Agent Session";
-  const status =
-    session.group === "stopped"
-      ? "Stopped Before Finishing"
-      : session.group === "waiting"
-        ? "Waiting for Your Answer"
-        : session.group === "running"
-          ? "Working"
-          : "Finished";
-  return [owner, status, calmText(session.modelLabel, "")].filter(Boolean).join(" · ");
+  return [
+    owner,
+    profile && session.startedBy === "you" ? "Started by You" : "",
+    calmText(session.modelLabel, ""),
+  ]
+    .filter(Boolean)
+    .join(" · ");
 }

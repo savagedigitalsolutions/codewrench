@@ -7,6 +7,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
+  DirectorItemModel,
   type ModelSelection,
   type OrchestrationV2ServerCommand,
   ProjectId,
@@ -16,8 +17,10 @@ import {
   type WorkspaceAgent,
   agentGoalTaskId,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as AgentGoals from "../agents/AgentGoals.ts";
@@ -311,9 +314,10 @@ describe("OrgLoader", () => {
       assert.equal(personal.profile.name, "personal");
       assert.equal(personal.profile.org?.department, "Personal");
 
-      // Caps and board settings are never the file's.
+      // Declarative lane limits in org.json sync to the board, while board-level settings stay untouched.
       const board = yield* store.board;
-      assert.equal(board.lanes.find((lane) => lane.agentId === "director")?.dailyCapUsd, 3);
+      assert.equal(board.lanes.find((lane) => lane.agentId === "director")?.dailyCapUsd, 1);
+      assert.equal(board.lanes.find((lane) => lane.agentId === "org:acme-sales")?.dailyCapUsd, 7);
       assert.equal(board.directorAgentId, "director");
 
       const second = yield* loader.load(path);
@@ -370,6 +374,52 @@ describe("OrgLoader", () => {
       file.agents[1] = { ...file.agents[1]!, goal: { ...goal, enabled: false } };
       yield* loader.load(writeOrg(file));
       assert.equal((yield* agents.read("org:acme-sales")).goals?.length, 2);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.live("carries a goal's job kind to its task and keeps a task tagged by hand", () =>
+    Effect.gen(function* () {
+      const { agents, loader } = yield* seed;
+      const tasks = yield* ScheduledTaskService.ScheduledTaskService;
+      const goals = yield* AgentGoals.AgentGoals;
+      const goalTask = Effect.map(tasks.list(), ({ tasks: all }) =>
+        all.find((task) => task.id === agentGoalTaskId("org:acme-sales")),
+      );
+      const typed = orgFile();
+      typed.agents[1] = { ...typed.agents[1]!, goal: { ...goal, jobKind: "copy" } };
+      const first = yield* loader.load(writeOrg(typed));
+      assert.equal(first.status, "loaded");
+      assert.equal((yield* goalTask)?.jobKind, "copy");
+      const saved = (yield* agents.read("org:acme-sales")).goals?.[0];
+      assert.equal(saved?.jobKind, "copy");
+
+      // Unchanged on a second load, and kept when a status change rebuilds the task.
+      const second = yield* loader.load(writeOrg(typed));
+      assert.equal(second.status, "loaded");
+      if (second.status !== "loaded") return;
+      assert.deepEqual(second.goalsUpdated, []);
+      yield* goals.setStatus({
+        agentId: "org:acme-sales",
+        goalId: "org:acme-sales",
+        status: "paused",
+      });
+      assert.equal((yield* goalTask)?.jobKind, "copy");
+
+      // Removing it from the file clears it.
+      const third = yield* loader.load(writeOrg(orgFile()));
+      assert.equal(third.status, "loaded");
+      if (third.status !== "loaded") return;
+      assert.deepEqual(third.goalsUpdated, ["org:acme-sales"]);
+      assert.isNull((yield* goalTask)?.jobKind ?? null);
+      assert.isUndefined((yield* agents.read("org:acme-sales")).goals?.[0]?.jobKind);
+
+      // A task tagged by hand, for a goal with no kind in the file, keeps its tag.
+      const task = (yield* goalTask)!;
+      yield* tasks.upsert({ ...task, jobKind: "build" });
+      const retitled = orgFile();
+      retitled.agents[1] = { ...retitled.agents[1]!, goal: { ...goal, title: "Retitled" } };
+      yield* loader.load(writeOrg(retitled));
+      assert.equal((yield* goalTask)?.jobKind, "build");
     }).pipe(Effect.provide(layer)),
   );
 
@@ -627,6 +677,76 @@ const writeModels = (guide: unknown) => {
 };
 
 describe("OrgLoader model guide", () => {
+  it.live("round trips ordered fallback lists through the guide loader and stored item codec", () =>
+    Effect.gen(function* () {
+      const { loader } = yield* seed;
+      const guide = yield* ModelGuide.ModelGuide;
+      const codec = Schema.fromJsonString(DirectorItemModel);
+      for (const name of ["fallback", "fallbacks"]) {
+        const planning = {
+          ...guideFile.jobs.planning,
+          [name]: [{ instanceId: "agy", model: "gemini-4-neon" }, astraOnCodex],
+        };
+        const result = yield* loader.loadModels(
+          writeModels({ ...guideFile, jobs: { ...guideFile.jobs, planning } }),
+        );
+        assert.equal(result.status, "loaded");
+        const model = ModelGuide.resolveItemModel({
+          guide: yield* guide.current,
+          jobKind: "planning",
+          pinned: null,
+        });
+        assert.isNotNull(model);
+        const stored = yield* Schema.encodeEffect(codec)(model!);
+        const recovered = yield* Schema.decodeEffect(codec)(stored);
+        assert.deepEqual(
+          recovered.fallbacks?.map((f) => f.instanceId),
+          ["agy", "codex"],
+        );
+        assert.deepEqual(recovered.fallback, recovered.fallbacks?.[0]);
+      }
+    }).pipe(Effect.provide(layer)),
+  );
+  it.live("refuses aliases that would change a private lane's dispatch identity", () =>
+    Effect.gen(function* () {
+      const { loader } = yield* seed;
+      for (const [key, agentId] of [
+        ["finance-admin", "alias"],
+        ["alias", "org:finance-admin"],
+      ] as const) {
+        const file = orgFile();
+        file.agents[1] = { ...file.agents[1]!, key, agentId };
+        const result = yield* loader.load(writeOrg(file));
+        assert.equal(result.status, "invalid");
+        assert.include(result.status === "invalid" ? result.reason : "", "private");
+      }
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.live("refuses a Finance seat with a nonlocal owner or helper model", () =>
+    Effect.gen(function* () {
+      const { loader } = yield* seed;
+      const local = { instanceId: "local", model: "qwen4-35b-a3b-think" };
+      for (const field of ["model", "helperModel"]) {
+        const file = orgFile();
+        file.agents[1] = {
+          ...file.agents[1]!,
+          key: "finance-admin",
+          charter: null,
+          model: local,
+          helperModel: local,
+          [field]: opus,
+        };
+        const result = yield* loader.load(writeOrg(file));
+        assert.equal(result.status, "loaded");
+        if (result.status === "loaded")
+          assert.isTrue(
+            result.refused.some((r) => r.key === "finance-admin" && r.reason.includes("local")),
+          );
+      }
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.live("puts a valid guide in use and records it on the timeline", () =>
     Effect.gen(function* () {
       const { store, loader } = yield* seed;
@@ -669,12 +789,15 @@ const claudeAccount = (instanceId: string, usedPercent: number | null) =>
     driver: "claudeAgent",
     displayName: instanceId,
     enabled: true,
+    installed: true,
+    status: "ready",
+    auth: { status: "authenticated" },
     models: [{ slug: "claude-fable-5-2" }, { slug: "claude-opus-5-5" }],
     ...(usedPercent === null
       ? {}
       : {
           usageLimits: {
-            checkedAt: time,
+            checkedAt: DateTime.formatIso(DateTime.nowUnsafe()),
             windows: [{ id: "seven_day", kind: "weekly", label: "Week", usedPercent }],
           },
         }),
@@ -753,6 +876,30 @@ describe("OrgLoader and the account rebalance", () => {
     }).pipe(Effect.provide(layer)),
   );
 
+  it.live("does not restore a moved seat to an unavailable or metered endpoint", () =>
+    Effect.gen(function* () {
+      const { loader } = yield* seed;
+      const path = writeOrg(directorOn(onClaude1));
+      yield* loader.load(path);
+      yield* moveDirector;
+      for (const override of [
+        { enabled: false },
+        { installed: false },
+        { availability: "unavailable" },
+        { auth: { status: "unauthenticated" } },
+        { auth: { status: "authenticated", type: "apiKey" } },
+        { models: [] },
+      ] as const) {
+        providers = [
+          { ...claudeAccount("claudeAgent", 3), ...override },
+          claudeAccount("claude-2", 40),
+        ];
+        yield* loader.load(path);
+        assert.deepEqual(yield* directorModel, onClaude2);
+      }
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.live("an edit naming another account takes effect when that account has room", () =>
     Effect.gen(function* () {
       const { loader } = yield* seed;
@@ -777,6 +924,31 @@ describe("OrgLoader and the account rebalance", () => {
     }).pipe(Effect.provide(layer)),
   );
 
+  it.live("keeps a moved owner off its own account while that account is at its agent floor", () =>
+    Effect.gen(function* () {
+      const { loader } = yield* seed;
+      const path = writeOrg(directorOn(onClaude1));
+      const withFloor = {
+        ...guideFile,
+        accounts: {
+          ...guideFile.accounts,
+          claudeAgent: { ...guideFile.accounts.claudeAgent, agentFloorPercent: 40 },
+        },
+      };
+      assert.equal((yield* loader.loadModels(writeModels(withFloor))).status, "loaded");
+      yield* loader.load(path);
+      yield* moveDirector;
+
+      providers = [claudeAccount("claudeAgent", 60), claudeAccount("claude-2", 57)];
+      yield* loader.load(path);
+      assert.deepEqual(yield* directorModel, onClaude2);
+
+      providers = [claudeAccount("claudeAgent", 59), claudeAccount("claude-2", 57)];
+      yield* loader.load(path);
+      assert.deepEqual(yield* directorModel, onClaude1);
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.live("an edit to another model applies at once, whatever the accounts report", () =>
     Effect.gen(function* () {
       const { loader } = yield* seed;
@@ -785,6 +957,81 @@ describe("OrgLoader and the account rebalance", () => {
       yield* loader.load(writeOrg(directorOn(opus)));
       assert.deepEqual(yield* directorModel, opus);
       assert.deepEqual(shells.get("agent:director")?.modelSelection, opus);
+    }).pipe(Effect.provide(layer)),
+  );
+});
+
+describe("OrgLoader declarative lane sync", () => {
+  const laneEvents = (store: DirectorStore.DirectorStore["Service"]) =>
+    store
+      .eventsPage({})
+      .pipe(Effect.map((page) => page.events.filter((event) => event.kind === "lane.updated")));
+
+  it.live(
+    "syncs laneMaxConcurrent and laneDailyCapUsd from org.json, stays idempotent on reload, and preserves omitted fields",
+    () =>
+      Effect.gen(function* () {
+        const { store, loader } = yield* seed;
+        const file = orgFile();
+        file.agents[0] = {
+          ...file.agents[0]!,
+          laneMaxConcurrent: 4,
+          laneDailyCapUsd: null,
+        };
+        file.agents[1] = {
+          ...file.agents[1]!,
+          laneMaxConcurrent: 6,
+          laneDailyCapUsd: 15,
+        };
+        const path = writeOrg(file);
+
+        const first = yield* loader.load(path);
+        assert.equal(first.status, "loaded");
+        let board = yield* store.board;
+        const directorLane = board.lanes.find((lane) => lane.agentId === "director");
+        const salesLane = board.lanes.find((lane) => lane.agentId === "org:acme-sales");
+        assert.equal(directorLane?.maxConcurrent, 4);
+        assert.isNull(directorLane?.dailyCapUsd);
+        assert.equal(salesLane?.maxConcurrent, 6);
+        assert.equal(salesLane?.dailyCapUsd, 15);
+
+        const eventsAfterFirst = yield* laneEvents(store);
+        const second = yield* loader.load(path);
+        assert.equal(second.status, "loaded");
+        const eventsAfterSecond = yield* laneEvents(store);
+        assert.equal(eventsAfterSecond.length, eventsAfterFirst.length);
+
+        // Omitting lane fields leaves existing lane values untouched.
+        const omitted = orgFile();
+        const { laneDailyCapUsd: _d, ...directorWithoutLane } = omitted.agents[0]!;
+        const { laneDailyCapUsd: _s, ...salesWithoutLane } = omitted.agents[1]!;
+        omitted.agents[0] = directorWithoutLane;
+        omitted.agents[1] = salesWithoutLane;
+        yield* loader.load(writeOrg(omitted));
+        board = yield* store.board;
+        assert.equal(board.lanes.find((lane) => lane.agentId === "director")?.maxConcurrent, 4);
+        assert.isNull(board.lanes.find((lane) => lane.agentId === "director")?.dailyCapUsd);
+        assert.equal(
+          board.lanes.find((lane) => lane.agentId === "org:acme-sales")?.maxConcurrent,
+          6,
+        );
+        assert.equal(
+          board.lanes.find((lane) => lane.agentId === "org:acme-sales")?.dailyCapUsd,
+          15,
+        );
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.live("rejects laneMaxConcurrent above the ceiling or negative laneDailyCapUsd", () =>
+    Effect.gen(function* () {
+      const { loader } = yield* seed;
+      const tooHigh = orgFile();
+      tooHigh.agents[1] = { ...tooHigh.agents[1]!, laneMaxConcurrent: 7 } as never;
+      assert.equal((yield* loader.load(writeOrg(tooHigh))).status, "invalid");
+
+      const negativeCap = orgFile();
+      negativeCap.agents[1] = { ...negativeCap.agents[1]!, laneDailyCapUsd: -1 };
+      assert.equal((yield* loader.load(writeOrg(negativeCap))).status, "invalid");
     }).pipe(Effect.provide(layer)),
   );
 });

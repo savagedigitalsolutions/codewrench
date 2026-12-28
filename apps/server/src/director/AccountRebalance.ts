@@ -6,9 +6,7 @@ import {
 } from "@t3tools/contracts";
 import {
   type AccountMeter,
-  accountMeter,
   hasRoom,
-  isMeteredAccount,
   isOverRebalanceLine,
   REBALANCE_PERCENT,
 } from "@t3tools/shared/accountMeters";
@@ -28,16 +26,22 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as AgentGoals from "../agents/AgentGoals.ts";
 import * as AgentWorkspace from "../agents/AgentWorkspace.ts";
 import { ServerConfig } from "../config.ts";
+import * as Quota from "../provider/ProviderQuotaStore.ts";
 import * as ProviderRegistry from "../provider/Services/ProviderRegistry.ts";
 import { forkParked } from "../serverActivation.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
+import { agentFloor, floorState } from "./AccountPacing.ts";
 import {
   isRebalanced,
+  type OffersDirectorModelOptions,
+  placementCapacity,
   REBALANCE_EVENT,
   type RebalanceField,
   readLastMoves,
   sameSelection,
 } from "./AccountPlacement.ts";
+import { isClaudeOnlyLane } from "./ClaudeOnlyLanes.ts";
+import * as ModelGuide from "./ModelGuide.ts";
 import * as DirectorStore from "./DirectorStore.ts";
 import { OrgFile } from "./OrgLoader.ts";
 
@@ -55,6 +59,7 @@ export interface RebalanceOwner {
     readonly current: ModelSelection | null;
     /** What the organisation file sets; the account the owner returns to once it has room. */
     readonly org: ModelSelection;
+    readonly fallbacks?: ReadonlyArray<ModelSelection>;
     /** What the rebalance itself last wrote here, so its own moves stay its to undo. */
     readonly lastMove: ModelSelection | null;
   }>;
@@ -84,48 +89,82 @@ export function planRebalance(input: {
   /** Optional model-scoped meter lookup (e.g. Antigravity gemini vs 3p quota buckets). */
   readonly meterFor?: (instanceId: string, model: string) => AccountMeter | undefined;
   /** Whether the account lists the model, so a move never lands on a model it lacks. */
-  readonly offers: (instanceId: string, model: string) => boolean;
+  readonly offers: (
+    instanceId: string,
+    model: string,
+    options?: OffersDirectorModelOptions,
+  ) => boolean;
+  /** Percent of the week agents leave on an account; at it, the account counts as full. */
+  readonly floorOf?: (instanceId: string) => number | null;
 }): RebalanceMove[] {
   const meterOf = new Map(input.meters.map((meter) => [meter.instanceId, meter]));
   const meterForModel = (instanceId: string, model: string) =>
     input.meterFor?.(instanceId, model) ?? meterOf.get(instanceId);
+  const floorOf = (instanceId: string) => input.floorOf?.(instanceId) ?? null;
+  const atFloor = (meter: AccountMeter) =>
+    floorState(meter, floorOf(meter.instanceId)) === "reached";
+  const isRoomy = (meter: AccountMeter) => hasRoom(meter) && !atFloor(meter);
   const moves: RebalanceMove[] = [];
   for (const owner of input.owners) {
+    if (isClaudeOnlyLane(owner.agentId)) continue;
     for (const slot of owner.fields) {
       const { current, org } = slot;
-      if (current === null) continue;
+      if (current === null || org.instanceId === "local" || ModelGuide.retiredModel(org.model))
+        continue;
       const ours =
         sameSelection(current, org) ||
         (slot.lastMove !== null && sameSelection(current, slot.lastMove));
       if (!ours) continue;
       const home = meterForModel(org.instanceId, org.model);
-      if (home === undefined) continue;
       const here = meterForModel(current.instanceId, current.model);
+      const homeAvailable = home && input.offers(org.instanceId, org.model);
       let target: ModelSelection = current;
       let reason = "";
-      if (!isOverRebalanceLine(home)) {
-        // Unknown use is not a reason to come back early; only a reported number with room is.
-        if (current.instanceId !== org.instanceId && hasRoom(home)) {
-          target = org;
-          reason = `${home.name} is back under ${REBALANCE_PERCENT}% this week (${percent(home)})`;
-        }
-      } else if (here === undefined || !hasRoom(here)) {
+      if (homeAvailable && isRoomy(home)) {
+        target = org;
+        const line = Math.min(REBALANCE_PERCENT, 100 - (floorOf(home.instanceId) ?? 0));
+        reason = `${home.name} is back under ${line}% this week (${percent(home)})`;
+      } else if (
+        (!homeAvailable ||
+          isOverRebalanceLine(home) ||
+          atFloor(home) ||
+          !input.offers(current.instanceId, current.model)) &&
+        (!here || !isRoomy(here) || !input.offers(current.instanceId, current.model))
+      ) {
         const best = input.meters
           .map((meter) => meterForModel(meter.instanceId, org.model) ?? meter)
           .filter(
             (meter) =>
-              meter.family === home.family &&
+              meter.family === home?.family &&
               meter.instanceId !== current.instanceId &&
-              hasRoom(meter) &&
-              input.offers(meter.instanceId, org.model),
+              isRoomy(meter) &&
+              input.offers(meter.instanceId, org.model, { requireAutoPilotOptIn: true }),
           )
           .toSorted((a, b) => (a.usedPercent ?? 0) - (b.usedPercent ?? 0))[0];
-        if (best !== undefined) {
-          target =
-            best.instanceId === org.instanceId
-              ? org
-              : { ...org, instanceId: ProviderInstanceId.make(best.instanceId) };
-          reason = `${here?.name ?? current.instanceId} at ${here ? percent(here) : "an unknown share"} this week; ${best.name} at ${percent(best)}`;
+        const alternate = best
+          ? { ...org, instanceId: ProviderInstanceId.make(best.instanceId) }
+          : slot.fallbacks?.find((pick) => {
+              const meter = meterForModel(pick.instanceId, pick.model);
+              return (
+                meter &&
+                isRoomy(meter) &&
+                pick.instanceId !== "local" &&
+                !ModelGuide.retiredModel(pick.model) &&
+                input.offers(pick.instanceId, pick.model)
+              );
+            });
+        if (alternate) {
+          target = alternate;
+          const destination = meterForModel(target.instanceId, target.model)!;
+          const status =
+            here && input.offers(current.instanceId, current.model)
+              ? `at ${percent(here)} this week${
+                  hasRoom(here) && atFloor(here)
+                    ? ` (agents stop with ${floorOf(here.instanceId)}% left)`
+                    : ""
+                }`
+              : "unavailable";
+          reason = `${here?.name ?? current.instanceId} ${status}; ${destination.name} at ${percent(destination)}`;
         }
       }
       if (!sameSelection(target, current)) {
@@ -159,6 +198,8 @@ export class AccountRebalance extends Context.Service<
 const make = Effect.gen(function* () {
   const settings = yield* ServerSettingsService;
   const registry = yield* ProviderRegistry.ProviderRegistry;
+  const quota = yield* Effect.serviceOption(Quota.ProviderQuotaStore);
+  const guide = yield* ModelGuide.ModelGuide;
   const agents = yield* AgentWorkspace.AgentWorkspace;
   const goals = yield* AgentGoals.AgentGoals;
   const store = yield* DirectorStore.DirectorStore;
@@ -207,16 +248,15 @@ const make = Effect.gen(function* () {
     });
 
   const check: AccountRebalance["Service"]["check"] = Effect.gen(function* () {
-    if (!(yield* settings.getSettings).director2.accountRebalance) return [];
+    const currentSettings = yield* settings.getSettings;
+    if (!currentSettings.director2.accountRebalance) return [];
     const entries = yield* readOwners;
     if (entries.length === 0) return [];
     const now = yield* nowMs;
     const providers: ReadonlyArray<ServerProvider> = yield* registry.getProviders;
-    const meteredProviders = providers.filter(isMeteredAccount);
-    const meteredById = new Map<string, ServerProvider>(
-      meteredProviders.map((provider) => [provider.instanceId, provider]),
-    );
-    const meters = meteredProviders.flatMap((provider) => accountMeter(provider, now) ?? []);
+    const capacity = yield* placementCapacity(providers, currentSettings, now, quota);
+    const { meters } = capacity;
+    const currentGuide = yield* guide.current;
     const team = new Map((yield* agents.list).map((agent) => [agent.profile.id, agent]));
     const lastMoves = yield* readLastMoves.pipe(Effect.provideService(SqlClient.SqlClient, sql));
     const owners = entries.flatMap((entry): RebalanceOwner[] => {
@@ -235,6 +275,7 @@ const make = Effect.gen(function* () {
                 field,
                 current: agent.profile[field] ?? null,
                 org,
+                fallbacks: ModelGuide.fallbacksForSelection(currentGuide, org, entry.agentId),
                 lastMove: lastMoves.get(`${entry.agentId}:${field}`) ?? null,
               },
             ],
@@ -243,17 +284,8 @@ const make = Effect.gen(function* () {
     });
     const moves = planRebalance({
       owners,
-      meters,
-      meterFor: (instanceId, model) => {
-        const provider = meteredById.get(instanceId);
-        return provider ? (accountMeter(provider, now, model) ?? undefined) : undefined;
-      },
-      offers: (instanceId, model) =>
-        providers.some(
-          (provider) =>
-            provider.instanceId === instanceId &&
-            (provider.models ?? []).some((candidate) => candidate.slug === model),
-        ),
+      ...capacity,
+      floorOf: (instanceId) => agentFloor(currentGuide, instanceId),
     });
     if (moves.length === 0) {
       listed.clear();

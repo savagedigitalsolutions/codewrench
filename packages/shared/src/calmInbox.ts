@@ -627,9 +627,12 @@ export function calmInbox(input: {
             { kind, item, ...(kind === "question" && checkIns ? { checkIns } : {}) },
             item.id,
             priority[item.priority],
-            // How long it has waited: from when the item was filed, which later touches by the
-            // Director do not move. A stopped run counts from when it stopped.
-            kind === "stopped" ? item.updatedAt : item.createdAt,
+            // A job may run for days before it asks. Repeated asks retain their first timestamp.
+            kind === "question"
+              ? (item.questionFirstAskedAt ?? item.createdAt)
+              : kind === "stopped"
+                ? item.updatedAt
+                : item.createdAt,
           ),
         );
       }
@@ -761,4 +764,14 @@ export function resolveInlineThreadContext(input: {
   }
   if (!threadTitle && !latestAssistantPreview) return null;
   return { threadTitle, latestAssistantPreview };
+}
+
+/** Last activity, distinct from total time spent working. */
+export function sessionAge(iso: string, nowMs: number): string {
+  const minutes = Math.floor((nowMs - Date.parse(iso)) / 60_000);
+  if (!Number.isFinite(minutes)) return "";
+  if (minutes < 1) return "Just now";
+  if (minutes < 60) return minutes + "m ago";
+  if (minutes < 1440) return Math.floor(minutes / 60) + "h ago";
+  return Math.floor(minutes / 1440) + "d ago";
 }

@@ -347,3 +347,10 @@ export function shouldBannerNotice(
     localMinuteOfDay: minuteOfDay(input.now),
   }).notify;
 }
+
+/** Keep all completions in the inbox. Only the first in a burst can take the banner. */
+export function pickWorkspaceBanner(notices: readonly MobileNotice[], active: MobileNotice | null) {
+  const urgent = notices.find((notice) => notice.kind !== "completed");
+  if (urgent) return urgent;
+  return active ? null : (notices[0] ?? null);
+}

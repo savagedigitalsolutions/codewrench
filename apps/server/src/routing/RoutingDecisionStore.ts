@@ -543,20 +543,26 @@ const make = Effect.gen(function* () {
   // A standing pick owns later held turns until another applied pick or an actual
   // account/model switch. Event sequence handles steering and equal timestamps; EXISTS
   // caps each standing pick at one problem even when several held turns are corrected.
+  // Materialize filtered_evidence and lock join order with CROSS JOIN so SQLite drives
+  // problem_attempts from the small evidence set instead of scanning run_attempts.
   const modelRecords = (since: string) =>
     sql<{ instance_id: string; model: string; picks: number; problems: number }>`
-      WITH problem_attempts AS MATERIALIZED (
+      WITH filtered_evidence AS MATERIALIZED (
+        SELECT DISTINCT attempt_id
+        FROM workbench_routing_outcome_evidence
+        WHERE kind IN ('user_correction','task_quality_failure')
+      ),
+      problem_attempts AS MATERIALIZED (
         SELECT DISTINCT
           a.thread_id,
           p.instance_id,
           p.model,
           p.event_sequence
-        FROM workbench_routing_outcome_evidence e
-        INNER JOIN orchestration_v2_projection_run_attempts a ON a.attempt_id = e.attempt_id
-        INNER JOIN workbench_routing_attempt_provenance p
+        FROM filtered_evidence e
+        CROSS JOIN orchestration_v2_projection_run_attempts a ON a.attempt_id = e.attempt_id
+        CROSS JOIN workbench_routing_attempt_provenance p
           ON p.attempt_id = a.attempt_id
           AND p.instance_id = a.provider_instance_id
-        WHERE e.kind IN ('user_correction','task_quality_failure')
       ),
       problem_threads AS MATERIALIZED (
         SELECT DISTINCT thread_id FROM problem_attempts

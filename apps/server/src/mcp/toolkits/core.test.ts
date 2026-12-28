@@ -1,10 +1,15 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
-import { expect, it } from "@effect/vitest";
+import { describe, expect, it } from "@effect/vitest";
 import {
   DEFAULT_SERVER_SETTINGS,
   ChatImageAttachment,
   EnvironmentId,
+  DEPARTMENT_CAPACITY_WAIT,
+  IsoDateTime,
+  ProjectId,
   ProviderInstanceId,
+  ScheduledTaskId,
+  describeScheduledTaskRunNow,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -15,6 +20,12 @@ import { McpSchema, McpServer, Tool } from "effect/unstable/ai";
 
 import { OrchestratorProjectionError } from "../../orchestration-v2/Orchestrator.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
+import * as AgentWorkspace from "../../agents/AgentWorkspace.ts";
+import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ProviderRegistry from "../../provider/Services/ProviderRegistry.ts";
+import * as ScheduledTasks from "../../scheduledTasks/ScheduledTaskService.ts";
+import * as ServerSettings from "../../serverSettings.ts";
+import * as McpSessionRegistryTestkit from "../McpSessionRegistry.testkit.ts";
 import * as McpHttpServer from "../McpHttpServer.ts";
 import * as McpInvocationContext from "../McpInvocationContext.ts";
 import { OrchestratorToolkit } from "./orchestrator/tools.ts";
@@ -100,6 +111,20 @@ const client = McpSchema.McpServerClient.of({
   getClient: Effect.die("unused"),
 });
 
+// What the production thread registration needs besides thread storage: run_scheduled_task_now
+// reads the orchestrator service, which the registration itself must provide.
+const threadToolkitServices = Layer.mergeAll(
+  ServerSettings.layerTest(),
+  McpSessionRegistryTestkit.layer,
+  Layer.mock(AgentWorkspace.AgentWorkspace)({
+    threadAgent: () => Effect.succeed(null),
+    list: Effect.succeed([]),
+  }),
+  Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+  Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
+  Layer.mock(ScheduledTasks.ScheduledTaskService)({}),
+);
+
 it.effect("checks capability before accessing services through the production registration", () =>
   Effect.gen(function* () {
     const server = yield* McpServer.McpServer;
@@ -118,6 +143,7 @@ it.effect("checks capability before accessing services through the production re
     Effect.provide(
       McpHttpServer.ThreadToolkitRegistrationLive.pipe(
         Layer.provideMerge(McpServer.McpServer.layer),
+        Layer.provide(threadToolkitServices),
         Layer.provide(NodeCrypto.layer),
         Layer.provide(Layer.mock(ThreadManagement.ThreadManagementService)({})),
       ),
@@ -143,6 +169,7 @@ it.effect("returns a bounded public failure without serializing storage causes",
     Effect.provide(
       McpHttpServer.ThreadToolkitRegistrationLive.pipe(
         Layer.provideMerge(McpServer.McpServer.layer),
+        Layer.provide(threadToolkitServices),
         Layer.provide(NodeCrypto.layer),
         Layer.provide(
           Layer.mock(ThreadManagement.ThreadManagementService)({
@@ -159,6 +186,51 @@ it.effect("returns a bounded public failure without serializing storage causes",
     ),
   ),
 );
+
+// Regression: run_scheduled_task_now reads OrchestratorMcpService, which the production
+// thread registration did not provide, so every live call died with "Service not found".
+it.effect("reaches the orchestrator service from the production thread registration", () => {
+  const reads: ThreadId[] = [];
+  return Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    const result = yield* server
+      .callTool({ name: "run_scheduled_task_now", arguments: { taskId: "task-1" } })
+      .pipe(
+        Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+        Effect.provideService(McpSchema.McpServerClient, client),
+      );
+    expect(reads).toEqual([threadId]);
+    expect(result.structuredContent).toMatchObject({ code: "orchestration_error" });
+  }).pipe(
+    Effect.provide(
+      McpHttpServer.ThreadToolkitRegistrationLive.pipe(
+        Layer.provideMerge(McpServer.McpServer.layer),
+        Layer.provide(threadToolkitServices),
+        Layer.provide(NodeCrypto.layer),
+        Layer.provide(
+          Layer.mock(ThreadManagement.ThreadManagementService)({
+            getThreadShell: () =>
+              Effect.succeed({
+                id: threadId,
+                archivedAt: null,
+                deletedAt: null,
+                activeRunId: "run-1",
+                providerInstanceId: scope.providerInstanceId,
+                runtimeMode: "full-access",
+                interactionMode: "default",
+              } as never),
+            getThreadRecords: (id) => {
+              reads.push(id);
+              return Effect.fail(
+                new OrchestratorProjectionError({ threadId: id, cause: new Error("storage") }),
+              );
+            },
+          }),
+        ),
+      ),
+    ),
+  );
+});
 
 it("keeps MCP preference output allowlisted and Unicode-bounded", () => {
   const settings = {
@@ -210,3 +282,168 @@ it.effect("resolves reused attachment references from stored metadata", () =>
     expect(failure.code).toBe("invalid_request");
   }),
 );
+
+describe("run_scheduled_task_now capacity messaging", () => {
+  const runToolWithTask = (task: {
+    readonly lastRunStatus: "running" | "waiting";
+    readonly execution?: {
+      readonly failureClass?: string | null;
+      readonly quotaProviderId?: string | null;
+      readonly nextEligibleAt?: string | null;
+      readonly reason?: string | null;
+    };
+  }) => {
+    const taskId = ScheduledTaskId.make("task-1");
+    const fullTask = {
+      id: taskId,
+      title: "Nightly check",
+      prompt: "run check",
+      enabled: true,
+      schedule: { type: "interval", everyMs: 3_600_000 },
+      projectId: ProjectId.make("mcp-core-project"),
+      threadId: null,
+      workspaceStrategy: { type: "inherit" },
+      modelSelection: {
+        instanceId: scope.providerInstanceId,
+        model: "gpt-6.3-astra",
+      },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      createdBy: { kind: "user" },
+      creationSource: "user",
+      createdAt: IsoDateTime.make("2026-12-20T00:00:00.000Z"),
+      updatedAt: IsoDateTime.make("2026-12-20T00:00:00.000Z"),
+      nextRunAt: IsoDateTime.make("2026-12-21T19:00:00.000Z"),
+      lastRunAt: IsoDateTime.make("2026-12-21T15:00:00.000Z"),
+      lastRunStatus: task.lastRunStatus,
+      lastRunError: null,
+      runCount: task.lastRunStatus === "running" ? 1 : 0,
+      execution: task.execution,
+    };
+    const services = Layer.mergeAll(
+      ServerSettings.layerTest(),
+      McpSessionRegistryTestkit.layer,
+      Layer.mock(AgentWorkspace.AgentWorkspace)({
+        threadAgent: () => Effect.succeed(null),
+        list: Effect.succeed([]),
+      }),
+      Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+      Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
+      Layer.mock(ScheduledTasks.ScheduledTaskService)({
+        list: () => Effect.succeed({ tasks: [fullTask as never] }),
+        privateResponsibilities: Effect.succeed(new Set()),
+        runNow: () =>
+          Effect.succeed({
+            task: fullTask as never,
+            ...describeScheduledTaskRunNow(
+              fullTask as never,
+              Date.parse("2026-12-21T15:00:00.000Z"),
+            ),
+          }),
+      }),
+    );
+
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      return yield* server
+        .callTool({ name: "run_scheduled_task_now", arguments: { taskId: "task-1" } })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+    }).pipe(
+      Effect.provide(
+        McpHttpServer.ThreadToolkitRegistrationLive.pipe(
+          Layer.provideMerge(McpServer.McpServer.layer),
+          Layer.provide(services),
+          Layer.provide(NodeCrypto.layer),
+          Layer.provide(
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              getThreadShell: () =>
+                Effect.succeed({
+                  id: threadId,
+                  archivedAt: null,
+                  deletedAt: null,
+                  activeRunId: "run-1",
+                  providerInstanceId: scope.providerInstanceId,
+                  runtimeMode: "full-access",
+                  interactionMode: "default",
+                } as never),
+              getThreadRecords: () =>
+                Effect.succeed({
+                  thread: {
+                    id: threadId,
+                    projectId: ProjectId.make("mcp-core-project"),
+                    archivedAt: null,
+                    lineage: { parentThreadId: null },
+                  },
+                  runs: [],
+                  messages: [],
+                } as never),
+            }),
+          ),
+        ),
+      ),
+    );
+  };
+
+  it.effect("reports plain Eastern Time capacity wait when parked on a known quota reset", () =>
+    Effect.gen(function* () {
+      const result = yield* runToolWithTask({
+        lastRunStatus: "waiting",
+        execution: {
+          failureClass: "usage_limit",
+          quotaProviderId: "codex",
+          nextEligibleAt: IsoDateTime.make("2026-12-21T19:00:00.000Z"),
+          reason: "Usage limit",
+        },
+      });
+      expect(result.isError).toBe(false);
+      expect(result.structuredContent).toMatchObject({
+        taskId: "task-1",
+        lastRunStatus: "waiting",
+        waitingForCapacity: true,
+        waitingUntil: "2026-12-21T19:00:00.000Z",
+        message:
+          "Waiting for capacity until 2:00 PM EST. The run will start automatically once capacity is available.",
+      });
+    }),
+  );
+
+  it.effect("reports plain unknown-reset capacity wait when parked on department capacity", () =>
+    Effect.gen(function* () {
+      const result = yield* runToolWithTask({
+        lastRunStatus: "waiting",
+        execution: {
+          failureClass: "validation_error",
+          quotaProviderId: null,
+          nextEligibleAt: null,
+          reason: DEPARTMENT_CAPACITY_WAIT,
+        },
+      });
+      expect(result.isError).toBe(false);
+      expect(result.structuredContent).toMatchObject({
+        taskId: "task-1",
+        lastRunStatus: "waiting",
+        waitingForCapacity: true,
+        waitingUntil: null,
+        message:
+          "Waiting for capacity (reset time unknown). The run will start automatically once capacity is available.",
+      });
+    }),
+  );
+
+  it.effect("reports started plainly when the scheduled task is free to run", () =>
+    Effect.gen(function* () {
+      const result = yield* runToolWithTask({ lastRunStatus: "running" });
+      expect(result.isError).toBe(false);
+      expect(result.structuredContent).toMatchObject({
+        taskId: "task-1",
+        lastRunStatus: "running",
+        waitingForCapacity: false,
+        waitingUntil: null,
+        message: "Started. The result shows here when it finishes.",
+      });
+    }),
+  );
+});

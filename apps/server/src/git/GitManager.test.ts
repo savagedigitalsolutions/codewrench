@@ -32,6 +32,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  SourceControlProviderError,
   TextGenerationError,
   ThreadId,
 } from "@t3tools/contracts";
@@ -678,6 +679,9 @@ function preparePullRequestThread(
 function makeManager(input?: {
   ghScenario?: FakeGhScenario;
   sourceControlProvider?: SourceControlProvider["Service"];
+  resolveSourceControlProvider?: (
+    defaultProvider: SourceControlProvider["Service"],
+  ) => SourceControlProvider["Service"];
   textGeneration?: Partial<FakeGitTextGeneration>;
   serverSettings?: Parameters<typeof ServerSettings.layerTest>[0];
   setupScriptRunner?: ProjectSetupScriptRunner.ProjectSetupScriptRunner["Service"];
@@ -723,19 +727,20 @@ function makeManager(input?: {
       );
   const sourceControlRegistryLayer = Layer.effect(
     SourceControlProviderRegistry.SourceControlProviderRegistry,
-    (input?.sourceControlProvider === undefined
-      ? GitHubSourceControlProvider.make
-      : Effect.succeed(input.sourceControlProvider)
-    ).pipe(
-      Effect.map((provider) =>
-        SourceControlProviderRegistry.SourceControlProviderRegistry.of({
-          resolveLink: (input) => provider.resolveLink?.(input),
-          get: () => Effect.succeed(provider),
-          resolveHandle: () => Effect.succeed({ provider, context: null }),
-          resolve: () => Effect.succeed(provider),
+    GitHubSourceControlProvider.make.pipe(
+      Effect.map((defaultProvider) => {
+        const currentProvider = () =>
+          input?.resolveSourceControlProvider?.(defaultProvider) ??
+          input?.sourceControlProvider ??
+          defaultProvider;
+        return SourceControlProviderRegistry.SourceControlProviderRegistry.of({
+          resolveLink: (linkInput) => currentProvider().resolveLink?.(linkInput),
+          get: () => Effect.sync(currentProvider),
+          resolveHandle: () => Effect.sync(() => ({ provider: currentProvider(), context: null })),
+          resolve: () => Effect.sync(currentProvider),
           discover: Effect.succeed([]),
-        }),
-      ),
+        });
+      }),
       Effect.provide(Layer.succeed(GitHubCli.GitHubCli, gitHubCli)),
     ),
   );
@@ -2654,6 +2659,247 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
       expect(loggedText).not.toContain(upstreamCause);
       expect(loggedText).not.toContain("secret-value");
     }),
+  );
+
+  const makeUnknownSourceControlProvider = (calls: string[]): SourceControlProvider["Service"] => {
+    const unsupported = (
+      operation:
+        | "listChangeRequests"
+        | "getChangeRequest"
+        | "createChangeRequest"
+        | "getRepositoryCloneUrls"
+        | "createRepository"
+        | "getDefaultBranch"
+        | "checkoutChangeRequest",
+      input: { readonly cwd: string; readonly reference?: string },
+    ) =>
+      Effect.sync(() => {
+        calls.push(operation);
+      }).pipe(
+        Effect.andThen(
+          Effect.fail(
+            new SourceControlProviderError({
+              provider: "unknown",
+              operation,
+              cwd: input.cwd,
+              ...(input.reference !== undefined ? { reference: input.reference } : {}),
+              detail: "No unknown source control provider is registered.",
+            }),
+          ),
+        ),
+      );
+
+    return {
+      kind: "unknown",
+      listChangeRequests: (input) => unsupported("listChangeRequests", input),
+      getChangeRequest: (input) => unsupported("getChangeRequest", input),
+      createChangeRequest: (input) => unsupported("createChangeRequest", input),
+      getRepositoryCloneUrls: (input) => unsupported("getRepositoryCloneUrls", input),
+      createRepository: (input) => unsupported("createRepository", input),
+      getDefaultBranch: (input) => unsupported("getDefaultBranch", input),
+      checkoutChangeRequest: (input) => unsupported("checkoutChangeRequest", input),
+    };
+  };
+
+  it.effect(
+    "status short-circuits unknown source control providers with zero warnings, provider calls, or repeated fallback git probes",
+    () =>
+      Effect.gen(function* () {
+        const repoDir = yield* makeTempDir("t3code-git-manager-");
+        yield* initRepo(repoDir);
+
+        const providerCalls: string[] = [];
+        const gitConfigReads: string[] = [];
+        const { manager } = yield* makeManager({
+          sourceControlProvider: makeUnknownSourceControlProvider(providerCalls),
+          gitConfigReads,
+        });
+        const logs: Array<{ message: string; annotations: Record<string, unknown> }> = [];
+        const logger = Logger.make<unknown, void>(({ fiber, message }) => {
+          logs.push({
+            message: String(message),
+            annotations: { ...fiber.getRef(References.CurrentLogAnnotations) },
+          });
+        });
+        const loggerLayer = Logger.layer([logger], { mergeWithExisting: false });
+
+        const first = yield* manager
+          .remoteStatus({ cwd: repoDir })
+          .pipe(Effect.provide(loggerLayer));
+        expect(first).not.toBeNull();
+        expect(first?.pr).toBeNull();
+        expect(providerCalls).toEqual([]);
+        expect(logs.filter((entry) => entry.message.includes("PR lookup failed"))).toEqual([]);
+
+        // Simulate subsequent periodic status polls after the 1s remoteStatusResultCache
+        // expires while prLookupCache remains warm for PR_LOOKUP_NO_OPEN_PR_CACHE_TTL.
+        gitConfigReads.length = 0;
+        yield* manager.invalidateRemoteStatus(repoDir);
+        const second = yield* manager
+          .remoteStatus({ cwd: repoDir })
+          .pipe(Effect.provide(loggerLayer));
+        yield* manager.invalidateRemoteStatus(repoDir);
+        const third = yield* manager
+          .remoteStatus({ cwd: repoDir })
+          .pipe(Effect.provide(loggerLayer));
+
+        expect(second).not.toBeNull();
+        expect(second?.pr).toBeNull();
+        expect(third).not.toBeNull();
+        expect(third?.pr).toBeNull();
+        expect(providerCalls).toEqual([]);
+        expect(gitConfigReads).toEqual([]);
+        expect(logs.filter((entry) => entry.message.includes("PR lookup failed"))).toEqual([]);
+
+        // Even an explicit missing-PR refresh short-circuits cleanly without warnings.
+        yield* manager.invalidateRemoteStatus(repoDir);
+        const refreshed = yield* manager
+          .remoteStatus({ cwd: repoDir }, { refreshMissingPullRequest: true })
+          .pipe(Effect.provide(loggerLayer));
+        expect(refreshed).not.toBeNull();
+        expect(refreshed?.pr).toBeNull();
+        expect(providerCalls).toEqual([]);
+        expect(logs.filter((entry) => entry.message.includes("PR lookup failed"))).toEqual([]);
+      }),
+  );
+
+  it.effect(
+    "status resolves pull requests normally after an unknown-provider repository gains a supported remote",
+    () =>
+      Effect.gen(function* () {
+        const repoDir = yield* makeTempDir("t3code-git-manager-");
+        yield* initRepo(repoDir);
+        yield* runGit(repoDir, ["checkout", "-b", "feature/add-remote-later"]);
+
+        const providerCalls: string[] = [];
+        const unknownProvider = makeUnknownSourceControlProvider(providerCalls);
+        let hasSupportedProvider = false;
+        const { manager } = yield* makeManager({
+          ghScenario: {
+            prListSequence: [
+              // @effect-diagnostics-next-line preferSchemaOverJson:off
+              JSON.stringify([
+                {
+                  number: 401,
+                  title: "Added supported remote",
+                  url: "https://github.com/pingdotgg/codething-mvp/pull/401",
+                  baseRefName: "main",
+                  headRefName: "feature/add-remote-later",
+                  state: "OPEN",
+                },
+              ]),
+            ],
+          },
+          resolveSourceControlProvider: (defaultProvider) =>
+            hasSupportedProvider ? defaultProvider : unknownProvider,
+        });
+
+        const initial = yield* manager.remoteStatus({ cwd: repoDir });
+        expect(initial).not.toBeNull();
+        expect(initial?.pr).toBeNull();
+        expect(providerCalls).toEqual([]);
+
+        const remoteDir = yield* createBareRemote();
+        yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
+        yield* runGit(repoDir, ["push", "-u", "origin", "feature/add-remote-later"]);
+        hasSupportedProvider = true;
+
+        yield* manager.invalidateStatus(repoDir);
+        const resolved = yield* manager.remoteStatus({ cwd: repoDir });
+        expect(resolved?.pr?.number).toBe(401);
+        expect(resolved?.pr?.state).toBe("open");
+      }),
+  );
+
+  it.effect(
+    "commit_push completion toast skips open PR lookup when source control provider is unknown",
+    () =>
+      Effect.gen(function* () {
+        const repoDir = yield* makeTempDir("t3code-git-manager-");
+        yield* initRepo(repoDir);
+        yield* runGit(repoDir, ["checkout", "-b", "feature/unknown-toast"]);
+        const remoteDir = yield* createBareRemote();
+        yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
+        yield* runGit(repoDir, ["push", "-u", "origin", "feature/unknown-toast"]);
+        NodeFS.writeFileSync(NodePath.join(repoDir, "toast.txt"), "toast\n");
+
+        const providerCalls: string[] = [];
+        const { manager } = yield* makeManager({
+          sourceControlProvider: makeUnknownSourceControlProvider(providerCalls),
+        });
+
+        const result = yield* runStackedAction(manager, {
+          cwd: repoDir,
+          action: "commit_push",
+        });
+
+        expect(result.commit.status).toBe("created");
+        expect(result.push.status).toBe("pushed");
+        expect(providerCalls).toEqual([]);
+      }),
+  );
+
+  it.effect(
+    "explicit user PR actions still surface SourceControlProviderError when provider is unknown",
+    () =>
+      Effect.gen(function* () {
+        const repoDir = yield* makeTempDir("t3code-git-manager-");
+        yield* initRepo(repoDir);
+        yield* runGit(repoDir, ["checkout", "-b", "feature/unknown-explicit-pr"]);
+        const remoteDir = yield* createBareRemote();
+        yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
+        NodeFS.writeFileSync(NodePath.join(repoDir, "explicit.txt"), "explicit\n");
+        yield* runGit(repoDir, ["add", "explicit.txt"]);
+        yield* runGit(repoDir, ["commit", "-m", "Add explicit test file"]);
+        yield* runGit(repoDir, ["push", "-u", "origin", "feature/unknown-explicit-pr"]);
+
+        const providerCalls: string[] = [];
+        let generatePrContentCalls = 0;
+        const { manager } = yield* makeManager({
+          sourceControlProvider: makeUnknownSourceControlProvider(providerCalls),
+          textGeneration: {
+            generatePrContent: () =>
+              Effect.sync(() => {
+                generatePrContentCalls += 1;
+                return { title: "Unexpected", body: "Unexpected" };
+              }),
+          },
+        });
+
+        const createPrError = yield* runStackedAction(manager, {
+          cwd: repoDir,
+          action: "create_pr",
+        }).pipe(Effect.flip);
+        expect(createPrError).toMatchObject({
+          _tag: "SourceControlProviderError",
+          provider: "unknown",
+          detail: "No unknown source control provider is registered.",
+        });
+        expect(generatePrContentCalls).toBe(0);
+
+        const resolveError = yield* resolvePullRequest(manager, {
+          cwd: repoDir,
+          reference: "#42",
+        }).pipe(Effect.flip);
+        expect(resolveError).toMatchObject({
+          _tag: "SourceControlProviderError",
+          provider: "unknown",
+          operation: "getChangeRequest",
+          detail: "No unknown source control provider is registered.",
+        });
+
+        const prepareError = yield* preparePullRequestThread(manager, {
+          cwd: repoDir,
+          reference: "#42",
+          mode: "local",
+        }).pipe(Effect.flip);
+        expect(prepareError).toMatchObject({
+          _tag: "SourceControlProviderError",
+          provider: "unknown",
+          operation: "getChangeRequest",
+          detail: "No unknown source control provider is registered.",
+        });
+      }),
   );
 
   it.effect("status keeps the last known PR when a later lookup fails", () =>

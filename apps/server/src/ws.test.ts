@@ -1,7 +1,15 @@
 import { assert, it } from "@effect/vitest";
 import {
+  AuthAccessWriteScope,
+  AuthStandardClientScopes,
+  CommandId,
+  MessageId,
   ORCHESTRATION_PROTOCOL_VERSION,
+  type OrchestrationV2Command,
+  ProjectId,
   ProviderInstanceId,
+  RunId,
+  ThreadId,
   type ServerProvider,
 } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
@@ -9,15 +17,21 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Stream from "effect/Stream";
+import { ThreadManagementService } from "./orchestration-v2/ThreadManagementService.ts";
+import { OrchestrationEventStore } from "./persistence/Services/OrchestrationEventStore.ts";
 import * as TestClock from "effect/testing/TestClock";
 import * as KeyValueStore from "effect/unstable/persistence/KeyValueStore";
 import * as ProviderQuotaStore from "./provider/ProviderQuotaStore.ts";
 
 import {
+  clientLaunchInput,
   hasCompatibleOrchestrationProtocol,
   releaseQuotaAfterResetCredit,
   resolveAvailableEditorsForConfig,
   shouldUseBoundedThreadSnapshot,
+  stampClientCommand,
+  subscribeOrchestrationV2Thread,
 } from "./ws.ts";
 
 it("accepts only the current orchestration protocol before websocket RPC setup", () => {
@@ -34,11 +48,94 @@ it("accepts only the current orchestration protocol before websocket RPC setup",
   );
 });
 
+const OWNER = { subject: "desktop", scopes: [...AuthStandardClientScopes, AuthAccessWriteScope] };
+const LINKED_ACCOUNT = { subject: "cloud-connect:relay", scopes: AuthStandardClientScopes };
+const GUEST = { subject: "one-time-token", scopes: AuthStandardClientScopes };
+const STAMPED_COMMANDS = (["message.dispatch", "queued-run.edit", "promote"] as const).map(
+  (kind): OrchestrationV2Command => {
+    const base = { commandId: CommandId.make("command"), threadId: ThreadId.make("thread") };
+    const runId = RunId.make("run-queued");
+    if (kind === "queued-run.edit") return { ...base, type: kind, runId, text: "Changed" };
+    if (kind === "promote")
+      return {
+        ...base,
+        type: "queued-message.promote-to-steer",
+        queuedRunId: runId,
+        targetRunId: RunId.make("run-active"),
+      };
+    return {
+      ...base,
+      type: kind,
+      messageId: MessageId.make("message"),
+      text: "Tidy my downloads",
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "user",
+      creationSource: "web",
+    };
+  },
+);
+
+it.each(STAMPED_COMMANDS)("marks the owner's own $type, and never a paired guest's", (command) => {
+  for (const session of [OWNER, LINKED_ACCOUNT])
+    assert.propertyVal(stampClientCommand(session, command), "ownerSession", true);
+  assert.notProperty(stampClientCommand(GUEST, command), "ownerSession");
+  // The schema drops a mark a client writes itself; one that got past it is taken off here.
+  const forged = Object.assign({}, command, { ownerSession: true });
+  assert.notProperty(stampClientCommand(GUEST, forged), "ownerSession");
+});
+
+it("marks a thread the owner launches, and never one a paired guest launches", () => {
+  const input = {
+    commandId: CommandId.make("command"),
+    projectId: ProjectId.make("project"),
+    title: "Tidy up",
+    modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "test-model" },
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    workspaceStrategy: { type: "root" },
+    initialMessage: { text: "Tidy my downloads", attachments: [] },
+  } as const;
+  assert.propertyVal(clientLaunchInput(OWNER, input), "ownerSession", true);
+  assert.notProperty(clientLaunchInput(GUEST, input), "ownerSession");
+  const forged = { ...input, ownerSession: true };
+  assert.notProperty(clientLaunchInput(GUEST, forged), "ownerSession");
+});
+
 it("keeps full thread snapshot fallback unless the client opts into bounded history", () => {
   assert.isFalse(shouldUseBoundedThreadSnapshot({}));
   assert.isFalse(shouldUseBoundedThreadSnapshot({ acceptBoundedSnapshot: false }));
   assert.isTrue(shouldUseBoundedThreadSnapshot({ acceptBoundedSnapshot: true }));
 });
+
+it.effect("resumes a current session directly into live events with its completion marker", () =>
+  Effect.gen(function* () {
+    const threadId = ThreadId.make("thread:current");
+    const stream = yield* subscribeOrchestrationV2Thread({
+      threadId,
+      afterSequence: 42,
+      requestCompletionMarker: true,
+    }).pipe(
+      Effect.provide(
+        Layer.merge(
+          Layer.mock(ThreadManagementService)({
+            ensureLegacyTranscript: () => Effect.void,
+            streamStoredEventsFrom: (input) => {
+              assert.deepEqual(input, { threadId, afterSequence: 42 });
+              return Stream.empty;
+            },
+          }),
+          Layer.mock(OrchestrationEventStore)({
+            latestAgentSequence: () => Effect.succeed(42),
+            getAgentReplayStats: () => Effect.die("unexpected replay stats read"),
+            readAgentEvents: () => Stream.die("unexpected replay read"),
+          }),
+        ),
+      ),
+    );
+    assert.deepEqual(Array.from(yield* Stream.runCollect(stream)), [{ kind: "synchronized" }]);
+  }),
+);
 
 it.effect("does not block server config when editor discovery never resolves", () =>
   Effect.gen(function* () {

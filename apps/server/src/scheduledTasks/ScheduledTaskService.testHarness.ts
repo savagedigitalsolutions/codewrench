@@ -66,7 +66,10 @@ export const harness = Effect.gen(function* () {
                 ),
               ),
           }),
-          Layer.mock(AgentWorkspace.AgentWorkspace)({ list: Effect.succeed([]) }),
+          Layer.mock(AgentWorkspace.AgentWorkspace)({
+            threadAgent: () => Effect.succeed(null),
+            list: Effect.succeed([]),
+          }),
           Layer.mock(ThreadManagementService.ThreadManagementService)({}),
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({
             launch: (request) =>

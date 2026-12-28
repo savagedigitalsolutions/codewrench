@@ -3,11 +3,11 @@
 The Agents tab is where you work with your agents. It has one main conversation, a channel for
 each agent, a list of everything they are doing, and the work they have made.
 
-With the new Director turned on, the tab has four views instead: **Today**, **Work**, **Team** and
-**Computers**. See [The new Director](#the-new-director) below. The rest of this page describes
-the tab with it off.
+On the web, including a phone browser, turn on the Director to see **Inbox**, **Work**,
+**Team** and **Tools**. The [native phone app](#on-a-phone) has its own navigation.
+The sections from **Main** onward describe the web layout with the Director off.
 
-## The new Director
+## The New Director
 
 Turn it on from **Manage > Set up the new Director**. Setup takes three screens: archive agents
 nobody has used for two weeks and pick which agent is the Director, name three to five outcomes it
@@ -17,20 +17,19 @@ before messaging a client, spending money, using a secret, deleting data, changi
 billing, or changing approved wording. It starts in suggest mode, where it records what it would
 do and starts nothing on its own. See [Director](director.md).
 
-- **Today**: the Director's brief, what needs you (one question per card), who is working on what
-  and for how long, a box to tell the Director something, and a record of what it did that stays
-  after a reload. **Pause all** stops new work.
+- In **Inbox**, open **Decide** to review questions, evidence and history. Older links
+  that select **Today** in the web workspace open **Inbox**. **Pause All** stops new work.
 - **Work**: every outcome with the work under it. Each card shows its agent, its state, what will
-  prove it done, and **Retry**, **Reassign**, **Cancel** and **Open**. **Show work from** narrows
+  prove it done, and **Retry**, **Reassign**, **Cancel** and **Open**. **Show Work From** narrows
   everything to one agent. Your agents' other tasks (questions, check-ins, schedules) are listed
   below the outcomes.
 - **Team**: the agents in use, with the Director first, and the archived ones to restore. Open an
   agent for its settings, keys, and how much Director work it takes on at once, its daily spending
   limit and a pause.
-- **Computers**: the screens of agents that have their own computer, once agent computers are set
-  up.
+- Open **Tools → Sessions** to review sessions or **Tools → Computers** to see the screens
+  of agents with their own computers.
 
-Choose **Company** to filter Today, Work and Team to a specific company configured in your organization.
+Choose **Company** to filter Inbox, Work and Team to Acme Studio or Northwind Labs.
 **All** includes shared and unassigned work. Each device remembers its choice.
 
 Choose **Watch** on a board item to read its live conversation beside the board. Use **Open Full
@@ -158,7 +157,7 @@ an agent attached in a conversation are not listed yet; find them in that conver
   Each row says what turning it on costs or risks.
 - **Import**: bring agents in from a Grok Bot export.
 
-## Agent computers
+## Agent Computers
 
 When the host owner has set them up and you switch them on (Settings, Director 2.0), each agent
 can have its own desktop computer on the server: a screen with a browser and office apps that only
@@ -196,7 +195,7 @@ computer until you press **Take control**, and **Hand back to the agent** ends i
 own browser stays one click away under **This device**, for dev servers and anything else local,
 but the agent cannot use sign-ins made there.
 
-## Accounts, keys and spending
+## Accounts, Keys and Spending
 
 **Manage > Accounts & keys** lists every key and password stored for your agents, by name only.
 The values are never shown, sent to this page or written to a log. Ask an agent for a key and you
@@ -245,7 +244,7 @@ read the key store directly. These controls keep keys out of conversations and l
 CodeWrench hands a key over, and record every use; they do not wall an agent off from your
 computer.
 
-## Brief and updates
+## Brief and Updates
 
 Open **Manage > Updates** (also under **Settings > Scheduled tasks**) to choose how your agents
 keep you up to date. Your choices follow you to every computer you sign in on.
@@ -278,7 +277,7 @@ carry them yet. Each computer sends its own, so a phone paired with two computer
 each, and each computer with a main agent runs its own brief on your plan. A computer running an older version of CodeWrench cannot send them; your choices are
 kept on this device and apply once it is updated.
 
-## Letting an agent use your Mac or PC
+## Letting an Agent Use Your Mac or PC
 
 An agent can work in apps on your own Mac or Windows PC, the way you would, while the CodeWrench
 desktop app is open on it. It is off until you turn on control of your Mac or Windows PC in
@@ -311,9 +310,14 @@ audit log, without the text that was typed. When a session starts or ends it sho
 Director's activity feed, and your phone gets a push if the server has a notification address set
 (`CODEWRENCH_HOST_CONTROL_NTFY_URL`).
 
-## On a phone
+## On a Phone
 
-On a narrow screen, the list of channels becomes a menu at the top and **Chat · Tasks · Make** moves
-to the bottom of the screen. **Manage** sits beside the menu. With the new Director on, **Today ·
-Work · Team · Computers** sits at the bottom instead. The phone app's Agents screen does not show
-the new views yet.
+In a **phone browser**, open **Agents → Inbox** for Director decisions. **Tools** contains
+**Sessions** and **Computers**. With the Director off, use the channel menu and **Chat**,
+**Tasks** or **Make**.
+
+In the **native app**, open **Home → Director**. Choose **Today** for questions, **Work**
+for outcomes or **Sessions** for session history. See [Following a Decision](director.md#following-a-decision)
+for alert and recovery steps.
+
+These paths were checked against the web and native source on December 15, 2026. The checks used sample data. Installed builds and live phone alerts remain unverified.

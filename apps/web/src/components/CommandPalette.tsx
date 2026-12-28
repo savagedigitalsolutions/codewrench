@@ -57,6 +57,7 @@ import {
   FolderGit2Icon,
   FolderIcon,
   FolderPlusIcon,
+  InboxIcon,
   MessageSquareDashedIcon,
   LinkIcon,
   MessageSquareIcon,
@@ -89,7 +90,11 @@ import { useHandleNewThread } from "../hooks/useHandleNewThread";
 import { useOpenPanelPullRequestUrl } from "../hooks/useOpenPanelPullRequestUrl";
 import { useCopyConversation } from "../hooks/useCopyConversation";
 import { writeTextToClipboard } from "../hooks/useCopyToClipboard";
-import { useClientSettings, useSidebarProjectSortOrder } from "../hooks/useSettings";
+import {
+  useClientSettings,
+  useProjectGroupingSettings,
+  useSidebarProjectSortOrder,
+} from "../hooks/useSettings";
 import { useContinueOnAvailability } from "../state/continueOn";
 import { requestContinueOn } from "./chat/ContinueOnEnvironmentDialog";
 import { useTheme } from "../hooks/useTheme";
@@ -119,6 +124,8 @@ import { useEnvironments, usePrimaryEnvironmentId } from "../state/environments"
 import { useProjects, useServerConfigs, useThreadShells, waitForProject } from "../state/entities";
 import { withoutAgentOwnedThreads } from "@t3tools/client-runtime/state/agent-owned-threads";
 import { useAgentOwnedThreads } from "../state/agentOwnedThreads";
+import { requestNextDecision } from "./workbench/agents/decisionRequest";
+import { useWorkbenchStore } from "./workbench/workbenchStore";
 import { sessionKey, useWorkbenchPreferences } from "./workbench/workbenchPreferences";
 import {
   openWorkbenchTab,
@@ -183,6 +190,7 @@ import {
   getCommandPaletteMode,
   ITEM_ICON_CLASS,
   RECENT_THREAD_LIMIT,
+  WAITING_THREAD_LIMIT,
   reduceCommandPaletteUiState,
   type SearchOverlayMode,
 } from "./CommandPalette.logic";
@@ -194,6 +202,12 @@ import {
 import { resolveEnvironmentOptionLabel } from "./BranchToolbar.logic";
 import { CommandPaletteContent } from "./CommandPaletteContent";
 import { CommandPaletteResults } from "./CommandPaletteResults";
+import { useOpenTabPaletteItems } from "./commandPaletteOpenTabs";
+import { useAgentNames } from "./inbox/InboxDecisionSheet";
+import { inboxDecisionRow, mergeInboxEntries } from "./inbox/inboxDecisions.logic";
+import { useInboxDecisions, useRequestedInboxDecision } from "./inbox/useInboxDecisions";
+import { useWorkspaceInbox } from "./inbox/useWorkspaceInbox";
+import { inboxReason } from "./inbox/workspaceInbox.logic";
 import { AzureDevOpsIcon, BitbucketIcon, GitHubIcon, GitLabIcon, ForgejoIcon } from "./Icons";
 import { EnvironmentMachineIcon } from "./EnvironmentMachineIcon";
 import { Checkbox } from "./ui/checkbox";
@@ -223,7 +237,7 @@ import { stackedThreadToast, toastManager } from "./ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
 import { ComposerHandleContext, useComposerHandleContext } from "../composerHandleContext";
 import type { ChatComposerHandle } from "./chat/ChatComposer";
-import { getProjectOrderKey, selectProjectGroupingSettings } from "../logicalProject";
+import { getProjectOrderKey } from "../logicalProject";
 import { legacyProjectCwdPreferenceKey, useUiStateStore } from "../uiStateStore";
 import {
   buildSidebarProjectPickerEntries,
@@ -232,6 +246,7 @@ import {
 import type { Project } from "../types";
 import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
 import { readPullRequestListPreferences } from "~/components/pullRequest/pullRequestListPreferences";
+import { showRoutedPage } from "./workbench/workspaceNavigation";
 
 const EMPTY_BROWSE_ENTRIES: FilesystemBrowseResult["entries"] = [];
 
@@ -495,6 +510,7 @@ export function CommandPalette({ children }: { children: ReactNode }) {
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const { theme, themeHalves, resolvedTheme, appearanceMode, setAppearanceMode } = useTheme();
   const composerHandleRef = useRef<ChatComposerHandle | null>(null);
+  const decisionTarget = useRef<EnvironmentId | null>(null);
   const routeTarget = useParams({
     strict: false,
     select: (params) => resolveThreadRouteTarget(params),
@@ -626,6 +642,11 @@ export function CommandPalette({ children }: { children: ReactNode }) {
     <ComposerHandleContext value={composerHandleRef}>
       <CommandDialog
         open={state.open}
+        onOpenChangeComplete={(open) => {
+          const target = decisionTarget.current;
+          decisionTarget.current = null;
+          if (!open && target) requestNextDecision(target);
+        }}
         onOpenChange={(open, eventDetails) => {
           if (!open && eventDetails.reason === "escape-key" && state.mode !== "command") {
             eventDetails.cancel();
@@ -640,6 +661,10 @@ export function CommandPalette({ children }: { children: ReactNode }) {
           {children}
         </div>
         <CommandPaletteDialog
+          onDecision={(id) => {
+            decisionTarget.current = id;
+          }}
+          returningToDecision={() => decisionTarget.current !== null}
           mode={state.mode}
           openIntent={state.openIntent}
           setOpen={setOpen}
@@ -652,6 +677,8 @@ export function CommandPalette({ children }: { children: ReactNode }) {
 }
 
 function CommandPaletteDialog(props: {
+  readonly returningToDecision: () => boolean;
+  readonly onDecision: (id: EnvironmentId) => void;
   readonly mode: SearchOverlayMode;
   readonly openIntent: CommandPaletteOpenIntent | null;
   readonly setOpen: (open: boolean) => void;
@@ -674,6 +701,7 @@ function CommandPaletteDialog(props: {
       data-palette-mode={props.mode}
       data-testid="command-palette"
       finalFocus={() => {
+        if (props.returningToDecision()) return true;
         composerHandleRef?.current?.focusAtEnd();
         return false;
       }}
@@ -687,6 +715,7 @@ function CommandPaletteDialog(props: {
         <ProjectContentSearchDialog onOpenChange={props.setOpen} />
       ) : (
         <OpenCommandPaletteDialog
+          onDecision={props.onDecision}
           openIntent={props.openIntent}
           setOpen={props.setOpen}
           openOverlayMode={props.openOverlayMode}
@@ -698,6 +727,7 @@ function CommandPaletteDialog(props: {
 }
 
 function OpenCommandPaletteDialog(props: {
+  readonly onDecision: (id: EnvironmentId) => void;
   readonly openIntent: CommandPaletteOpenIntent | null;
   readonly setOpen: (open: boolean) => void;
   readonly openOverlayMode: (mode: SearchOverlayMode) => void;
@@ -743,6 +773,18 @@ function OpenCommandPaletteDialog(props: {
   const availableSettingsSearchItems = useAvailableSettingsSearchItems();
   const { activeDraftThread, activeThread, defaultProjectRef, handleNewThread } =
     useHandleNewThread();
+  const { groups: inboxGroups } = useWorkspaceInbox(clientSettings.workspaceInboxEnabled);
+  const { decisions: inboxDecisions, environmentId: decisionsEnvironmentId } = useInboxDecisions(
+    clientSettings.workspaceInboxEnabled,
+  );
+  const decisionAgentNames = useAgentNames(
+    clientSettings.workspaceInboxEnabled ? decisionsEnvironmentId : null,
+  );
+  const openTabItems = useOpenTabPaletteItems(
+    clientSettings.workspaceInboxEnabled && activeThread
+      ? scopeThreadRef(activeThread.environmentId, activeThread.id)
+      : null,
+  );
   const projects = useProjects();
   const referenceThreadRef =
     pathname === "/pull-requests"
@@ -762,6 +804,10 @@ function OpenCommandPaletteDialog(props: {
   const activeThreadServerConfig = serverConfigs.get(
     activeThread?.environmentId ?? ("" as EnvironmentId),
   );
+  const agentEnvironment = useWorkbenchPreferences((state) => state.agentEnvironmentId);
+  const decisionEnvironment =
+    environments.find((e) => e.environmentId === agentEnvironment)?.environmentId ??
+    primaryEnvironmentId;
   const directorCallEnvironmentId =
     primaryEnvironmentId !== null &&
     serverConfigs.get(primaryEnvironmentId)?.settings.director2?.voiceDirectorCall
@@ -900,10 +946,7 @@ function OpenCommandPaletteDialog(props: {
   const cloneLookupGeneration = useRef(0);
   const [isRemoteProjectLookingUp, setIsRemoteProjectLookingUp] = useState(false);
   const [isRemoteProjectCloning, setIsRemoteProjectCloning] = useState(false);
-  const projectGroupingSettings = useMemo(
-    () => selectProjectGroupingSettings(clientSettings),
-    [clientSettings],
-  );
+  const projectGroupingSettings = useProjectGroupingSettings();
 
   const environmentLabelById = useMemo(
     () =>
@@ -1258,6 +1301,7 @@ function OpenCommandPaletteDialog(props: {
             clientSettings.sidebarThreadSortOrder,
           );
       if (latestThread) {
+        showRoutedPage();
         await navigate({
           to: "/$environmentId/$threadId",
           params: buildThreadRouteParams(
@@ -1410,6 +1454,11 @@ function OpenCommandPaletteDialog(props: {
   // The default "recent" list is a session roster, so agent conversations stay
   // out of it; typing a query still finds them so they remain jumpable.
   const agentAssignments = useWorkbenchPreferences((state) => state.assignments);
+  const localAgents = useWorkbenchPreferences((state) => state.agents);
+  const assignedNames = useMemo(
+    () => new Map(localAgents.map((agent) => [agent.id, agent.name])),
+    [localAgents],
+  );
   const agentOwnedThreads = useAgentOwnedThreads();
   const paletteThreads = useMemo(
     () =>
@@ -1420,10 +1469,10 @@ function OpenCommandPaletteDialog(props: {
           ),
     [agentAssignments, agentOwnedThreads, threadSearchQuery, threads],
   );
-  const allThreadItems = useMemo(
-    () =>
+  const buildThreadItems = useCallback(
+    (listed: typeof threads) =>
       buildThreadActionItems({
-        threads: paletteThreads,
+        threads: listed,
         ...(activeThreadId ? { activeThreadId } : {}),
         projectTitleById,
         sortOrder: clientSettings.sidebarThreadSortOrder,
@@ -1457,6 +1506,10 @@ function OpenCommandPaletteDialog(props: {
             />
           );
         },
+        getAgentName: (thread) => {
+          const id = agentAssignments[sessionKey(thread.environmentId, thread.id)];
+          return id ? (assignedNames.get(id) ?? id) : undefined;
+        },
         getContentMatch: (thread) => {
           const match = threadContentMatchByKey.get(
             threadSearchMatchKey({
@@ -1473,6 +1526,7 @@ function OpenCommandPaletteDialog(props: {
             : undefined;
         },
         runThread: async (thread) => {
+          showRoutedPage();
           await navigate({
             to: "/$environmentId/$threadId",
             params: buildThreadRouteParams(scopeThreadRef(thread.environmentId, thread.id)),
@@ -1488,12 +1542,65 @@ function OpenCommandPaletteDialog(props: {
       projectEnvironmentLocationById,
       projectTitleById,
       providerEntryByEnvironmentAndInstanceId,
-      paletteThreads,
+      agentAssignments,
+      assignedNames,
       threadContentMatchByKey,
       threadSearchQuery,
     ],
   );
+  const allThreadItems = useMemo(
+    () => buildThreadItems(paletteThreads),
+    [buildThreadItems, paletteThreads],
+  );
   const recentThreadItems = allThreadItems.slice(0, RECENT_THREAD_LIMIT);
+  const waitingThreadItems = useMemo(() => {
+    const nowMs = Date.now();
+    // Built from the Inbox itself: the list above leaves out conversations an agent owns.
+    const itemByValue = new Map(
+      buildThreadItems([...inboxGroups.decide, ...inboxGroups.issues]).map((item) => [
+        item.value,
+        item,
+      ]),
+    );
+    const entries = (["decide", "issues"] as const).flatMap((group) =>
+      mergeInboxEntries(inboxGroups[group], inboxDecisions[group]),
+    );
+    return entries
+      .filter(({ thread }) => thread === undefined || thread.id !== activeThreadId)
+      .slice(0, WAITING_THREAD_LIMIT)
+      .flatMap(({ thread, decision }): CommandPaletteActionItem[] => {
+        if (decision) {
+          const { title, need, ask, agent } = inboxDecisionRow(decision, decisionAgentNames);
+          return [
+            {
+              kind: "action",
+              value: `inbox-decision:${decision.key}`,
+              searchTerms: [title, need, ask, agent],
+              title,
+              description: `${need} · ${ask}`,
+              icon: <InboxIcon className={ITEM_ICON_CLASS} />,
+              run: async () => {
+                showRoutedPage();
+                useRequestedInboxDecision.setState({ requested: decision });
+                await navigate({ to: "/" });
+              },
+            },
+          ];
+        }
+        const item = itemByValue.get(`thread:${thread.id}`);
+        const project = projectTitleById.get(thread.projectId);
+        const reason = inboxReason(thread, nowMs);
+        return item ? [{ ...item, description: project ? `${reason} · ${project}` : reason }] : [];
+      });
+  }, [
+    activeThreadId,
+    buildThreadItems,
+    decisionAgentNames,
+    inboxDecisions,
+    inboxGroups,
+    navigate,
+    projectTitleById,
+  ]);
 
   const pushPaletteView = useCallback(
     (view: CommandPaletteView): void => {
@@ -1958,6 +2065,16 @@ function OpenCommandPaletteDialog(props: {
     });
   }
 
+  if (decisionEnvironment && serverConfigs.get(decisionEnvironment)?.settings.director2?.enabled)
+    actionItems.push({
+      kind: "action",
+      value: "action:next-decision",
+      searchTerms: ["director", "inbox", "decision", "question", "approval", "needs you"],
+      title: "Next Decision",
+      icon: <MessageSquareDashedIcon className={ITEM_ICON_CLASS} />,
+      run: async () => props.onDecision(decisionEnvironment),
+    });
+
   if (directorCallEnvironmentId !== null)
     actionItems.push({
       kind: "action",
@@ -2097,6 +2214,20 @@ function OpenCommandPaletteDialog(props: {
       icon: <ArrowRightLeftIcon className={ITEM_ICON_CLASS} />,
       run: async () => {
         requestContinueOn(threadRef);
+      },
+    });
+  }
+
+  if (clientSettings.workspaceInboxEnabled) {
+    actionItems.push({
+      kind: "action",
+      value: "action:open-inbox",
+      searchTerms: ["open inbox", "home", "needs you", "decide", "failed", "sessions"],
+      title: "Open Inbox",
+      icon: <InboxIcon className={ITEM_ICON_CLASS} />,
+      run: async () => {
+        useWorkbenchStore.getState().setMode("thread");
+        await navigate({ to: "/" });
       },
     });
   }
@@ -2309,6 +2440,7 @@ function OpenCommandPaletteDialog(props: {
       title: "Open pull requests",
       icon: <PullRequestGlyph.pullRequest className={ITEM_ICON_CLASS} />,
       run: async () => {
+        showRoutedPage();
         await navigate({ to: "/pull-requests", search: readPullRequestListPreferences() });
       },
     });
@@ -2369,6 +2501,7 @@ function OpenCommandPaletteDialog(props: {
       description: contextualProjectGroup.displayName,
       icon: <FolderIcon className={ITEM_ICON_CLASS} />,
       run: async () => {
+        showRoutedPage();
         await navigate({
           to: "/project/$projectKey",
           params: { projectKey: contextualProjectGroup.projectKey },
@@ -2395,6 +2528,7 @@ function OpenCommandPaletteDialog(props: {
       description: contextualProjectGroup.displayName,
       icon: <FolderIcon className={ITEM_ICON_CLASS} />,
       run: async () => {
+        showRoutedPage();
         await navigate({
           to: "/projects/$projectKey",
           params: { projectKey: contextualProjectGroup.projectKey },
@@ -2403,7 +2537,12 @@ function OpenCommandPaletteDialog(props: {
     });
   }
 
-  const rootGroups = buildRootGroups({ actionItems, recentThreadItems });
+  const rootGroups = buildRootGroups({
+    waitingThreadItems,
+    openTabItems,
+    actionItems,
+    recentThreadItems,
+  });
   const settingsSearchItems: CommandPaletteActionItem[] = searchSettings(
     deferredQuery,
     availableSettingsSearchItems,
@@ -2453,6 +2592,7 @@ function OpenCommandPaletteDialog(props: {
             query: linkedThreadSearch.query,
             icon: <MessageSquareIcon className={ITEM_ICON_CLASS} />,
             runThread: async (thread) => {
+              showRoutedPage();
               await navigate({
                 to: "/$environmentId/$threadId",
                 params: buildThreadRouteParams(scopeThreadRef(thread.environmentId, thread.id)),
@@ -2520,6 +2660,7 @@ function OpenCommandPaletteDialog(props: {
           clientSettings.sidebarThreadSortOrder,
         );
         if (latestThread && latestThread.settledOverride !== "settled") {
+          showRoutedPage();
           await navigate({
             to: "/$environmentId/$threadId",
             params: buildThreadRouteParams(

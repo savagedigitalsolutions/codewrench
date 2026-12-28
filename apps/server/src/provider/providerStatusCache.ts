@@ -13,7 +13,13 @@ import { isCustomOnlyClaudeModelList } from "./ClaudeEndpointScope.ts";
 import { writeFileStringAtomically } from "../atomicWrite.ts";
 
 const decodeProviderStatusCache = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(ServerProviderSchema),
+  Schema.fromJsonString(
+    Schema.Struct({
+      ...ServerProviderSchema.fields,
+      // Internal only. The surrounding snapshot supplies both identity keys.
+      signInFailedAt: Schema.optionalKey(Schema.Int),
+    }),
+  ),
 );
 
 const mergeProviderModels = (
@@ -160,10 +166,30 @@ export const readProviderStatusCache = (filePath: string) =>
 export const writeProviderStatusCache = (input: {
   readonly filePath: string;
   readonly provider: ServerProvider;
+  readonly signInFailedAt?: number | undefined;
 }) => {
   const { updateState: _updateState, ...cacheableProvider } = input.provider;
+  // During a hold, retain the catalog but never the turn error, account
+  // identity, or other private details from the overlaid snapshot.
+  const cached =
+    input.signInFailedAt === undefined
+      ? cacheableProvider
+      : {
+          instanceId: cacheableProvider.instanceId,
+          driver: cacheableProvider.driver,
+          enabled: cacheableProvider.enabled,
+          installed: cacheableProvider.installed,
+          version: cacheableProvider.version,
+          status: cacheableProvider.status,
+          auth: { status: cacheableProvider.auth.status },
+          checkedAt: cacheableProvider.checkedAt,
+          models: cacheableProvider.models,
+          slashCommands: cacheableProvider.slashCommands,
+          skills: cacheableProvider.skills,
+          signInFailedAt: input.signInFailedAt,
+        };
   return writeFileStringAtomically({
     filePath: input.filePath,
-    contents: `${JSON.stringify(cacheableProvider, null, 2)}\n`,
+    contents: `${JSON.stringify(cached, null, 2)}\n`,
   });
 };

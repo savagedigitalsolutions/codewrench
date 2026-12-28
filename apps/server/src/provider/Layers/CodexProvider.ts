@@ -151,20 +151,33 @@ function codexAccountEmail(account: CodexSchema.V2GetAccountResponse["account"])
   return account.email;
 }
 
-// Astra defaults to medium reasoning here even though Codex reports low.
-const ASTRA_MEDIUM_DEFAULT_FAMILIES: ReadonlySet<string> = new Set([
-  "gpt-6-astra",
-  "gpt-6.2-astra",
-]);
+// Astra defaults above Codex's catalog low default: gpt-6.3-astra defaults to
+// high (Terminal-Bench sweet spot; medium emits ~43% zero-reasoning turns), while
+// earlier Astra families stay on medium.
+const ASTRA_DEFAULT_REASONING_EFFORT: Readonly<Record<string, string>> = {
+  "gpt-6-astra": "medium",
+  "gpt-6.2-astra": "medium",
+  "gpt-6.3-astra": "high",
+};
 
 export function mapCodexModelCapabilities(
   model: CodexSchema.V2ModelListResponse__Model,
 ): ModelCapabilities {
+  const preferredDefaultEffort = ASTRA_DEFAULT_REASONING_EFFORT[codexModelFamily(model.model)];
+  const defaultReasoningTarget =
+    preferredDefaultEffort &&
+    model.supportedReasoningEfforts.some(
+      ({ reasoningEffort }) => reasoningEffort === preferredDefaultEffort,
+    )
+      ? preferredDefaultEffort
+      : preferredDefaultEffort === "high" &&
+          model.supportedReasoningEfforts.some(
+            ({ reasoningEffort }) => reasoningEffort === "medium",
+          )
+        ? "medium"
+        : model.defaultReasoningEffort;
   const reasoningOptions = model.supportedReasoningEfforts.map(({ reasoningEffort }) =>
-    reasoningEffort ===
-    (ASTRA_MEDIUM_DEFAULT_FAMILIES.has(codexModelFamily(model.model))
-      ? "medium"
-      : model.defaultReasoningEffort)
+    reasoningEffort === defaultReasoningTarget
       ? {
           id: reasoningEffort,
           label: reasoningEffortLabel(reasoningEffort),

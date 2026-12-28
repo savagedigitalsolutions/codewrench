@@ -55,6 +55,7 @@ import {
   DirectorRootRouteScreen,
   TasksRootRouteScreen,
 } from "./features/workspace/RootWorkspaceScreens";
+import { ComputerScreenRouteScreen } from "./features/computers/ComputerScreenRouteScreen";
 import { DevicePreviewRouteScreen } from "./features/devices/DevicePreviewRouteScreen";
 import { BrowserAutomationHosts } from "./features/browser/BrowserAutomationHost";
 import { BrowserRouteScreen } from "./features/browser/BrowserRouteScreen";
@@ -70,6 +71,7 @@ import { ConnectionsRouteScreen } from "./features/connection/ConnectionsRouteSc
 import { ConnectionsNewRouteScreen } from "./features/connection/ConnectionsNewRouteScreen";
 import { NotificationsProvider } from "./features/notifications/NotificationsProvider";
 import { MobileDirectorCallOverlay } from "./features/voice/MobileDirectorCallOverlay";
+import { DirectorPhoneWorker } from "./features/voice/DirectorPhoneWorker";
 import { MobileDirectorCallProvider } from "./features/voice/MobileDirectorCallProvider";
 import { NotificationsRouteScreen } from "./features/notifications/NotificationsRouteScreen";
 import { HomeRouteScreen } from "./features/home/HomeRouteScreen";
@@ -566,6 +568,7 @@ const NewTaskSheetStack = createNativeStackNavigator({
 // influence the adaptive workspace layout: opening Settings over Home should
 // not flip the sidebar in or change the active thread.
 const WORKSPACE_OVERLAY_ROUTES = new Set([
+  "ComputerScreen",
   "ConnectOnboarding",
   "Connections",
   "ConnectionsNew",
@@ -650,6 +653,7 @@ function RootStackLayout(props: {
       <MobileDirectorCallProvider>
         <HardwareKeyboardCommandProvider pathname={pathname}>
           <ThreadOutboxDrainWorker />
+          <DirectorPhoneWorker />
           <AppIconBadge />
           <ShowcaseCaptureCoordinator pathname={pathname} />
           <ExistingThreadSettingsRouteProvider>
@@ -749,7 +753,7 @@ const RootStackConfig = createNativeStackNavigator({
     }),
     Director: createNativeStackScreen({
       screen: DirectorRootRouteScreen,
-      linking: "director",
+      linking: { path: "director", alias: ["director/today", "today"] },
       options: SOLID_HEADER_OPTIONS,
     }),
     Tasks: createNativeStackScreen({
@@ -782,6 +786,12 @@ const RootStackConfig = createNativeStackNavigator({
       linking: `${THREAD_LINKING_PREFIX}/browser`,
       // A pushed screen, not a modal: a native modal draws above the app's page layer, which
       // would hide the tab's WebView. The page layer keeps each tab alive between visits.
+      options: { headerShown: false },
+    }),
+    ComputerScreen: createNativeStackScreen({
+      screen: ComputerScreenRouteScreen,
+      // No link opens this: it can start a computer, so only the app itself may ask for it.
+      // Pushed, not a modal, so the call bar stays in reach above it.
       options: { headerShown: false },
     }),
     ThreadDevicePreview: createNativeStackScreen({

@@ -1,5 +1,6 @@
 import * as DirectorKernel from "../../../director/DirectorKernel.ts";
 import * as DirectorStore from "../../../director/DirectorStore.ts";
+import * as Evidence from "../../../director/Evidence.ts";
 import * as KnowledgeBaseService from "../../../knowledge/KnowledgeBaseService.ts";
 import * as AgentReplies from "../../../agents/AgentReplies.ts";
 import * as AgentGoals from "../../../agents/AgentGoals.ts";
@@ -59,7 +60,9 @@ const StubServicesLive = Layer.mergeAll(
   Layer.mock(MediaService.MediaService)({}),
   Layer.mock(ComputerService.ComputerService)({
     hasControl: () => false,
+    resumeControl: () => false,
     humanInControl: () => false,
+    agentMayAct: () => true,
   }),
   Layer.mock(ComputerActionLog.ComputerActionLog)({}),
   ComputerPreviewHost.layerWithoutComputers,
@@ -77,6 +80,7 @@ const StubServicesLive = Layer.mergeAll(
   Layer.mock(ProjectSetupScriptRunner.ProjectSetupScriptRunner)({}),
   Layer.mock(VcsStatusBroadcaster.VcsStatusBroadcaster)({}),
   Layer.mock(DirectorStore.DirectorStore)({}),
+  Layer.mock(Evidence.Evidence)({}),
   Layer.mock(DirectorKernel.DirectorKernel)({}),
   Layer.mock(KnowledgeBaseService.KnowledgeBaseService)({}),
 );

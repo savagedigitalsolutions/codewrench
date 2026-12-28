@@ -465,4 +465,205 @@ describe("applyShellStreamEvent", () => {
 
     expect(next).toBe(v2ShellSnapshot);
   });
+
+  it("preserves settledCountsByProject across marked repository enrichment refreshes", () => {
+    const previous = {
+      ...v2ShellSnapshot,
+      snapshotSequence: 5,
+      projects: [{ ...v2Project, repositoryIdentity: null }],
+      settledCountsByProject: {
+        [v2Project.id]: { total: 4, automation: 1 },
+      },
+    };
+    const refreshed = mergeShellSnapshotProjects(
+      previous,
+      {
+        ...v2ShellSnapshot,
+        snapshotSequence: 6,
+        projects: [{ ...v2Project, repositoryIdentity }],
+        threads: [],
+        archivedThreads: [],
+      },
+      { resolvedRepositoryIdentityRoots: [v2Project.workspaceRoot] },
+    );
+
+    expect(refreshed.projects[0]?.repositoryIdentity).toEqual(repositoryIdentity);
+    expect(refreshed.settledCountsByProject).toEqual({
+      [v2Project.id]: { total: 4, automation: 1 },
+    });
+
+    const fullSnapshot = mergeShellSnapshotProjects(refreshed, {
+      ...v2ShellSnapshot,
+      snapshotSequence: 7,
+      projects: [{ ...v2Project, repositoryIdentity }],
+    });
+    expect(fullSnapshot.settledCountsByProject).toBeUndefined();
+  });
+
+  it("decrements settledCountsByProject once when an omitted settled thread enters the live snapshot", () => {
+    const base = {
+      ...v2ShellSnapshot,
+      snapshotSequence: 5,
+      threads: [v2ThreadShell],
+      settledCountsByProject: {
+        [v2Project.id]: { total: 2, automation: 1 },
+      },
+    };
+
+    // Brand-new unsettled thread does not decrement omitted settled counts.
+    const brandNew = {
+      ...v2ThreadShell,
+      id: ThreadId.make("thread-brand-new"),
+      settledAt: null,
+      settledOverride: null,
+      unsettledAt: null,
+    };
+    const afterBrandNew = applyShellStreamEvent(base, {
+      kind: "thread.updated",
+      sequence: 6,
+      location: "active",
+      thread: brandNew,
+    });
+    expect(afterBrandNew.settledCountsByProject).toEqual({
+      [v2Project.id]: { total: 2, automation: 1 },
+    });
+
+    // Previously-omitted automation settled thread arriving via live delta decrements both total and automation once.
+    const omittedAutomation = {
+      ...v2ThreadShell,
+      id: ThreadId.make("thread-omitted-auto"),
+      origin: "scheduled" as const,
+      settledAt: v2ThreadShell.updatedAt,
+      settledOverride: null,
+    };
+    const afterOmittedArrives = applyShellStreamEvent(afterBrandNew, {
+      kind: "thread.updated",
+      sequence: 7,
+      location: "active",
+      thread: omittedAutomation,
+    });
+    expect(afterOmittedArrives.settledCountsByProject).toEqual({
+      [v2Project.id]: { total: 1, automation: 0 },
+    });
+
+    // Subsequent update on the now-loaded thread does not decrement again.
+    const afterRepeatUpdate = applyShellStreamEvent(afterOmittedArrives, {
+      kind: "thread.updated",
+      sequence: 8,
+      location: "active",
+      thread: { ...omittedAutomation, title: "Renamed" },
+    });
+    expect(afterRepeatUpdate.settledCountsByProject).toEqual({
+      [v2Project.id]: { total: 1, automation: 0 },
+    });
+
+    // Unsettling the remaining omitted thread clears the project key when total reaches 0.
+    const omittedHumanUnsettled = {
+      ...v2ThreadShell,
+      id: ThreadId.make("thread-omitted-human"),
+      settledAt: null,
+      settledOverride: "active" as const,
+      unsettledAt: v2ThreadShell.updatedAt,
+    };
+    const afterLastOmitted = applyShellStreamEvent(afterRepeatUpdate, {
+      kind: "thread.updated",
+      sequence: 9,
+      location: "active",
+      thread: omittedHumanUnsettled,
+    });
+    expect(afterLastOmitted.settledCountsByProject).toEqual({});
+  });
+
+  it("drops project entry from settledCountsByProject on project.removed", () => {
+    const otherProjectId = ProjectId.make("project-keep");
+    const base = {
+      ...v2ShellSnapshot,
+      snapshotSequence: 5,
+      settledCountsByProject: {
+        [v2Project.id]: { total: 3, automation: 0 },
+        [otherProjectId]: { total: 1, automation: 1 },
+      },
+    };
+    const next = applyShellStreamEvent(base, {
+      kind: "project.removed",
+      sequence: 6,
+      projectId: v2Project.id,
+    });
+    expect(next.settledCountsByProject).toEqual({
+      [otherProjectId]: { total: 1, automation: 1 },
+    });
+  });
+
+  it("decrements settledCountsByProject when an omitted settled thread is deleted or archived", () => {
+    const base = {
+      ...v2ShellSnapshot,
+      snapshotSequence: 5,
+      threads: [v2ThreadShell],
+      settledCountsByProject: {
+        [v2Project.id]: { total: 2, automation: 1 },
+      },
+    };
+
+    // Deleting an omitted automation settled thread decrements both total and automation.
+    const afterAutomationDeleted = applyShellStreamEvent(base, {
+      kind: "thread.removed",
+      sequence: 6,
+      location: "active",
+      threadId: ThreadId.make("thread-omitted-auto"),
+      removedSettled: {
+        projectId: v2Project.id,
+        isAutomation: true,
+      },
+    });
+    expect(afterAutomationDeleted.settledCountsByProject).toEqual({
+      [v2Project.id]: { total: 1, automation: 0 },
+    });
+
+    // Removing an already-loaded thread does not decrement omitted settled counts.
+    const afterLoadedRemoved = applyShellStreamEvent(afterAutomationDeleted, {
+      kind: "thread.removed",
+      sequence: 7,
+      location: "active",
+      threadId: ThreadId.make(v2ThreadShell.id),
+      removedSettled: {
+        projectId: v2Project.id,
+        isAutomation: false,
+      },
+    });
+    expect(afterLoadedRemoved.settledCountsByProject).toEqual({
+      [v2Project.id]: { total: 1, automation: 0 },
+    });
+
+    // Unarchiving a thread with enteredActive: true does not decrement omitted settled counts.
+    const unarchived = {
+      ...v2ThreadShell,
+      id: ThreadId.make("thread-unarchived"),
+      settledAt: null,
+      settledOverride: "active" as const,
+      unsettledAt: v2ThreadShell.updatedAt,
+    };
+    const afterUnarchived = applyShellStreamEvent(afterLoadedRemoved, {
+      kind: "thread.updated",
+      sequence: 8,
+      location: "active",
+      thread: unarchived,
+      enteredActive: true,
+    });
+    expect(afterUnarchived.settledCountsByProject).toEqual({
+      [v2Project.id]: { total: 1, automation: 0 },
+    });
+
+    // Archiving the last omitted human settled thread clears the project entry.
+    const afterHumanArchived = applyShellStreamEvent(afterUnarchived, {
+      kind: "thread.removed",
+      sequence: 9,
+      location: "active",
+      threadId: ThreadId.make("thread-omitted-human"),
+      removedSettled: {
+        projectId: v2Project.id,
+        isAutomation: false,
+      },
+    });
+    expect(afterHumanArchived.settledCountsByProject).toEqual({});
+  });
 });

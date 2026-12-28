@@ -26,17 +26,22 @@ describe("forecastLine", () => {
     ).toBe("Auto will likely pick: Claude Sonnet 5 · medium effort");
   });
 
-  it("names the current model and account on an existing Auto thread", () => {
-    expect(
-      forecastLine({
-        mode: "automatic",
-        newThread: false,
-        auto: true,
-        predicted: null,
-        current: { name: "Opus", effort: null, account: "Claude 1" },
-      }),
-    ).toBe("Auto: Opus on Claude 1 (Continuing This Thread)");
+  it("stays quiet on an existing Auto thread that keeps its model and account", () => {
+    const current = { name: "Opus", effort: null, account: "Claude 1" };
+    const staying = predicted({ modelName: "Opus", accountName: "Claude 1" });
+    for (const prediction of [null, staying]) {
+      expect(
+        forecastLine({
+          mode: "automatic",
+          newThread: false,
+          auto: true,
+          predicted: prediction,
+          current,
+        }),
+      ).toBeNull();
+    }
   });
+
   it("shows the destination account on an existing Auto thread when the current account is depleted", () => {
     expect(
       forecastLine({

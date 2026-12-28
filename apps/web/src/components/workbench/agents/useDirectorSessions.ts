@@ -1,3 +1,6 @@
+import { appAtomRegistry } from "../../../rpc/atomRegistry";
+import { environmentSnapshotAtom } from "../../../state/shell";
+import { createSessionRefresh } from "@t3tools/client-runtime/state/shell";
 import {
   createEnvironmentRpcCommand,
   createEnvironmentRpcQueryAtomFamily,
@@ -9,7 +12,7 @@ import {
   type EnvironmentId,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
-import { useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 
 import { connectionAtomRuntime } from "../../../connection/runtime";
 import { useEnvironmentQuery } from "../../../state/query";
@@ -22,8 +25,7 @@ const empty: ReadonlyArray<DirectorSession> = [];
 const listSessions = createEnvironmentRpcQueryAtomFamily(connectionAtomRuntime, {
   label: "web:director:sessions:list",
   tag: WS_METHODS.directorSessionsList,
-  staleTimeMs: 5_000,
-  refreshIntervalMs: 10_000,
+  staleTimeMs: 0,
 });
 const actOnSession = createEnvironmentRpcCommand(connectionAtomRuntime, {
   label: "web:director:sessions:act",
@@ -50,6 +52,36 @@ export function useDirectorSessions(
   const query = useEnvironmentQuery(
     environmentId ? listSessions({ environmentId, input: { scope } }) : null,
   );
+  const refreshIfIdle = useEffectEvent(() => {
+    if (query.isPending) return false;
+    query.refresh();
+    return true;
+  });
+  useEffect(() => {
+    if (!environmentId) return;
+    const scheduler = createSessionRefresh(() => refreshIfIdle(), !document.hidden, {
+      now: Date.now,
+      defer: (read, delay) => {
+        const timer = setTimeout(read, delay);
+        return () => clearTimeout(timer);
+      },
+    });
+    const visibility = () => scheduler.setActive(!document.hidden);
+    document.addEventListener("visibilitychange", visibility);
+    const snapshot = environmentSnapshotAtom(environmentId);
+    let threads = appAtomRegistry.get(snapshot)?.threads;
+    const unsubscribe = appAtomRegistry.subscribe(snapshot, () => {
+      const next = appAtomRegistry.get(snapshot)?.threads;
+      if (next === threads) return;
+      threads = next;
+      if (next) scheduler.changed();
+    });
+    return () => {
+      unsubscribe();
+      scheduler.dispose();
+      document.removeEventListener("visibilitychange", visibility);
+    };
+  }, [environmentId]);
   const send = useAtomCommand(actOnSession, { reportFailure: false, reportDefect: false });
   const inFlight = useRef(false);
   const [result, setResult] = useState<{

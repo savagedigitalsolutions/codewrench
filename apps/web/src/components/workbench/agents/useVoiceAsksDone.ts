@@ -1,6 +1,10 @@
+import type { InboxState } from "@t3tools/contracts";
 import { useCallback, useMemo } from "react";
 
 import { inboxPut, useInboxState } from "../inboxStateStore";
+
+export const voiceAsksDoneSet = (list: InboxState["voiceAsksDone"]): ReadonlySet<number> =>
+  new Set(list.map((entry) => Number(entry.key)).filter(Number.isFinite));
 
 /**
  * Which "Finish this on screen" cards were marked done, the same on every device. The card only
@@ -8,10 +12,7 @@ import { inboxPut, useInboxState } from "../inboxStateStore";
  */
 export function useVoiceAsksDone(environmentId: string | null) {
   const list = useInboxState(environmentId).voiceAsksDone;
-  const done = useMemo(
-    () => new Set(list.map((entry) => Number(entry.key)).filter(Number.isFinite)),
-    [list],
-  );
+  const done = useMemo(() => voiceAsksDoneSet(list), [list]);
   const markDone = useCallback(
     (sequence: number) => {
       if (environmentId) inboxPut(environmentId, "voiceAsksDone", String(sequence));

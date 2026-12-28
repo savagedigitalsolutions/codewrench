@@ -14,6 +14,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
@@ -21,7 +22,8 @@ import * as IdAllocator from "./IdAllocator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { cancelRunlessRootTurnWork } from "./OrphanedSubagentWork.ts";
-import { restartContinuationRun } from "./RestartContinuation.ts";
+import { findSupersededQueuedRuns } from "./SupersededQueuedRuns.ts";
+import { isProvenWakeOnlyThread, restartContinuationRun } from "./RestartContinuation.ts";
 import {
   RESTART_GATE_REASONS,
   restartEndedRequestReason,
@@ -204,6 +206,7 @@ export const make = Effect.gen(function* () {
   const eventSink = yield* EventSink.EventSinkV2;
   const ids = yield* IdAllocator.IdAllocatorV2;
   const outbox = yield* EffectOutbox.EffectOutboxV2;
+  const sql = Option.getOrUndefined(yield* Effect.serviceOption(SqlClient.SqlClient));
   const reconcileProjection = Effect.fn("ProviderRuntimeRecoveryService.reconcileProjection")(
     function* (
       projection: ProjectionStore.ProjectionRuntimeRecoveryState,
@@ -296,9 +299,66 @@ export const make = Effect.gen(function* () {
           cancelledBackgroundNativeIds.add(item.nativeItemRef.nativeId);
         }
       };
-      // Queued runs have not started provider work. They keep their execution
-      // identities, order and any hold made before the restart; startup's
-      // resumeAfterRestart starts them once the restarted run, if any, settles.
+      // Queued runs have not started provider work. Non-superseded queued runs
+      // keep their execution identities, order and any hold made before the
+      // restart; startup's resumeAfterRestart starts them once the restarted
+      // run, if any, settles. Lower-ordinal queued runs already superseded by a
+      // newer non-continuation run on the same thread are cancelled on startup
+      // so they cannot stay stranded or hold the queue forever.
+      const supersededQueuedRuns =
+        trigger === "startup" ? findSupersededQueuedRuns(projection.runs) : [];
+      for (const queuedRun of supersededQueuedRuns) {
+        events.push({
+          id: yield* allocateEventId(),
+          type: "run.updated",
+          threadId: projection.thread.id,
+          runId: queuedRun.id,
+          ...(queuedRun.rootNodeId === null ? {} : { nodeId: queuedRun.rootNodeId }),
+          providerInstanceId: queuedRun.providerInstanceId,
+          occurredAt: now,
+          payload: {
+            ...queuedRun,
+            status: "cancelled",
+            queuePosition: null,
+            queueHeld: false,
+            completedAt: now,
+          },
+        });
+        for (const attempt of projection.attempts.filter(
+          (candidate) =>
+            candidate.runId === queuedRun.id &&
+            (candidate.status === "pending" || candidate.status === "running"),
+        )) {
+          events.push({
+            id: yield* allocateEventId(),
+            type: "run-attempt.updated",
+            threadId: projection.thread.id,
+            runId: queuedRun.id,
+            nodeId: attempt.rootNodeId,
+            providerInstanceId: queuedRun.providerInstanceId,
+            occurredAt: now,
+            payload: { ...attempt, status: "cancelled", completedAt: now },
+          });
+        }
+        for (const node of projection.nodes.filter(
+          (candidate) =>
+            candidate.runId === queuedRun.id &&
+            (candidate.status === "pending" ||
+              candidate.status === "running" ||
+              candidate.status === "waiting"),
+        )) {
+          events.push({
+            id: yield* allocateEventId(),
+            type: "node.updated",
+            threadId: projection.thread.id,
+            runId: queuedRun.id,
+            nodeId: node.id,
+            providerInstanceId: queuedRun.providerInstanceId,
+            occurredAt: now,
+            payload: { ...node, status: "cancelled", completedAt: now },
+          });
+        }
+      }
       for (const request of requests) {
         events.push({
           id: yield* allocateEventId(),
@@ -739,7 +799,15 @@ export const make = Effect.gen(function* () {
           }),
         );
       }
-      const continuationRun = gate === null ? continuationCandidate : undefined;
+      const continuationRun =
+        gate === null &&
+        continuationCandidate !== undefined &&
+        !(yield* isProvenWakeOnlyThread(projection.thread.id, {
+          sql,
+          messageId: continuationCandidate.userMessageId ?? undefined,
+        }))
+          ? continuationCandidate
+          : undefined;
       const effects: Array<EffectOutbox.PendingOrchestrationEffectV2> = continuationRun
         ? [
             {
@@ -800,7 +868,7 @@ export const make = Effect.gen(function* () {
         retiredEffects = result.cancelledEffectCount;
       }
       return {
-        terminalizedRuns: runs.length,
+        terminalizedRuns: runs.length + supersededQueuedRuns.length,
         stoppedSessions,
         closedRequests: requests.length + closedHelperQuestions,
         retiredEffects,
@@ -913,6 +981,13 @@ export const make = Effect.gen(function* () {
         });
         continue;
       }
+      if (
+        yield* isProvenWakeOnlyThread(threadId, {
+          sql,
+          messageId: run.userMessageId ?? undefined,
+        })
+      )
+        continue;
       yield* eventSink.writeWithEffects({
         commandId,
         events: [],
@@ -1000,7 +1075,16 @@ export const make = Effect.gen(function* () {
   const restartResumeCandidates = Effect.gen(function* () {
     const restartStopped: Array<ThreadId> = [];
     for (const threadId of yield* projections.getRecoveryThreadIds("restart-stopped")) {
-      if (!(yield* ungatedSource(threadId)).gated) restartStopped.push(threadId);
+      const { gated, source } = yield* ungatedSource(threadId);
+      if (gated) continue;
+      if (
+        yield* isProvenWakeOnlyThread(threadId, {
+          sql,
+          messageId: source?.userMessageId ?? undefined,
+        })
+      )
+        continue;
+      restartStopped.push(threadId);
     }
     const queued: Array<ThreadId> = [];
     const behindContinuation: Array<ThreadId> = [];
