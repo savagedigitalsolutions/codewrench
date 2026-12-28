@@ -33,7 +33,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { cn } from "../../lib/cn";
 import { EmptyState } from "../../components/EmptyState";
-import { MaterialFloatingActionButton } from "../../components/MaterialFloatingActionButton";
+import { HomeSetup } from "./HomeSetup";
 import type { WorkspaceEnvironment, WorkspaceState } from "../../state/workspaceModel";
 import type { SavedRemoteConnection } from "../../lib/connection";
 import { scopedProjectKey } from "../../lib/scopedEntities";
@@ -41,7 +41,9 @@ import { NATIVE_LIQUID_GLASS_SUPPORTED } from "../../native/native-glass";
 import { useThreadSearch } from "../../state/queries";
 import { useThreadJumpShortcuts } from "../keyboard/threadKeyboardShortcuts";
 import { usePendingThreadOrder } from "../../state/thread-order";
+import { environmentCatalog } from "../../connection/catalog";
 import { sidebarThreadOrderAtom, threadListEnvironmentsAtom } from "../../state/server";
+import { environmentShell } from "../../state/shell";
 import type { PendingNewTask } from "../../state/use-pending-new-tasks";
 import { useQueuedThreadKeys } from "../../state/use-thread-outbox";
 import {
@@ -57,6 +59,7 @@ import {
   buildThreadListV2Items,
   getThreadListV2OrderedSection,
   buildThreadListV2ListItems,
+  resolveUnloadedSettledCount,
   threadListV2ListItemsAreEqual,
   THREAD_LIST_V2_SETTLED_INITIAL_COUNT,
   THREAD_LIST_V2_SETTLED_PAGE_COUNT,
@@ -86,9 +89,10 @@ import { scopedThreadKey } from "../../lib/scopedEntities";
 import { sessionFilterEmptyTitle, type SessionFilter } from "../../lib/sessionFilter";
 import { useSettledThreadsOnDemand } from "../threads/use-settled-threads-on-demand";
 
-/* ─── Types ──────────────────────────────────────────────────────────── */
+/* ─── Types ─────────────────────────────────────────────────────────────── */
 
 interface HomeScreenProps {
+  readonly conversationsOnly?: boolean;
   readonly sessionFilter: SessionFilter;
   readonly hideAutomation: boolean;
   readonly projects: ReadonlyArray<EnvironmentProject>;
@@ -108,6 +112,8 @@ interface HomeScreenProps {
   readonly onEnvironmentChange: (environmentId: EnvironmentId | null) => void;
   readonly onProjectChange: (projectKey: string | null) => void;
   readonly onAddConnection: () => void;
+  readonly onScanConnection: () => void;
+  readonly onManageConnections: () => void;
   readonly onOpenSettings: () => void;
   readonly onStartNewTask: () => void;
   readonly onSelectThread: (thread: EnvironmentThreadShell) => void;
@@ -139,7 +145,7 @@ interface HomeScreenProps {
   readonly onNewThreadInProject: (project: EnvironmentProject) => void;
 }
 
-/* ─── Layout constants ───────────────────────────────────────────────── */
+/* ─── Layout constants ──────────────────────────────────────────────────── */
 
 // v2 rows are mixed-height: settled slim rows run ~60dp, single-line cards
 // measured ~74dp on device (252px on the Pixel 10 Pro screenshot), two-line
@@ -160,7 +166,6 @@ const ESTIMATED_THREAD_LIST_V2_ROW_HEIGHT = 72;
 // swipe-row-activation), so render further ahead: a fast fling then reaches
 // rows that are already built instead of rows still being rebuilt.
 const THREAD_LIST_V2_DRAW_DISTANCE = 1_000;
-const PRE_LIQUID_GLASS_BOTTOM_TOOLBAR_HEIGHT = 44;
 const SELECTION_BAR_CLEARANCE = 120;
 /**
  * Top spacing between the list and the Android custom header. The Android
@@ -240,17 +245,13 @@ function HomeTopContentSpacer() {
   return <View className="h-4" />;
 }
 
-/* ─── Main screen ────────────────────────────────────────────────────── */
+/* ─── Main screen ───────────────────────────────────────────────────────── */
 
 export function HomeScreen(props: HomeScreenProps) {
   const queuedThreadKeys = useQueuedThreadKeys();
   const openSwipeableRef = useRef<SwipeableMethods | null>(null);
   const insets = useSafeAreaInsets();
   const { fabClearance } = useAndroidControlSizing();
-  const iosBottomToolbarClearance =
-    Platform.OS === "ios" && !NATIVE_LIQUID_GLASS_SUPPORTED
-      ? PRE_LIQUID_GLASS_BOTTOM_TOOLBAR_HEIGHT
-      : 0;
   const searchEnvironmentIds = useMemo(
     () =>
       props.selectedEnvironmentId === null
@@ -645,6 +646,53 @@ export function HomeScreen(props: HomeScreenProps) {
       v2SearchTokens,
     ],
   );
+  const settledCountsByEnvironment = useAtomValue(
+    environmentShell.settledCountsByEnvironmentAtom(environmentCatalog.catalogValueAtom),
+  );
+  const knownConfigEnvironmentIds = useMemo(
+    () => new Set(providersByEnvironmentId.keys()),
+    [providersByEnvironmentId],
+  );
+  const showSettledShelfInScope =
+    (props.sessionFilter === "all" || props.sessionFilter === "automation") &&
+    props.searchQuery.trim().length === 0;
+  const unloadedSettledCount = useMemo(
+    () =>
+      showSettledShelfInScope
+        ? resolveUnloadedSettledCount({
+            settledCountsByEnvironment,
+            settlementEnvironmentIds,
+            knownConfigEnvironmentIds,
+            environmentId: props.selectedEnvironmentId,
+            projectRefs: v2ScopedProjectGroup === null ? null : v2ScopedProjectGroup.projectRefs,
+            sessionFilter: props.sessionFilter,
+            hideAutomation: props.hideAutomation,
+          })
+        : 0,
+    [
+      knownConfigEnvironmentIds,
+      props.hideAutomation,
+      props.selectedEnvironmentId,
+      props.sessionFilter,
+      settledCountsByEnvironment,
+      settlementEnvironmentIds,
+      showSettledShelfInScope,
+      v2ScopedProjectGroup,
+    ],
+  );
+  const globalUnloadedSettledCount = useMemo(
+    () =>
+      resolveUnloadedSettledCount({
+        settledCountsByEnvironment,
+        settlementEnvironmentIds,
+        knownConfigEnvironmentIds,
+        environmentId: null,
+        projectRefs: null,
+        sessionFilter: "all",
+        hideAutomation: false,
+      }),
+    [knownConfigEnvironmentIds, settledCountsByEnvironment, settlementEnvironmentIds],
+  );
   const threadListV2Items = useMemo(
     () =>
       buildThreadListV2ListItems({
@@ -661,10 +709,13 @@ export function HomeScreen(props: HomeScreenProps) {
         queuedThreadKeys,
         moveAvailability: threadMoveAvailability,
         shelfPreferencesLoading: !shelfPreferencesLoaded,
-        settledNotLoaded,
+        settledNotLoaded: settledNotLoaded && showSettledShelfInScope,
+        unloadedSettledCount,
       }),
     [
       settledNotLoaded,
+      showSettledShelfInScope,
+      unloadedSettledCount,
       nowMinute,
       queuedThreadKeys,
       threadMoveAvailability,
@@ -963,8 +1014,13 @@ export function HomeScreen(props: HomeScreenProps) {
   // The signal must ignore the search/environment filters: an active query
   // that matches nothing needs the in-list "No results" state, not the
   // full-page "No threads yet". Keep the shelf reachable before its shells load.
+  const hasPotentialUnloadedSettledThreads =
+    settledNotLoaded &&
+    props.catalogState.hasLoadedShellSnapshot &&
+    props.projects.length > 0 &&
+    (globalUnloadedSettledCount === null || globalUnloadedSettledCount > 0);
   const hasAnyThreads =
-    settledNotLoaded ||
+    hasPotentialUnloadedSettledThreads ||
     props.threads.some((thread) => thread.archivedAt === null) ||
     props.pendingTasks.length > 0;
   const selectedEnvironmentLabel =
@@ -980,7 +1036,17 @@ export function HomeScreen(props: HomeScreenProps) {
     projectCount: props.projects.length,
   });
 
-  if (!hasAnyThreads) {
+  if (!hasAnyThreads && !props.catalogState.hasReadyEnvironment) {
+    if (!props.catalogState.hasConnections && !emptyState.loading) {
+      return (
+        <HomeSetup
+          onScan={props.onScanConnection}
+          onManual={props.onAddConnection}
+          top={NATIVE_LIQUID_GLASS_SUPPORTED ? insets.top + 72 : 0}
+          bottom={Math.max(insets.bottom, 12)}
+        />
+      );
+    }
     return (
       <View className="flex-1 bg-screen android:bg-header">
         <View
@@ -989,7 +1055,7 @@ export function HomeScreen(props: HomeScreenProps) {
             Platform.OS === "android" && "overflow-hidden rounded-t-[28px]",
           )}
           style={{
-            paddingBottom: Math.max(insets.bottom, 24) + iosBottomToolbarClearance,
+            paddingBottom: Math.max(insets.bottom, 24),
             paddingTop: NATIVE_LIQUID_GLASS_SUPPORTED ? insets.top + 72 : 0,
           }}
         >
@@ -998,19 +1064,8 @@ export function HomeScreen(props: HomeScreenProps) {
             <EmptyState
               title={emptyState.title}
               detail={emptyState.detail}
-              actionLabel={!props.catalogState.hasReadyEnvironment ? "Add environment" : undefined}
-              onAction={!props.catalogState.hasReadyEnvironment ? props.onAddConnection : undefined}
-              action={
-                Platform.OS === "android" && !props.catalogState.hasReadyEnvironment ? (
-                  <MaterialFloatingActionButton
-                    label="Add environment"
-                    icon="plus"
-                    variant="extended"
-                    tone="primary"
-                    onPress={props.onAddConnection}
-                  />
-                ) : undefined
-              }
+              actionLabel={emptyState.loading ? undefined : "Manage Environments"}
+              onAction={emptyState.loading ? undefined : props.onManageConnections}
               variant="plain"
             />
             {emptyState.loading ? (
@@ -1027,20 +1082,21 @@ export function HomeScreen(props: HomeScreenProps) {
   // Agents sits above the threads: their conversations are not in this list, so this row is the
   // way to them. A search is about threads, so the row steps aside while one is typed.
   // A failure inside the row hides the row only; the threads below must still show.
-  const agentsRow = hasSearchQuery ? null : (
-    <>
-      <HomeNotificationsRow />
-      <RenderErrorBoundary renderFallback={() => null}>
-        <HomeNeedsYouBlock targets={needsYouEnvironments} />
-      </RenderErrorBoundary>
-      <RenderErrorBoundary renderFallback={() => null}>
-        <HomeAgentsRow />
-      </RenderErrorBoundary>
-      <RenderErrorBoundary renderFallback={() => null}>
-        <HomeDirectorRow />
-      </RenderErrorBoundary>
-    </>
-  );
+  const agentsRow =
+    props.conversationsOnly || hasSearchQuery ? null : (
+      <>
+        <HomeNotificationsRow />
+        <RenderErrorBoundary renderFallback={() => null}>
+          <HomeNeedsYouBlock targets={needsYouEnvironments} />
+        </RenderErrorBoundary>
+        <RenderErrorBoundary renderFallback={() => null}>
+          <HomeAgentsRow />
+        </RenderErrorBoundary>
+        <RenderErrorBoundary renderFallback={() => null}>
+          <HomeDirectorRow />
+        </RenderErrorBoundary>
+      </>
+    );
   const listHeader =
     Platform.OS === "ios" ? (
       agentsRow
@@ -1061,6 +1117,25 @@ export function HomeScreen(props: HomeScreenProps) {
       <EmptyState
         title="No results"
         detail={`No threads matching "${props.searchQuery}".`}
+        variant={Platform.OS === "android" ? "plain" : undefined}
+      />
+    ) : !hasAnyThreads && !props.catalogState.hasLoadedShellSnapshot ? (
+      <View>
+        <EmptyState
+          title={emptyState.title}
+          detail={emptyState.detail}
+          variant={Platform.OS === "android" ? "plain" : undefined}
+        />
+        {emptyState.loading ? (
+          <View className="mt-4 items-center">
+            <ActivityIndicator colorClassName="accent-icon-muted" />
+          </View>
+        ) : null}
+      </View>
+    ) : !hasAnyThreads && props.projects.length === 0 ? (
+      <EmptyState
+        title={emptyState.title}
+        detail={emptyState.detail}
         variant={Platform.OS === "android" ? "plain" : undefined}
       />
     ) : props.sessionFilter !== "all" ? (
@@ -1140,9 +1215,12 @@ export function HomeScreen(props: HomeScreenProps) {
               paddingBottom:
                 // The selection bar covers the bottom of the list while selecting.
                 (selecting ? SELECTION_BAR_CLEARANCE : 0) +
-                (Platform.OS === "ios"
-                  ? Math.max(insets.bottom, 24) + 96 + iosBottomToolbarClearance
-                  : Math.max(insets.bottom, 16) + (Platform.OS === "android" ? fabClearance : 88)),
+                (props.conversationsOnly
+                  ? 16
+                  : Platform.OS === "ios"
+                    ? Math.max(insets.bottom, 24)
+                    : Math.max(insets.bottom, 16) +
+                      (Platform.OS === "android" ? fabClearance : 88)),
             }}
           />
         </SwipeableScrollGateProvider>

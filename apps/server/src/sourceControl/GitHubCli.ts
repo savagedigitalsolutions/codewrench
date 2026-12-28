@@ -1,3 +1,4 @@
+import * as NodeOS from "node:os";
 import * as Cache from "effect/Cache";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
@@ -25,6 +26,11 @@ import { decodeJsonResult } from "@t3tools/shared/schemaJson";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as GitHubGraphQlBudget from "./githubGraphQlBudget.ts";
 import * as SourceControlRateLimit from "./SourceControlRateLimit.ts";
+import {
+  isGitHubRepositoryResolutionError,
+  makeGitHubAccountScope,
+  mergeGitHubTokenEnv,
+} from "./gitHubAccountScope.ts";
 import {
   decodeGitHubPullRequestEntries,
   decodeGitHubPullRequestJson,
@@ -577,6 +583,26 @@ export const make = Effect.gen(function* () {
   const budget = yield* GitHubGraphQlBudget.GitHubGraphQlBudget;
   const limits = yield* SourceControlRateLimit.SourceControlRateLimit;
 
+  const accountScope = makeGitHubAccountScope(({ host, user }) =>
+    process
+      .run({
+        operation: "GitHubCli.resolveAccountToken",
+        command: "gh",
+        args: ["auth", "token", "--user", user, "--hostname", host],
+        cwd: NodeOS.tmpdir(),
+        env: { GH_DEBUG: "" },
+        timeoutMs: 10_000,
+        maxOutputBytes: 16 * 1024,
+      })
+      .pipe(
+        Effect.map((result) => {
+          const token = result.stdout.trim();
+          return result.exitCode === 0 && token.length > 0 ? token : null;
+        }),
+        Effect.catchCause(() => Effect.succeed(null)),
+      ),
+  );
+
   const executeRaw: GitHubCli["Service"]["execute"] = Effect.fn("GitHubCli.executeRaw")(
     function* (input) {
       const credential = yield* PinnedGitHubCredential;
@@ -588,9 +614,18 @@ export const make = Effect.gen(function* () {
         });
       }
       const token = credential === null ? undefined : Redacted.value(credential.token);
+      const scope =
+        credential === null
+          ? yield* accountScope.resolveCommandScope({
+              args: input.args,
+              stdin: input.stdin,
+              cwd: input.cwd,
+              env: input.env,
+            })
+          : null;
       const env =
         credential === null
-          ? input.env
+          ? scope?.env
           : {
               ...input.env,
               GH_HOST: credential.host,
@@ -600,8 +635,8 @@ export const make = Effect.gen(function* () {
               GITHUB_ENTERPRISE_TOKEN: token,
               GH_DEBUG: "",
             };
-      const result = yield* process
-        .run({
+      const runWithEnv = (runEnv: NodeJS.ProcessEnv | undefined) =>
+        process.run({
           operation: "GitHubCli.execute",
           command: "gh",
           args: input.args,
@@ -609,10 +644,37 @@ export const make = Effect.gen(function* () {
           timeoutMs: input.timeoutMs ?? DEFAULT_TIMEOUT_MS,
           ...(input.acceptNotModified ? { allowNonZeroExit: true } : {}),
           ...(input.stdin !== undefined ? { stdin: input.stdin } : {}),
-          ...(env !== undefined ? { env } : {}),
+          ...(runEnv !== undefined ? { env: runEnv } : {}),
           ...(input.maxOutputBytes !== undefined ? { maxOutputBytes: input.maxOutputBytes } : {}),
-        })
-        .pipe(Effect.mapError((error) => fromVcsError({ command: "gh", cwd: input.cwd }, error)));
+        });
+      const result = yield* runWithEnv(env).pipe(
+        Effect.catchIf(
+          (error): error is Extract<VcsError, { readonly _tag: "VcsProcessExitError" }> =>
+            credential === null &&
+            scope !== null &&
+            scope.fallbackUsers.length > 0 &&
+            error._tag === "VcsProcessExitError" &&
+            isGitHubRepositoryResolutionError(error.stderrExcerpt, error.detail),
+          (initialError) =>
+            Effect.gen(function* () {
+              for (const candidateUser of scope!.fallbackUsers) {
+                const candidateToken = yield* accountScope.resolveUserToken(
+                  scope!.host,
+                  candidateUser,
+                );
+                if (candidateToken === null) continue;
+                const retryExit = yield* runWithEnv(
+                  mergeGitHubTokenEnv(scope!.host, input.env, Redacted.value(candidateToken)),
+                ).pipe(Effect.exit);
+                if (Exit.isSuccess(retryExit)) {
+                  return retryExit.value;
+                }
+              }
+              return yield* initialError;
+            }),
+        ),
+        Effect.mapError((error) => fromVcsError({ command: "gh", cwd: input.cwd }, error)),
+      );
       if (result.exitCode !== 0 && input.acceptNotModified) {
         const status = /^HTTP\/\S+ (\d+)/.exec(result.stdout)?.[1];
         if (status !== "304" || !input.args.includes("--include")) {

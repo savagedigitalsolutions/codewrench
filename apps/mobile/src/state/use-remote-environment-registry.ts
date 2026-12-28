@@ -155,6 +155,11 @@ export function useRemoteConnections() {
     ) => controller.updateEnvironment(environmentId, updates),
     [controller],
   );
+  const onPairAgainEnvironment = useCallback(
+    (environmentId: EnvironmentId, pairingCode: string) =>
+      controller.pairAgainEnvironment(environmentId, pairingCode),
+    [controller],
+  );
 
   const onRemoveEnvironmentPress = useCallback(
     (environmentId: EnvironmentId) => {
@@ -206,6 +211,7 @@ export function useRemoteConnections() {
     connectedEnvironmentCount: connectedEnvironments.length,
     onChangeConnectionPairingUrl,
     onConnectPress,
+    onPairAgainEnvironment,
     onReconnectEnvironment,
     onSetEnvironmentEnabled,
     onUpdateEnvironment,

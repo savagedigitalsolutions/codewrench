@@ -144,6 +144,11 @@ export const OrchestratorMcpInteractionMode = Schema.Union([
 export type OrchestratorMcpInteractionMode = typeof OrchestratorMcpInteractionMode.Type;
 
 export const OrchestratorMcpTaskRole = Schema.Literals([
+  "architect",
+  "builder",
+  "design_reviewer",
+  "qa",
+  "independent_verifier",
   "implementation",
   "research",
   "review",
@@ -190,6 +195,10 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   target: Schema.optional(OrchestratorMcpTarget),
   title: Schema.optional(OrchestratorMcpTitle),
   role: Schema.optional(OrchestratorMcpTaskRole),
+  recoverTaskId: Schema.optional(NodeId).annotate({
+    description:
+      "One replacement for an owned lost start only. Repeat the same task and role. Inherits the original workspace and permissions. Never retry a quiet or held task.",
+  }),
   mode: Schema.optional(
     Schema.Literals(["async", "wait"]).annotate({
       description:
@@ -219,6 +228,22 @@ export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
   childRunId: Schema.NullOr(RunId),
   childNodeId: NodeId,
   status: OrchestratorMcpDelegatedTaskStatus,
+  activity: Schema.optional(
+    Schema.Struct({
+      phase: Schema.Literals([
+        "held",
+        "queued",
+        "preparing",
+        "starting",
+        "working",
+        "waiting",
+        "waiting_for_children",
+        "quiet",
+        "lost_start",
+      ]),
+      reason: Schema.optional(Schema.String),
+    }),
+  ),
   workState: Schema.Literals(["working", "waiting_for_children", "result_available"]),
   hasPendingChildRuns: Schema.Boolean,
   latestTerminalRunId: Schema.NullOr(RunId),
@@ -569,13 +594,14 @@ export const OrchestratorMcpScheduleTaskInput = Schema.Struct({
     }),
   ),
   /**
-   * The model each run uses. Omitted, a new task runs on Claude Sonnet 5.5 at medium effort
-   * rather than copying the caller's model (2026-11-12, Owner: "do it").
+   * The model each run uses. Omitted, a new fresh-thread task resolves from the org Model Guide
+   * (defaulting to `sweep` when loaded) or an active Auto-Pilot-enabled provider rather than
+   * pinning a retired provider.
    */
   target: Schema.optional(
     OrchestratorMcpTarget.annotate({
       description:
-        "Model for each run (providerInstanceId, model, options such as effort). Omit for Claude Sonnet 5.5 at medium effort.",
+        "Model for each run (providerInstanceId, model, options such as effort). Omit to resolve from the org Model Guide (defaulting fresh runs to sweep when loaded) or an active provider.",
     }),
   ),
   /**

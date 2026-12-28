@@ -1,13 +1,37 @@
 {
   "comment": "Examples of the host control helper protocol (apps/desktop/src/hostControl/helperProtocol.ts). The app's, the Mac helper's and the Windows helper's tests all read this file: requests must decode, and every line a helper may print must parse.",
   "requests": [
-    { "id": 1, "op": "hello" },
-    { "id": 2, "op": "configure", "ignorePids": [4242] },
-    { "id": 3, "op": "permissions" },
-    { "id": 4, "op": "apps" },
-    { "id": 5, "op": "frontmost" },
-    { "id": 6, "op": "windowAt", "x": 640, "y": 400 },
-    { "id": 7, "op": "cursor" },
+    {
+      "id": 1,
+      "op": "hello"
+    },
+    {
+      "id": 2,
+      "op": "configure",
+      "ignorePids": [4242]
+    },
+    {
+      "id": 3,
+      "op": "permissions"
+    },
+    {
+      "id": 4,
+      "op": "apps"
+    },
+    {
+      "id": 5,
+      "op": "frontmost"
+    },
+    {
+      "id": 6,
+      "op": "windowAt",
+      "x": 640,
+      "y": 400
+    },
+    {
+      "id": 7,
+      "op": "cursor"
+    },
     {
       "id": 8,
       "op": "capture",
@@ -21,9 +45,22 @@
       "appIds": ["chrome.exe"],
       "maxWidth": 1280,
       "maxHeight": 800,
-      "region": { "x": 100, "y": 50, "width": 400, "height": 300 }
+      "region": {
+        "x": 100,
+        "y": 50,
+        "width": 400,
+        "height": 300
+      }
     },
-    { "id": 10, "op": "input", "event": { "type": "move", "x": 10, "y": 20 } },
+    {
+      "id": 10,
+      "op": "input",
+      "event": {
+        "type": "move",
+        "x": 10,
+        "y": 20
+      }
+    },
     {
       "id": 11,
       "op": "input",
@@ -36,42 +73,151 @@
         "y": 20
       }
     },
-    { "id": 12, "op": "input", "event": { "type": "button", "button": "left", "action": "down" } },
-    { "id": 13, "op": "input", "event": { "type": "scroll", "x": 10, "y": 20, "dx": 0, "dy": 3 } },
+    {
+      "id": 12,
+      "op": "input",
+      "event": {
+        "type": "button",
+        "button": "left",
+        "action": "down"
+      }
+    },
+    {
+      "id": 13,
+      "op": "input",
+      "event": {
+        "type": "scroll",
+        "x": 10,
+        "y": 20,
+        "dx": 0,
+        "dy": 3
+      }
+    },
     {
       "id": 14,
       "op": "input",
-      "event": { "type": "key", "key": "l", "modifiers": ["meta"], "action": "press" }
+      "event": {
+        "type": "key",
+        "key": "l",
+        "modifiers": ["meta"],
+        "action": "press"
+      }
     },
     {
       "id": 15,
       "op": "input",
-      "event": { "type": "key", "key": "shift", "modifiers": [], "action": "down" }
+      "event": {
+        "type": "key",
+        "key": "shift",
+        "modifiers": [],
+        "action": "down"
+      }
     },
-    { "id": 16, "op": "input", "event": { "type": "text", "text": "Hello, wörld" } },
-    { "id": 17, "op": "watch", "on": true }
+    {
+      "id": 16,
+      "op": "input",
+      "event": {
+        "type": "text",
+        "text": "Hello, wörld"
+      }
+    },
+    {
+      "id": 17,
+      "op": "watch",
+      "on": true
+    },
+    {
+      "id": 18,
+      "op": "activateApp",
+      "pid": 42,
+      "appId": "com.apple.TextEdit"
+    },
+    {
+      "id": 19,
+      "op": "focusedText",
+      "pid": 42,
+      "appId": "com.apple.TextEdit"
+    },
+    {
+      "id": 20,
+      "op": "replaceText",
+      "pid": 42,
+      "appId": "com.apple.TextEdit",
+      "target": "test-field",
+      "expected": "Blue",
+      "text": "Navy"
+    }
   ],
   "lines": [
-    { "event": "ready", "protocol": 1, "os": "mac" },
-    { "id": 1, "ok": true, "result": { "protocol": 1, "os": "windows", "version": "1.0.0" } },
-    { "id": 2, "ok": true, "result": {} },
-    { "id": 3, "ok": true, "result": { "accessibility": true, "screenRecording": false } },
+    {
+      "event": "ready",
+      "protocol": 1,
+      "os": "mac"
+    },
+    {
+      "id": 1,
+      "ok": true,
+      "result": {
+        "protocol": 1,
+        "os": "windows",
+        "version": "1.0.0"
+      }
+    },
+    {
+      "id": 2,
+      "ok": true,
+      "result": {}
+    },
+    {
+      "id": 3,
+      "ok": true,
+      "result": {
+        "accessibility": true,
+        "screenRecording": false
+      }
+    },
     {
       "id": 4,
       "ok": true,
-      "result": { "apps": [{ "id": "com.apple.Safari", "name": "Safari", "pid": 501 }] }
+      "result": {
+        "apps": [
+          {
+            "id": "com.apple.Safari",
+            "name": "Safari",
+            "pid": 501
+          }
+        ]
+      }
     },
     {
       "id": 5,
       "ok": true,
       "result": {
-        "app": { "id": "chrome.exe", "name": "Google Chrome", "pid": 77 },
+        "app": {
+          "id": "chrome.exe",
+          "name": "Google Chrome",
+          "pid": 77
+        },
         "title": "Docs",
         "elevated": false
       }
     },
-    { "id": 6, "ok": true, "result": { "app": null, "title": null } },
-    { "id": 7, "ok": true, "result": { "x": 12, "y": 34 } },
+    {
+      "id": 6,
+      "ok": true,
+      "result": {
+        "app": null,
+        "title": null
+      }
+    },
+    {
+      "id": 7,
+      "ok": true,
+      "result": {
+        "x": 12,
+        "y": 34
+      }
+    },
     {
       "id": 8,
       "ok": true,
@@ -87,20 +233,1088 @@
     {
       "id": 9,
       "ok": false,
-      "error": { "code": "permission_denied", "message": "Screen Recording is off." }
+      "error": {
+        "code": "permission_denied",
+        "message": "Screen Recording is off."
+      }
     },
     {
       "id": 10,
       "ok": false,
-      "error": { "code": "elevated_target", "message": "That window runs as administrator." }
+      "error": {
+        "code": "elevated_target",
+        "message": "That window runs as administrator."
+      }
     },
-    { "event": "input", "input": { "kind": "mouse", "dx": 3, "dy": -4 } },
-    { "event": "input", "input": { "kind": "button" } },
-    { "event": "input", "input": { "kind": "key", "key": "escape", "modifiers": [] } },
     {
       "event": "input",
-      "input": { "kind": "key", "key": "escape", "modifiers": ["shift", "meta"] }
+      "input": {
+        "kind": "mouse",
+        "dx": 3,
+        "dy": -4
+      }
     },
-    { "event": "input", "input": { "kind": "key", "key": "other", "modifiers": ["control"] } }
-  ]
+    {
+      "event": "input",
+      "input": {
+        "kind": "button"
+      }
+    },
+    {
+      "event": "input",
+      "input": {
+        "kind": "key",
+        "key": "escape",
+        "modifiers": []
+      }
+    },
+    {
+      "event": "input",
+      "input": {
+        "kind": "key",
+        "key": "escape",
+        "modifiers": ["shift", "meta"]
+      }
+    },
+    {
+      "event": "input",
+      "input": {
+        "kind": "key",
+        "key": "other",
+        "modifiers": ["control"]
+      }
+    }
+  ],
+  "hands": {
+    "comment": "Working by name, for helpers whose hello says `hands`. `requests` must be accepted, `rejected` answered with invalid_request; `answers` are results the app accepts, `rejectedAnswers` ones it refuses, `errors` the error to give in the situation described. Every answer: whole-number positions, absent keys left out and never null (except where an answer here shows null), text cut to its limit in UTF-16 code units without splitting a character, unknown roles as `other`.",
+    "requests": [
+      {
+        "id": 101,
+        "op": "elements",
+        "pid": 42,
+        "appId": "com.apple.TextEdit",
+        "max": 150
+      },
+      {
+        "id": 102,
+        "op": "elements",
+        "pid": 77,
+        "appId": "chrome.exe",
+        "windowId": "k7f2-w9",
+        "query": "sign in",
+        "max": 400
+      },
+      {
+        "id": 103,
+        "op": "element",
+        "pid": 42,
+        "appId": "com.apple.TextEdit",
+        "snapshot": "k7f2-s1",
+        "ref": "e2"
+      },
+      {
+        "id": 104,
+        "op": "act",
+        "pid": 42,
+        "appId": "com.apple.TextEdit",
+        "snapshot": "k7f2-s1",
+        "ref": "e2",
+        "action": "press",
+        "expect": {
+          "role": "button",
+          "name": "Save"
+        }
+      },
+      {
+        "id": 105,
+        "op": "setText",
+        "pid": 42,
+        "appId": "com.apple.TextEdit",
+        "snapshot": "k7f2-s1",
+        "ref": "e3",
+        "expected": "Blue",
+        "text": "Navy",
+        "expect": {
+          "role": "text_area",
+          "name": ""
+        }
+      },
+      {
+        "id": 106,
+        "op": "setText",
+        "pid": 42,
+        "appId": "com.apple.TextEdit",
+        "snapshot": "k7f2-s1",
+        "ref": "e3",
+        "text": "Héllo",
+        "expect": {
+          "role": "text_area",
+          "name": ""
+        },
+        "expected": ""
+      },
+      {
+        "id": 107,
+        "op": "menu",
+        "pid": 42,
+        "appId": "com.apple.TextEdit",
+        "path": ["File", "Save…"]
+      },
+      {
+        "id": 108,
+        "op": "assist",
+        "pid": 77,
+        "appId": "chrome.exe",
+        "on": true
+      },
+      {
+        "id": 109,
+        "op": "pageAddress",
+        "pid": 77,
+        "appId": "chrome.exe"
+      },
+      {
+        "id": 162,
+        "op": "pageAddress",
+        "pid": 77,
+        "appId": "chrome.exe",
+        "windowId": "k7f2-w9"
+      },
+      {
+        "id": 110,
+        "op": "installedApps"
+      },
+      {
+        "id": 111,
+        "op": "launchApp",
+        "launchId": "com.apple.Notes"
+      },
+      {
+        "id": 112,
+        "op": "openTarget",
+        "target": "https://example.com/"
+      },
+      {
+        "id": 113,
+        "op": "openTarget",
+        "target": "C:\\Users\\Public\\note.txt",
+        "appId": "notepad.exe"
+      },
+      {
+        "id": 114,
+        "op": "windows",
+        "appIds": ["com.apple.TextEdit"]
+      },
+      {
+        "id": 115,
+        "op": "focusWindow",
+        "pid": 42,
+        "appId": "com.apple.TextEdit",
+        "windowId": "k7f2-w1"
+      },
+      {
+        "id": 116,
+        "op": "displays"
+      },
+      {
+        "id": 117,
+        "op": "capture",
+        "appIds": ["com.apple.Safari"],
+        "maxWidth": 1280,
+        "maxHeight": 800,
+        "displayId": "d2"
+      },
+      {
+        "id": 118,
+        "op": "installedApps",
+        "query": "notes"
+      },
+      {
+        "id": 119,
+        "op": "launchApp",
+        "launchId": "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"
+      }
+    ],
+    "rejected": [
+      {
+        "id": 151,
+        "op": "elements",
+        "pid": 42,
+        "appId": "com.apple.TextEdit",
+        "max": 0
+      },
+      {
+        "id": 152,
+        "op": "elements",
+        "pid": 42,
+        "appId": "com.apple.TextEdit",
+        "max": 401
+      },
+      {
+        "id": 153,
+        "op": "act",
+        "pid": 42,
+        "appId": "com.apple.TextEdit",
+        "snapshot": "k7f2-s1",
+        "ref": "e2",
+        "action": "explode",
+        "expect": {
+          "role": "button",
+          "name": "Save"
+        }
+      },
+      {
+        "id": 154,
+        "op": "act",
+        "appId": "com.apple.TextEdit",
+        "snapshot": "k7f2-s1",
+        "ref": "e2",
+        "action": "press",
+        "expect": {
+          "role": "button",
+          "name": "Save"
+        }
+      },
+      {
+        "id": 155,
+        "op": "menu",
+        "pid": 42,
+        "appId": "com.apple.TextEdit",
+        "path": []
+      },
+      {
+        "id": 156,
+        "op": "launchApp"
+      },
+      {
+        "id": 157,
+        "op": "focusWindow",
+        "pid": 42,
+        "appId": "com.apple.TextEdit"
+      },
+      {
+        "id": 158,
+        "op": "act",
+        "pid": 42,
+        "appId": "com.apple.TextEdit",
+        "snapshot": "k7f2-s1",
+        "ref": "e2",
+        "action": "press"
+      },
+      {
+        "id": 159,
+        "op": "act",
+        "pid": 42,
+        "appId": "com.apple.TextEdit",
+        "snapshot": "k7f2-s1",
+        "ref": "e2",
+        "expect": {
+          "role": "button",
+          "name": "Save"
+        },
+        "action": "set_text"
+      },
+      {
+        "id": 160,
+        "op": "setText",
+        "pid": 42,
+        "appId": "com.apple.TextEdit",
+        "snapshot": "k7f2-s1",
+        "ref": "e3",
+        "expect": {
+          "role": "text_area",
+          "name": ""
+        },
+        "text": "Navy"
+      },
+      {
+        "id": 161,
+        "op": "windows"
+      }
+    ],
+    "answers": [
+      {
+        "op": "hello",
+        "result": {
+          "protocol": 1,
+          "os": "mac",
+          "version": "1.1.0",
+          "hands": true
+        }
+      },
+      {
+        "op": "elements",
+        "result": {
+          "snapshot": "k7f2-s1",
+          "title": "Untitled",
+          "elements": [
+            {
+              "ref": "e1",
+              "role": "window",
+              "name": "Untitled",
+              "bounds": {
+                "x": 100,
+                "y": 20,
+                "width": 900,
+                "height": 600
+              },
+              "enabled": true,
+              "focused": false,
+              "actions": []
+            },
+            {
+              "ref": "e2",
+              "role": "button",
+              "name": "Save",
+              "bounds": {
+                "x": 900,
+                "y": 40,
+                "width": 80,
+                "height": 24
+              },
+              "enabled": true,
+              "focused": false,
+              "actions": ["press"],
+              "parent": "e1"
+            },
+            {
+              "ref": "e3",
+              "role": "text_area",
+              "name": "",
+              "value": "Blue",
+              "bounds": {
+                "x": 100,
+                "y": 80,
+                "width": 900,
+                "height": 540
+              },
+              "enabled": true,
+              "focused": true,
+              "actions": ["focus", "set_text"],
+              "parent": "e1"
+            },
+            {
+              "ref": "e4",
+              "role": "text_field",
+              "name": "Password",
+              "secure": true,
+              "bounds": {
+                "x": -300,
+                "y": 80,
+                "width": 200,
+                "height": 24
+              },
+              "enabled": true,
+              "focused": false,
+              "actions": [],
+              "parent": "e1"
+            },
+            {
+              "ref": "e5",
+              "role": "checkbox",
+              "name": "Remember",
+              "checked": true,
+              "bounds": {
+                "x": 100,
+                "y": 700,
+                "width": 20,
+                "height": 20
+              },
+              "enabled": false,
+              "focused": false,
+              "actions": ["press"],
+              "parent": "e1"
+            }
+          ],
+          "truncated": false
+        }
+      },
+      {
+        "op": "elements",
+        "result": {
+          "snapshot": "k7f2-s2",
+          "title": null,
+          "address": "https://example.com/",
+          "elements": [],
+          "truncated": true
+        }
+      },
+      {
+        "op": "element",
+        "result": {
+          "ref": "e2",
+          "role": "button",
+          "name": "Save",
+          "bounds": {
+            "x": 900,
+            "y": 40,
+            "width": 80,
+            "height": 24
+          },
+          "enabled": true,
+          "focused": false,
+          "actions": ["press"],
+          "parent": "e1"
+        }
+      },
+      {
+        "op": "act",
+        "result": {
+          "element": {
+            "ref": "e2",
+            "role": "button",
+            "name": "Save",
+            "bounds": {
+              "x": 900,
+              "y": 40,
+              "width": 80,
+              "height": 24
+            },
+            "enabled": true,
+            "focused": false,
+            "actions": ["press"],
+            "parent": "e1"
+          }
+        }
+      },
+      {
+        "op": "setText",
+        "result": {
+          "ref": "e3",
+          "role": "text_area",
+          "name": "",
+          "value": "Navy",
+          "bounds": {
+            "x": 100,
+            "y": 80,
+            "width": 900,
+            "height": 540
+          },
+          "enabled": true,
+          "focused": true,
+          "actions": ["focus", "set_text"]
+        }
+      },
+      {
+        "op": "menu",
+        "result": {}
+      },
+      {
+        "op": "assist",
+        "result": {
+          "on": true
+        }
+      },
+      {
+        "op": "pageAddress",
+        "result": {
+          "address": "https://example.com/"
+        }
+      },
+      {
+        "op": "pageAddress",
+        "result": {
+          "address": null
+        }
+      },
+      {
+        "op": "installedApps",
+        "result": {
+          "apps": [
+            {
+              "launchId": "com.apple.Notes",
+              "name": "Notes",
+              "appId": "com.apple.Notes"
+            },
+            {
+              "launchId": "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App",
+              "name": "Notepad",
+              "appId": null
+            },
+            {
+              "launchId": "Windows PowerShell\\Windows PowerShell.lnk",
+              "name": "Windows PowerShell",
+              "appId": null,
+              "program": "powershell.exe"
+            }
+          ],
+          "truncated": false
+        }
+      },
+      {
+        "op": "launchApp",
+        "result": {
+          "id": "com.apple.Notes",
+          "name": "Notes",
+          "pid": 91
+        }
+      },
+      {
+        "op": "openTarget",
+        "result": {
+          "app": null
+        }
+      },
+      {
+        "op": "windows",
+        "result": {
+          "windows": [
+            {
+              "windowId": "k7f2-w1",
+              "pid": 42,
+              "appId": "com.apple.TextEdit",
+              "appName": "TextEdit",
+              "title": "Untitled",
+              "bounds": {
+                "x": 100,
+                "y": 20,
+                "width": 900,
+                "height": 600
+              },
+              "focused": true,
+              "minimized": false
+            }
+          ]
+        }
+      },
+      {
+        "op": "focusWindow",
+        "result": {
+          "app": {
+            "id": "com.apple.TextEdit",
+            "name": "TextEdit",
+            "pid": 42
+          },
+          "title": "Untitled"
+        }
+      },
+      {
+        "op": "displays",
+        "result": {
+          "displays": [
+            {
+              "displayId": "d1",
+              "main": true,
+              "bounds": {
+                "x": 0,
+                "y": 0,
+                "width": 1512,
+                "height": 945
+              },
+              "scale": 2
+            },
+            {
+              "displayId": "d2",
+              "main": false,
+              "bounds": {
+                "x": -1920,
+                "y": -100,
+                "width": 1920,
+                "height": 1080
+              },
+              "scale": 1
+            }
+          ]
+        }
+      },
+      {
+        "op": "capture",
+        "result": {
+          "mimeType": "image/png",
+          "dataBase64": "iVBORw0KGgo=",
+          "width": 1280,
+          "height": 720,
+          "screenWidth": 1920,
+          "screenHeight": 1080,
+          "screenX": -1920,
+          "screenY": -100
+        }
+      },
+      {
+        "op": "act",
+        "result": {
+          "element": null
+        }
+      },
+      {
+        "op": "elements",
+        "result": {
+          "snapshot": "k7f2-s3",
+          "title": "Long",
+          "elements": [
+            {
+              "ref": "e4",
+              "role": "text_area",
+              "name": "Body",
+              "bounds": {
+                "x": 0,
+                "y": 0,
+                "width": 1,
+                "height": 1
+              },
+              "enabled": true,
+              "focused": false,
+              "value": "The first part",
+              "valueLength": 20000,
+              "actions": ["focus", "set_text"]
+            }
+          ],
+          "truncated": false
+        }
+      }
+    ],
+    "rejectedAnswers": [
+      {
+        "op": "element",
+        "why": "a password field never carries a value",
+        "result": {
+          "ref": "e4",
+          "role": "text_field",
+          "name": "Password",
+          "secure": true,
+          "value": "hunter2",
+          "bounds": {
+            "x": 0,
+            "y": 0,
+            "width": 1,
+            "height": 1
+          },
+          "enabled": true,
+          "focused": false,
+          "actions": []
+        }
+      },
+      {
+        "op": "element",
+        "why": "an unknown role is reported as other",
+        "result": {
+          "ref": "e4",
+          "role": "AXButton",
+          "name": "",
+          "bounds": {
+            "x": 0,
+            "y": 0,
+            "width": 1,
+            "height": 1
+          },
+          "enabled": true,
+          "focused": false,
+          "actions": []
+        }
+      },
+      {
+        "op": "element",
+        "why": "a password field offers no action, not even focus",
+        "result": {
+          "ref": "e4",
+          "role": "text_field",
+          "name": "Password",
+          "bounds": {
+            "x": 0,
+            "y": 0,
+            "width": 1,
+            "height": 1
+          },
+          "enabled": true,
+          "focused": false,
+          "secure": true,
+          "actions": ["focus"]
+        }
+      },
+      {
+        "op": "element",
+        "why": "positions are whole numbers",
+        "result": {
+          "ref": "e4",
+          "role": "text_field",
+          "name": "Name",
+          "bounds": {
+            "x": 0.5,
+            "y": 0,
+            "width": 1,
+            "height": 1
+          },
+          "enabled": true,
+          "focused": false,
+          "actions": []
+        }
+      },
+      {
+        "op": "element",
+        "why": "an absent key is left out, not null",
+        "result": {
+          "ref": "e4",
+          "role": "text_field",
+          "name": "Name",
+          "bounds": {
+            "x": 0,
+            "y": 0,
+            "width": 1,
+            "height": 1
+          },
+          "enabled": true,
+          "focused": false,
+          "value": null,
+          "actions": []
+        }
+      },
+      {
+        "op": "elements",
+        "why": "a listed value is cut at 1,000",
+        "result": {
+          "snapshot": "k7f2-s3",
+          "title": null,
+          "elements": [
+            {
+              "ref": "e4",
+              "role": "text_field",
+              "name": "Body",
+              "bounds": {
+                "x": 0,
+                "y": 0,
+                "width": 1,
+                "height": 1
+              },
+              "enabled": true,
+              "focused": false,
+              "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "actions": []
+            }
+          ],
+          "truncated": false
+        }
+      }
+    ],
+    "details": {
+      "comment": "Details a helper sends only where its system has them and it could read them. `menuMode`, `keyTips` and `accessKey` are Windows only. `linkScheme` is for links on both systems and holds the scheme alone, never any other part of the address.",
+      "answers": [
+        {
+          "op": "elements",
+          "os": "windows",
+          "result": {
+            "snapshot": "k7f2-s3",
+            "title": "Question",
+            "elements": [
+              {
+                "ref": "e1",
+                "role": "window",
+                "name": "Question",
+                "bounds": {
+                  "x": 300,
+                  "y": 200,
+                  "width": 360,
+                  "height": 180
+                },
+                "enabled": true,
+                "focused": false,
+                "actions": []
+              },
+              {
+                "ref": "e2",
+                "role": "button",
+                "name": "Yes",
+                "bounds": {
+                  "x": 420,
+                  "y": 330,
+                  "width": 80,
+                  "height": 26
+                },
+                "enabled": true,
+                "focused": false,
+                "actions": ["press", "focus"],
+                "parent": "e1",
+                "accessKey": "Alt+Y"
+              },
+              {
+                "ref": "e3",
+                "role": "button",
+                "name": "Close",
+                "bounds": {
+                  "x": 630,
+                  "y": 204,
+                  "width": 24,
+                  "height": 24
+                },
+                "enabled": true,
+                "focused": false,
+                "actions": ["press"],
+                "parent": "e1"
+              }
+            ],
+            "truncated": false,
+            "menuMode": false,
+            "keyTips": false
+          }
+        },
+        {
+          "op": "elements",
+          "os": "windows",
+          "result": {
+            "snapshot": "k7f2-s4",
+            "title": "Notes",
+            "elements": [],
+            "truncated": false,
+            "menuMode": true
+          }
+        },
+        {
+          "op": "elements",
+          "os": "any",
+          "result": {
+            "snapshot": "k7f2-s5",
+            "title": "Contact",
+            "address": "https://example.com/contact",
+            "elements": [
+              {
+                "ref": "e1",
+                "role": "web_area",
+                "name": "Contact",
+                "bounds": {
+                  "x": 0,
+                  "y": 80,
+                  "width": 900,
+                  "height": 600
+                },
+                "enabled": true,
+                "focused": false,
+                "actions": []
+              },
+              {
+                "ref": "e2",
+                "role": "link",
+                "name": "Our work",
+                "bounds": {
+                  "x": 20,
+                  "y": 100,
+                  "width": 90,
+                  "height": 20
+                },
+                "enabled": true,
+                "focused": false,
+                "actions": ["press", "focus"],
+                "parent": "e1",
+                "linkScheme": "https"
+              },
+              {
+                "ref": "e3",
+                "role": "link",
+                "name": "Write to us",
+                "bounds": {
+                  "x": 20,
+                  "y": 140,
+                  "width": 90,
+                  "height": 20
+                },
+                "enabled": true,
+                "focused": false,
+                "actions": ["press", "focus"],
+                "parent": "e1",
+                "linkScheme": "mailto"
+              },
+              {
+                "ref": "e4",
+                "role": "link",
+                "name": "Something else",
+                "bounds": {
+                  "x": 20,
+                  "y": 180,
+                  "width": 90,
+                  "height": 20
+                },
+                "enabled": true,
+                "focused": false,
+                "actions": ["press", "focus"],
+                "parent": "e1"
+              }
+            ],
+            "truncated": false
+          }
+        }
+      ],
+      "rejectedAnswers": [
+        {
+          "why": "an address is not a scheme",
+          "op": "element",
+          "result": {
+            "ref": "e3",
+            "role": "link",
+            "name": "Write to us",
+            "bounds": {
+              "x": 20,
+              "y": 140,
+              "width": 90,
+              "height": 20
+            },
+            "enabled": true,
+            "focused": false,
+            "actions": ["press"],
+            "linkScheme": "mailto:ada@example.com"
+          }
+        },
+        {
+          "why": "a scheme comes without its colon",
+          "op": "element",
+          "result": {
+            "ref": "e3",
+            "role": "link",
+            "name": "Write to us",
+            "bounds": {
+              "x": 20,
+              "y": 140,
+              "width": 90,
+              "height": 20
+            },
+            "enabled": true,
+            "focused": false,
+            "actions": ["press"],
+            "linkScheme": "mailto:"
+          }
+        },
+        {
+          "why": "a scheme is lower case",
+          "op": "element",
+          "result": {
+            "ref": "e3",
+            "role": "link",
+            "name": "Write to us",
+            "bounds": {
+              "x": 20,
+              "y": 140,
+              "width": 90,
+              "height": 20
+            },
+            "enabled": true,
+            "focused": false,
+            "actions": ["press"],
+            "linkScheme": "Mailto"
+          }
+        },
+        {
+          "why": "a scheme that could not be read is left out",
+          "op": "element",
+          "result": {
+            "ref": "e3",
+            "role": "link",
+            "name": "Write to us",
+            "bounds": {
+              "x": 20,
+              "y": 140,
+              "width": 90,
+              "height": 20
+            },
+            "enabled": true,
+            "focused": false,
+            "actions": ["press"],
+            "linkScheme": ""
+          }
+        },
+        {
+          "why": "no access key is left out",
+          "op": "element",
+          "result": {
+            "ref": "e3",
+            "role": "link",
+            "name": "Write to us",
+            "bounds": {
+              "x": 20,
+              "y": 140,
+              "width": 90,
+              "height": 20
+            },
+            "enabled": true,
+            "focused": false,
+            "actions": ["press"],
+            "accessKey": ""
+          }
+        },
+        {
+          "why": "an access key is short",
+          "op": "element",
+          "result": {
+            "ref": "e3",
+            "role": "link",
+            "name": "Write to us",
+            "bounds": {
+              "x": 20,
+              "y": 140,
+              "width": 90,
+              "height": 20
+            },
+            "enabled": true,
+            "focused": false,
+            "actions": ["press"],
+            "accessKey": "Alt+SSSSSSSSSSSSSSSSSSSSSSSSSSSSS"
+          }
+        },
+        {
+          "why": "menu mode that is not known is left out",
+          "op": "elements",
+          "result": {
+            "snapshot": "k7f2-s6",
+            "title": null,
+            "elements": [],
+            "truncated": false,
+            "menuMode": null
+          }
+        }
+      ]
+    },
+    "errors": [
+      {
+        "when": "the snapshot is from before the helper restarted, or no longer kept",
+        "op": "act",
+        "code": "stale_element"
+      },
+      {
+        "when": "the element is now a Delete button and `expect` says Save",
+        "op": "act",
+        "code": "stale_element"
+      },
+      {
+        "when": "a press was sent and the app did not answer in time, such as a button that opens a dialog",
+        "op": "act",
+        "code": "outcome_unknown"
+      },
+      {
+        "when": "any `act` on a password field, focus included",
+        "op": "act",
+        "code": "secure_field"
+      },
+      {
+        "when": "`setText` on a password field, whatever `expected` says",
+        "op": "setText",
+        "code": "secure_field"
+      },
+      {
+        "when": "an `input` of type `text` or `key` while a password field has focus",
+        "op": "input",
+        "code": "secure_field"
+      },
+      {
+        "when": "the field holds text and `expected` is empty",
+        "op": "setText",
+        "code": "text_changed"
+      },
+      {
+        "when": "the field holds more than 16,000 UTF-16 units",
+        "op": "setText",
+        "code": "text_changed"
+      },
+      {
+        "when": "no menu item has that name",
+        "op": "menu",
+        "code": "not_found"
+      },
+      {
+        "when": "nothing installed has that launchId",
+        "op": "launchApp",
+        "code": "not_found"
+      },
+      {
+        "when": "the window closed",
+        "op": "focusWindow",
+        "code": "not_found"
+      }
+    ]
+  }
 }

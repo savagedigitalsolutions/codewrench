@@ -78,6 +78,7 @@ export * from "./agentDirector.ts";
 export * from "./computerActions.ts";
 export * from "./directorBoard.ts";
 export * from "./hostComputer.ts";
+export * from "./hostHands.ts";
 export * from "./agentTasks.ts";
 export * from "./agentSecrets.ts";
 export * from "./agentAccounts.ts";

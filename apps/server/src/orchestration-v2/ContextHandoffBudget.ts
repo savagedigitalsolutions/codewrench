@@ -10,6 +10,7 @@ import type {
 } from "@t3tools/contracts";
 
 import * as Config from "effect/Config";
+import { boundOmittedItemIds } from "./EventPayloadBounds.ts";
 
 export const DEFAULT_HANDOFF_TOKEN_CAP = 16_000;
 const HANDOFF_BYTE_CAP = 64_000;
@@ -312,9 +313,10 @@ export function selectHistory(input: {
   for (let index = messages.length - 1; index >= 0; index--) tryAdd(index);
   return {
     messages: messages.filter((_, index) => selected.has(index)),
-    omittedItemIds: messages
-      .filter((_, index) => !selected.has(index))
-      .map((message) => message.itemId),
+    omittedItemIds:
+      boundOmittedItemIds(
+        messages.filter((_, index) => !selected.has(index)).map((message) => message.itemId),
+      ) ?? [],
     context: contextFor(selected.size),
     omittedItems: (input.omittedItems ?? 0) + messages.length - selected.size,
   };

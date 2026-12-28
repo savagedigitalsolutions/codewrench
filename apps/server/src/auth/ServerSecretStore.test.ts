@@ -391,4 +391,32 @@ it.layer(NodeServices.layer)("ServerSecretStore.layer", (it) => {
         );
       }),
   );
+
+  it.effect("tells listeners of a secret once it is written or removed, until they leave", () =>
+    Effect.gen(function* () {
+      const secretStore = yield* ServerSecretStore.ServerSecretStore;
+      let told = 0;
+      const listen = secretStore.onChange!("watched", () => {
+        told += 1;
+      });
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          yield* listen;
+          yield* secretStore.set("watched", Uint8Array.from([1]));
+          assert.strictEqual(told, 1);
+          yield* secretStore.set("another", Uint8Array.from([1]));
+          yield* secretStore.get("watched");
+          assert.strictEqual(told, 1);
+          yield* secretStore.remove("watched");
+          assert.strictEqual(told, 2);
+          yield* secretStore.create("watched", Uint8Array.from([2]));
+          assert.strictEqual(told, 3);
+          yield* Effect.flip(secretStore.create("watched", Uint8Array.from([3])));
+          assert.strictEqual(told, 4);
+        }),
+      );
+      yield* secretStore.remove("watched");
+      assert.strictEqual(told, 4);
+    }).pipe(Effect.provide(makeServerSecretStoreLayer())),
+  );
 });

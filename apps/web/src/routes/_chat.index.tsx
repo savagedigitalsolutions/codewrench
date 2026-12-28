@@ -6,12 +6,14 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import { isLocalEnvironmentDisabled } from "../localEnvironment";
 import { isElectron } from "../env";
+import { WorkspaceInbox } from "../components/inbox/WorkspaceInbox";
 import { NoProjectsHero } from "../components/NoProjectsHero";
 import { sortScopedProjectsForSidebar } from "../components/Sidebar.logic";
 import { Button } from "../components/ui/button";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "../components/ui/empty";
 import { SidebarInset } from "../components/ui/sidebar";
 import { WorkspacePageHeader } from "../components/WorkspacePageHeader";
+import { useClientSettings, useClientSettingsHydrated } from "../hooks/useSettings";
 import { useNewThreadHandler } from "../hooks/useHandleNewThread";
 import {
   useAllEnvironmentShellsBootstrapped,
@@ -31,7 +33,16 @@ function ChatIndexRouteView() {
     if (environments.length === 0) return <HostedStaticOnboardingState />;
   }
 
-  return <IndexDraftLanding />;
+  return <IndexHome />;
+}
+
+/** The Inbox when it is switched on; a new draft otherwise. */
+function IndexHome() {
+  const settingsHydrated = useClientSettingsHydrated();
+  const inboxEnabled = useClientSettings((settings) => settings.workspaceInboxEnabled);
+  // Until the saved settings load, the switch reads off, and a draft would open for good.
+  if (!settingsHydrated) return null;
+  return inboxEnabled ? <WorkspaceInbox /> : <IndexDraftLanding />;
 }
 
 /**
@@ -111,6 +122,8 @@ function DraftStartError({ onRetry }: { readonly onRetry: () => void }) {
 }
 
 export const Route = createFileRoute("/_chat/")({
+  // Home stays in the main bundle, so Back from a task works while the server is away.
+  codeSplitGroupings: [],
   component: ChatIndexRouteView,
 });
 

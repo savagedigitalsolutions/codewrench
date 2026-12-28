@@ -149,6 +149,13 @@ server, but the host's own site will not show them, and the count reads **viewed
 The **Code** tab is a web and desktop surface. The mobile app reports a pull request's status but
 does not show its diff, so marks are made and read on web and desktop.
 
+### Compare changed images
+
+With **Inbox Home** on, a PNG, JPEG, GIF, WebP or AVIF file in a thread's **Diff** panel
+has a **Compare Images** button beside its name. It shows the version before and after the change,
+with each one's size, for both **Working tree** and **Branch changes**. An added or deleted image says
+which side is missing. A committed version over 25 MB, or one stored with Git LFS, is not shown. An SVG file stays in the diff as text.
+
 ## Troubleshooting
 
 - **Not authenticated:** run the provider's login command on the server, then rescan. For Bitbucket,

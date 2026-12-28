@@ -1,6 +1,6 @@
 import { writeClaudeMcpConfigFile } from "./claudeMcpConfigFile.ts";
 import { RepeatedProseGuard } from "./repeatedProse.ts";
-import { claudeResetTimeFromText } from "./claudeLimitResetText.ts";
+import { claudeResetTimeFromText, isClaudeRouterCooldownText } from "./claudeLimitResetText.ts";
 import * as NodeCrypto from "node:crypto";
 
 import {
@@ -33,6 +33,7 @@ import {
   type SDKAssistantMessage,
   type SDKAPIRetryMessage,
   type SDKMessage,
+  type SDKPartialAssistantMessage,
   type SDKRateLimitInfo,
   type SDKResultMessage,
   type SDKUserMessage,
@@ -42,6 +43,7 @@ import type {
   WebSearchOutput,
 } from "@anthropic-ai/claude-agent-sdk/sdk-tools";
 import { parseCliArgs } from "@t3tools/shared/cliArgs";
+import { fromLenientJson } from "@t3tools/shared/schemaJson";
 import { HostProcessEnvironment } from "@t3tools/shared/hostProcess";
 import { applyClaudePromptEffortPrefix } from "@t3tools/shared/model";
 import {
@@ -98,7 +100,10 @@ import * as Stream from "effect/Stream";
 
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import { planClaudeSkillDispatch } from "../../provider/Drivers/ClaudeSkillDispatch.ts";
-import { discoverClaudeSkills } from "../../provider/Drivers/ClaudeSkills.ts";
+import {
+  discoverClaudeSkills,
+  resolveClaudeConfigDirPath,
+} from "../../provider/Drivers/ClaudeSkills.ts";
 import { compileClaudeModelSelection } from "../../claudeModelOptions.ts";
 import * as ServerConfig from "../../config.ts";
 import { expandHomePath } from "../../pathExpansion.ts";
@@ -2635,11 +2640,18 @@ const isClaudeSignInRefusal = (error: string | undefined, detail: string): boole
   (error === "authentication_failed" && !CLAUDE_EDGE_BLOCK_PATTERN.test(detail)) ||
   (error !== undefined && CLAUDE_CREDENTIAL_REJECTED_PATTERN.test(detail));
 
+function resultDetailText(message: SDKResultMessage, failureHint?: string): string {
+  return [failureHint, message.subtype === "success" ? message.result : message.errors.join("\n")]
+    .filter((text): text is string => typeof text === "string" && text.trim().length > 0)
+    .join("\n");
+}
+
 function providerFailureFromResult(
   message: SDKResultMessage,
   failureHint?: string,
   usageLimited = false,
   authenticationFailure?: string,
+  routerCooldown?: boolean,
 ): OrchestrationV2ProviderFailure | null {
   if (authenticationFailure)
     return makeProviderFailure({
@@ -2648,10 +2660,16 @@ function providerFailureFromResult(
       code: "claude_access_denied",
       retryable: false,
     });
+  const isRouterCooldown =
+    routerCooldown ??
+    (message.terminal_reason !== "blocking_limit" &&
+      !usageLimited &&
+      isClaudeRouterCooldownText(resultDetailText(message, failureHint)));
   const failureClass =
-    message.terminal_reason === "blocking_limit" ||
-    (message.subtype === "success" && message.api_error_status === 429) ||
-    usageLimited
+    !isRouterCooldown &&
+    (message.terminal_reason === "blocking_limit" ||
+      (message.subtype === "success" && message.api_error_status === 429) ||
+      usageLimited)
       ? "usage_limit"
       : "provider_error";
   if (isPromptTooLongResult(message)) {
@@ -2676,13 +2694,17 @@ function providerFailureFromResult(
   const structuredError = isOverloadedResult(message)
     ? "Claude API is overloaded (529). Try again shortly."
     : message.subtype === "success" && message.api_error_status === 429
-      ? "Claude API rate limit reached. Try again later."
+      ? isRouterCooldown
+        ? (failureHint ??
+          (message.result.trim() || "Model router deployment is in cooldown. Try again shortly."))
+        : "Claude API rate limit reached. Try again later."
       : terminalResultError(message.terminal_reason, failureHint);
   if (message.subtype !== "success") {
     return makeProviderFailure({
       message: listedError ?? structuredError ?? message.errors.join("\n"),
       code: message.subtype,
       class: failureClass,
+      ...(isRouterCooldown ? { retryable: true } : {}),
     });
   }
   if (!message.is_error && structuredError === undefined) {
@@ -2696,7 +2718,7 @@ function providerFailureFromResult(
         ? (message.terminal_reason ?? "sdk_result_error")
         : `api_error_${apiErrorStatus}`,
     class: failureClass,
-    retryable: apiErrorStatus === 429 || apiErrorStatus === 529 ? true : null,
+    retryable: isRouterCooldown || apiErrorStatus === 429 || apiErrorStatus === 529 ? true : null,
   });
 }
 
@@ -2913,7 +2935,58 @@ function formatClaudeUsageLimitWait(waitMs: number): string {
   return minutes === 0 ? `${hours}h` : `${hours}h ${minutes}m`;
 }
 
+// Observe root worker frames only. These are log records, never provider events
+// (which could count as progress). Only DirectorStore can confirm item.reported.
+function reviewToolDiagnostics(input: ProviderAdapter.ProviderAdapterV2TurnInput) {
+  if (!input.threadId.startsWith("director-worker:item:")) return undefined;
+  const tools = new Map<string, { name: string; emitted: boolean; closed: boolean }>();
+  // A long sequence of writes must leave room for the final submission.
+  const counts = { Write: 0, "mcp__t3-code__evidence_submit": 0 };
+  const perToolLimit = 64;
+  const log = (toolUseId: string | null, toolName: string, stage: string) =>
+    Effect.logInfo("director.review-tool", {
+      runId: input.runId,
+      attemptId: input.attemptId,
+      toolUseId,
+      toolName,
+      stage,
+    });
+  return {
+    observe(stage: "stream_start" | "tool_use", id: string, name: string) {
+      if (typeof id !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(id)) return Effect.void;
+      const tool = tools.get(id);
+      if (tool) {
+        // A reused ID with conflicting names cannot identify a later result.
+        if (tool.name !== name) tool.closed = true;
+        if (stage === "stream_start" || tool.emitted || tool.closed) return Effect.void;
+        tool.emitted = true;
+      } else {
+        // Keep tombstones until turn end so a replay cannot reopen a tool.
+        if (name !== "Write" && name !== "mcp__t3-code__evidence_submit") return Effect.void;
+        if (counts[name] > perToolLimit) return Effect.void;
+        counts[name]++;
+        if (counts[name] > perToolLimit) return log(null, name, "truncated");
+        tools.set(id, { name, emitted: stage === "tool_use", closed: false });
+      }
+      return log(id, name, stage);
+    },
+    result(id: string) {
+      const tool = tools.get(id);
+      if (!tool || tool.closed) return Effect.void;
+      tool.closed = true;
+      return log(id, tool.name, "tool_result");
+    },
+    finish: Effect.gen(function* () {
+      for (const [id, tool] of tools) {
+        if (!tool.emitted) yield* log(id, tool.name, "unmatched");
+      }
+      tools.clear();
+    }),
+  };
+}
+
 interface ActiveClaudeTurnContext {
+  readonly reviewTools: ReturnType<typeof reviewToolDiagnostics>;
   readonly input: ProviderAdapter.ProviderAdapterV2TurnInput;
   readonly nativeTurnId: string;
   nativeMessageCursor: string | null;
@@ -3230,6 +3303,152 @@ export interface ClaudeAdapterV2Options {
       request: ProviderContinuationRequests.ProviderContinuationRequest,
     ) => Effect.Effect<void>;
   };
+  /**
+   * Maximum elapsed wall time a turn may spend stuck in consecutive `api_retry`
+   * loops without producing assistant output before failing cleanly.
+   */
+  readonly apiRetryMaxElapsedMs?: number;
+}
+
+const DEFAULT_CLAUDE_API_RETRY_MAX_ELAPSED_MS = 10 * 60_000;
+const MAX_CLAUDE_API_RETRY_MAX_ELAPSED_MS = 45 * 60_000;
+const CLAUDE_API_RETRY_TIMEOUT_MULTIPLIER = 2;
+
+const ClaudeSettingsEnvFile = fromLenientJson(
+  Schema.Struct({
+    env: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
+  }),
+);
+const decodeClaudeSettingsEnvFile = Schema.decodeUnknownEffect(ClaudeSettingsEnvFile);
+
+function parsePositiveTimeoutMs(value: unknown): number | undefined {
+  if (typeof value === "number") {
+    return Number.isFinite(value) && value > 0 ? Math.trunc(value) : undefined;
+  }
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  if (!/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    return undefined;
+  }
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : undefined;
+}
+
+function readClaudeSettingsEnv(filePath: string) {
+  return Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const raw = yield* fileSystem
+      .readFileString(filePath)
+      .pipe(Effect.orElseSucceed(() => undefined));
+    if (raw === undefined) {
+      return undefined;
+    }
+    const decoded = yield* decodeClaudeSettingsEnvFile(raw).pipe(
+      Effect.orElseSucceed(() => undefined),
+    );
+    return decoded?.env;
+  });
+}
+
+function pickConfiguredEnvValue(
+  key: string,
+  sources: ReadonlyArray<Readonly<Record<string, unknown>> | undefined>,
+): unknown {
+  for (const source of sources) {
+    if (source === undefined) continue;
+    const value = source[key];
+    if (typeof value === "string") {
+      if (value.trim().length > 0) return value;
+    } else if (value !== undefined) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
+export function claudeApiRetryMaxElapsedMsFromEnv(
+  environment: Readonly<Record<string, unknown>>,
+): number {
+  const apiTimeoutMs = parsePositiveTimeoutMs(environment.API_TIMEOUT_MS);
+  const firstByteTimeoutMs = parsePositiveTimeoutMs(
+    environment.CLAUDE_STREAM_FIRST_BYTE_TIMEOUT_MS,
+  );
+  const configuredTimeoutMs = Math.max(apiTimeoutMs ?? 0, firstByteTimeoutMs ?? 0);
+  if (configuredTimeoutMs <= 0) {
+    return DEFAULT_CLAUDE_API_RETRY_MAX_ELAPSED_MS;
+  }
+  return Math.min(
+    MAX_CLAUDE_API_RETRY_MAX_ELAPSED_MS,
+    Math.max(
+      DEFAULT_CLAUDE_API_RETRY_MAX_ELAPSED_MS,
+      configuredTimeoutMs * CLAUDE_API_RETRY_TIMEOUT_MULTIPLIER,
+    ),
+  );
+}
+
+const resolveClaudeApiRetryMaxElapsedMs = Effect.fn(
+  "ClaudeAdapterV2.resolveClaudeApiRetryMaxElapsedMs",
+)(function* (input: {
+  readonly settings: Pick<ClaudeSettings, "homePath">;
+  readonly environment: NodeJS.ProcessEnv;
+  readonly cwd: string | null;
+}) {
+  const path = yield* Path.Path;
+  const configDirPath = yield* resolveClaudeConfigDirPath(
+    input.settings,
+    input.environment,
+    input.cwd ?? undefined,
+  );
+  const userSettingsEnv = yield* readClaudeSettingsEnv(path.join(configDirPath, "settings.json"));
+  const localSettingsEnv = yield* readClaudeSettingsEnv(
+    path.join(configDirPath, "settings.local.json"),
+  );
+  const sources = [input.environment, localSettingsEnv, userSettingsEnv] as const;
+  return claudeApiRetryMaxElapsedMsFromEnv({
+    API_TIMEOUT_MS: pickConfiguredEnvValue("API_TIMEOUT_MS", sources),
+    CLAUDE_STREAM_FIRST_BYTE_TIMEOUT_MS: pickConfiguredEnvValue(
+      "CLAUDE_STREAM_FIRST_BYTE_TIMEOUT_MS",
+      sources,
+    ),
+  });
+});
+
+function isClaudeStreamProgressEvent(event: SDKPartialAssistantMessage["event"]): boolean {
+  switch (event.type) {
+    case "content_block_start":
+      return true;
+    case "content_block_delta":
+      switch (event.delta.type) {
+        case "text_delta":
+          return event.delta.text.length > 0;
+        case "thinking_delta":
+          return event.delta.thinking.length > 0;
+        case "input_json_delta":
+          return event.delta.partial_json.length > 0;
+        case "citations_delta":
+          return true;
+        default:
+          return false;
+      }
+    default:
+      return false;
+  }
+}
+
+function isClaudeThinkingTokensProgressMessage(message: SDKMessage): boolean {
+  if (message.type !== "system") {
+    return false;
+  }
+  const subtype: unknown = Reflect.get(message, "subtype");
+  if (subtype !== "thinking_tokens") {
+    return false;
+  }
+  const estimatedTokens: unknown = Reflect.get(message, "estimated_tokens");
+  return (
+    typeof estimatedTokens === "number" && Number.isFinite(estimatedTokens) && estimatedTokens > 0
+  );
 }
 
 export function makeClaudeAdapterV2(
@@ -3286,6 +3505,16 @@ export function makeClaudeAdapterV2(
       function* (input: ProviderAdapter.ProviderAdapterV2OpenSessionInput) {
         const sessionScope = yield* Effect.scope;
         const now = yield* DateTime.now;
+        const apiRetryMaxElapsedMs =
+          adapterOptions.apiRetryMaxElapsedMs ??
+          (yield* resolveClaudeApiRetryMaxElapsedMs({
+            settings: adapterOptions.settings,
+            environment: adapterOptions.environment,
+            cwd: input.runtimePolicy.cwd,
+          }).pipe(
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+          ));
         const session = providerSession({
           providerSessionId: input.providerSessionId,
           providerInstanceId: adapterOptions.instanceId,
@@ -3552,8 +3781,9 @@ export function makeClaudeAdapterV2(
         const emitProviderEvent = (event: ProviderAdapter.ProviderAdapterV2Event) =>
           Queue.offer(events, event).pipe(Effect.asVoid);
 
-        // Claude emits retry progress but no recovered frame; the next
-        // assistant message is the first reliable evidence of recovery.
+        // Claude emits retry progress but no recovered frame; genuine streamed
+        // content/reasoning progress (excluding keepalive pings and stream
+        // close/abort frames) or the next assistant message proves recovery.
         const completeProviderRetry = Effect.fn("ClaudeAdapterV2.completeProviderRetry")(function* (
           context: ActiveClaudeTurnContext,
           updatedAt: DateTime.Utc,
@@ -5091,6 +5321,7 @@ export function makeClaudeAdapterV2(
           readonly threadDisposition?: "reusable" | "broken";
           readonly result?: SDKResultMessage;
         }) {
+          if (input.context.reviewTools) yield* input.context.reviewTools.finish;
           yield* reasoningDeltas.flushTurn(input.context.nativeTurnId);
           if (input.result !== undefined) {
             recordClaudeReportedContextWindows(reportedContextWindows, input.result);
@@ -5880,10 +6111,30 @@ export function makeClaudeAdapterV2(
             yield* input.query.close.pipe(Effect.ignore);
           });
 
+          if (
+            input.replayed !== true &&
+            ((message.type === "stream_event" && isClaudeStreamProgressEvent(message.event)) ||
+              isClaudeThinkingTokensProgressMessage(message)) &&
+            (yield* Ref.get(providerRetries)).has(context.providerTurnId)
+          ) {
+            yield* completeProviderRetry(context, yield* DateTime.now);
+          }
+
           // Subagent narration belongs to its child thread, never the parent log.
           if (message.type === "stream_event" && !message.parent_tool_use_id) {
             const event = message.event;
             const reasoning = context.reasoning;
+            if (
+              context.reviewTools &&
+              event.type === "content_block_start" &&
+              event.content_block.type === "tool_use"
+            ) {
+              yield* context.reviewTools.observe(
+                "stream_start",
+                event.content_block.id,
+                event.content_block.name,
+              );
+            }
             if (event.type === "message_start" || event.type === "content_block_start") {
               context.proseGuard = new RepeatedProseGuard();
             }
@@ -6115,10 +6366,40 @@ export function makeClaudeAdapterV2(
             const itemOrdinal =
               previous?.itemOrdinal ??
               (yield* resolveItemOrdinal(context, `terminal-failure:${context.providerTurnId}`));
+            const startedAt = previous?.startedAt ?? updatedAt;
+            const retryElapsedMs =
+              DateTime.toEpochMillis(updatedAt) - DateTime.toEpochMillis(startedAt);
+            if (
+              previous !== undefined &&
+              apiRetryMaxElapsedMs > 0 &&
+              retryElapsedMs >= apiRetryMaxElapsedMs
+            ) {
+              liveQuery.stopping = true;
+              yield* Ref.update(providerRetries, (current) => {
+                if (!current.has(context.providerTurnId)) return current;
+                const updated = new Map(current);
+                updated.delete(context.providerTurnId);
+                return updated;
+              });
+              const elapsedMinutes = Math.max(1, Math.round(retryElapsedMs / 60_000));
+              yield* finalizeActiveTurn({
+                context,
+                status: "failed",
+                completedAt: updatedAt,
+                failure: makeProviderFailure({
+                  message: `Stopped retrying after ${elapsedMinutes}m of repeated provider retries (${failure.message})`,
+                  code: "api_retry_timeout",
+                  class: failure.class,
+                  retryable: true,
+                }),
+              });
+              yield* input.query.close.pipe(Effect.ignore);
+              return;
+            }
             const state: ActiveClaudeProviderRetry = {
               retry,
               failure,
-              startedAt: previous?.startedAt ?? updatedAt,
+              startedAt,
               itemOrdinal,
             };
             yield* Ref.update(providerRetries, (current) => {
@@ -6430,8 +6711,11 @@ export function makeClaudeAdapterV2(
             }
           }
 
+          const reviewTools =
+            parentToolUseIdFromSdkMessage(message) === null ? context.reviewTools : undefined;
           const toolPresentations = claudeToolPresentationsFromAssistantMessage(message);
           for (const toolUse of claudeToolUseBlocksFromAssistantMessage(message)) {
+            if (reviewTools) yield* reviewTools.observe("tool_use", toolUse.id, toolUse.name);
             const nativeToolInput = claudeNativeToolInputFromUnknown(toolUse.input);
             if (toolUse.name === "Agent") {
               rememberClaudeSubagentLaunch(
@@ -6471,6 +6755,7 @@ export function makeClaudeAdapterV2(
           }
 
           for (const { toolResult, output } of claudeToolResultEntriesFromMessage(message)) {
+            if (reviewTools) yield* reviewTools.result(toolResult.tool_use_id);
             const subagent = context.subagentsByToolUseId.get(toolResult.tool_use_id);
             // A resume task_started reuses the resuming tool call's
             // tool_use_id (e.g. SendMessage), whose tool_result only
@@ -6730,8 +7015,17 @@ export function makeClaudeAdapterV2(
               next.delete(context.providerTurnId);
               return next;
             });
+            const failureDetailText = resultDetailText(
+              message,
+              context.latestAssistantErrorMessage,
+            );
+            const routerCooldown =
+              context.rejectedRateLimitTypes.size === 0 &&
+              message.terminal_reason !== "blocking_limit" &&
+              isClaudeRouterCooldownText(failureDetailText);
             const usageLimited =
               context.authenticationFailureMessage === undefined &&
+              !routerCooldown &&
               // A rejected limit earlier in the session must not relabel a conversation that
               // simply no longer fits the model.
               !isPromptTooLongResult(message) &&
@@ -6753,18 +7047,14 @@ export function makeClaudeAdapterV2(
               resetTimes.length > 0 && resetTimes.every((time) => time !== null)
                 ? resetTimes.reduce((latest, time) => (time! > latest ? time! : latest), "")
                 : null;
-            // Without a rate-limit event the notice's own "resets 5am (UTC)" is
-            // the only reset time; without one, nothing retries the thread.
+            // Without a rate-limit event the notice's own "resets 5am (UTC)" or a
+            // gateway retry duration ("Try again in 60 seconds") is the only reset
+            // time; without one, nothing retries the thread.
             const resetAt =
               reportedResetAt ??
               (resetTimes.length === 0
                 ? claudeResetTimeFromText(
-                    [
-                      context.latestAssistantErrorMessage,
-                      message.subtype === "success" ? message.result : undefined,
-                    ]
-                      .filter((text): text is string => typeof text === "string")
-                      .join("\n"),
+                    failureDetailText,
                     DateTime.toEpochMillis(yield* DateTime.now),
                   )
                 : null);
@@ -6775,6 +7065,7 @@ export function makeClaudeAdapterV2(
                   failureHint,
                   usageLimited,
                   context.authenticationFailureMessage,
+                  routerCooldown,
                 );
             const limitScope =
               resultFailure?.class === "usage_limit"
@@ -6793,7 +7084,12 @@ export function makeClaudeAdapterV2(
                     resetAt,
                     ...(limitScope === undefined ? {} : { limitScope }),
                   }
-                : resultFailure;
+                : resultFailure !== null && routerCooldown && resetAt !== null
+                  ? {
+                      ...resultFailure,
+                      resetAt,
+                    }
+                  : resultFailure;
             yield* finalizeActiveTurn({
               context,
               status: interrupted ? "interrupted" : terminalStatusFromResult(message, failureHint),
@@ -7655,6 +7951,7 @@ export function makeClaudeAdapterV2(
             yield* rememberProviderThread(turnInput.providerThread);
             const context: ActiveClaudeTurnContext = {
               input: turnInput,
+              reviewTools: reviewToolDiagnostics(turnInput),
               nativeTurnId,
               nativeMessageCursor: null,
               providerTurnId,

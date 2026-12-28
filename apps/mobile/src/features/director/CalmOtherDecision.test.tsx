@@ -10,6 +10,7 @@ import { create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, expect, it, vi } from "vite-plus/test";
 
 import { taskItem } from "../tasks/taskFixtures.test-support";
+import type { DecisionSession } from "./CalmBoardRow";
 import { CalmOtherDecision, type OtherDecisionSource } from "./CalmOtherDecision";
 import { otherDecisionHiddenKey, otherDecisionKey } from "./otherDecision.logic";
 
@@ -17,6 +18,8 @@ const mocks = vi.hoisted(() => ({
   answer: vi.fn(),
   alert: vi.fn(),
   directorRun: vi.fn(),
+  platform: { OS: "ios" as "ios" | "android" },
+  directorPending: null as string | null,
   directorNotice: null as {
     readonly key: string;
     readonly tone: "error" | "info";
@@ -25,6 +28,8 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock("react-native", () => ({
   Alert: { alert: mocks.alert },
+  KeyboardAvoidingView: "aside",
+  Platform: mocks.platform,
   View: "div",
   Modal: "section",
   Text: "span",
@@ -52,7 +57,7 @@ vi.mock("../tasks/TaskCard", () => ({ TaskCard: () => null }));
 vi.mock("./useDirector", () => ({
   useDirectorCommand: () => ({
     run: mocks.directorRun,
-    pending: null,
+    pending: mocks.directorPending,
     notice: mocks.directorNotice,
   }),
 }));
@@ -89,7 +94,11 @@ const spend: SpendApproval = {
 };
 let renderer: ReactTestRenderer | undefined;
 
-async function render(source: OtherDecisionSource, onOpen = vi.fn()) {
+function makeSession(): DecisionSession {
+  return { drafts: new Map(), submitted: new Set() };
+}
+
+async function render(source: OtherDecisionSource, onOpen = vi.fn(), session?: DecisionSession) {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   mocks.answer.mockResolvedValue({ _tag: "Success" });
   await act(() => {
@@ -97,6 +106,7 @@ async function render(source: OtherDecisionSource, onOpen = vi.fn()) {
       <CalmOtherDecision
         source={source}
         environmentId={environmentId}
+        session={session}
         agents={new Map()}
         nowMs={nowMs}
         device={device}
@@ -123,6 +133,7 @@ afterEach(async () => {
   await act(() => renderer?.unmount());
   renderer = undefined;
   mocks.directorNotice = null;
+  mocks.platform.OS = "ios";
   vi.clearAllMocks();
   vi.unstubAllGlobals();
 });
@@ -504,4 +515,284 @@ it("shows Open Thread consistently on collapsed approval rows and opens the thre
   await render({ kind: "approval", approval: spend }, onOpen);
   await press(/^Open Thread,/);
   expect(onOpen).toHaveBeenCalledExactlyOnceWith(spend.threadId);
+});
+
+it("preserves a spend note across Open Thread dismiss and reopen, opens the note field by default, and clears it after submit", async () => {
+  const session = makeSession();
+  const onOpen = vi.fn();
+  const draftKey = JSON.stringify([environmentId, "spend", spend.id]);
+
+  await render({ kind: "approval", approval: spend }, onOpen, session);
+  await press(/^Review,/);
+  await press("Add a Note");
+  await act(() =>
+    renderer!.root.findByType("input").props.onChangeText("Use the approved print quote"),
+  );
+  expect(session.drafts.get(draftKey)).toBe("Use the approved print quote");
+
+  // Open Thread inside the sheet dismisses the modal and navigates away.
+  await press("Open Thread");
+  expect(onOpen).toHaveBeenCalledExactlyOnceWith(spend.threadId);
+  expect(renderer!.root.findAllByType("section")).toHaveLength(0);
+
+  // Reopening restores the note with the input expanded immediately.
+  await press(/^Review,/);
+  const input = renderer!.root.findByType("input");
+  expect(input.props.value).toBe("Use the approved print quote");
+  expect(
+    renderer!.root.findAllByType("button").map((node) => node.props.accessibilityLabel),
+  ).not.toContain("Add a Note");
+
+  // Submitting clears the draft from the session.
+  await press("Approve");
+  const confirm = mocks.alert.mock.calls[0]![2].find(
+    (choice: { text: string }) => choice.text === "Approve",
+  );
+  await act(async () => confirm.onPress());
+  expect(mocks.answer).toHaveBeenCalledExactlyOnceWith({
+    environmentId,
+    input: {
+      _tag: "spend",
+      id: spend.id,
+      decision: "approve",
+      note: "Use the approved print quote",
+    },
+  });
+  expect(session.drafts.has(draftKey)).toBe(false);
+});
+
+it("clears a saved spend draft when explicitly closed from More Actions", async () => {
+  const session = makeSession();
+  const draftKey = JSON.stringify([environmentId, "spend", spend.id]);
+
+  await render({ kind: "approval", approval: spend }, vi.fn(), session);
+  await press(/^Review,/);
+  await press("Add a Note");
+  await act(() => renderer!.root.findByType("input").props.onChangeText("Hold until Friday"));
+  expect(session.drafts.get(draftKey)).toBe("Hold until Friday");
+
+  await press("Dismiss Sheet");
+  await press(/^More Actions/);
+  await press("Close");
+  expect(mocks.answer).toHaveBeenCalledExactlyOnceWith({
+    environmentId,
+    input: { _tag: "spend", id: spend.id, decision: "deny" },
+  });
+  expect(session.drafts.has(draftKey)).toBe(false);
+});
+
+it("preserves Team Inbox draft text and This Client Only scope across onRequestClose and Done, and clears them on submit", async () => {
+  mocks.directorRun.mockResolvedValue({ externalSharedAnswerSaved: null });
+  const session = makeSession();
+  const question = {
+    id: "rq-draft-1",
+    clientName: "Foxtrot Events",
+    channel: "EMAIL",
+    clientMessage: "Can we add a second photographer?",
+    question: "What should Team Inbox tell Foxtrot Events?",
+    proposedReply: "Yes, we can add a second shooter for $450.",
+    reasons: [],
+    ageMinutes: 15,
+    urgent: false,
+    createdAt: at,
+    recentMessages: [],
+  };
+  const draftKey = JSON.stringify([environmentId, "externalInbox", question.id]);
+
+  await render({ kind: "externalInbox", question: question as never }, vi.fn(), session);
+  await press(/^Answer,/);
+  await act(() =>
+    renderer!.root
+      .findByType("input")
+      .props.onChangeText("Offer a second shooter for this wedding only."),
+  );
+  await press("Remember for Future Clients");
+  expect(
+    renderer!.root.findAllByType("button").map((node) => node.props.accessibilityLabel),
+  ).toContain("This Client Only");
+  expect(session.drafts.has(draftKey)).toBe(true);
+
+  // Hardware back / gesture dismiss (onRequestClose) unmounts the sheet.
+  await act(() => renderer!.root.findByType("section").props.onRequestClose());
+  expect(renderer!.root.findAllByType("section")).toHaveLength(0);
+
+  // Reopen and verify both answer text and This Client Only scope survived.
+  await press(/^Answer,/);
+  expect(renderer!.root.findByType("input").props.value).toBe(
+    "Offer a second shooter for this wedding only.",
+  );
+  expect(
+    renderer!.root.findAllByType("button").map((node) => node.props.accessibilityLabel),
+  ).toContain("This Client Only");
+
+  // Dismiss via Done button and reopen again.
+  await press("Dismiss Sheet");
+  expect(renderer!.root.findAllByType("section")).toHaveLength(0);
+  await press(/^Answer,/);
+  expect(renderer!.root.findByType("input").props.value).toBe(
+    "Offer a second shooter for this wedding only.",
+  );
+  expect(
+    renderer!.root.findAllByType("button").map((node) => node.props.accessibilityLabel),
+  ).toContain("This Client Only");
+
+  // Submitting sends the restored text and scope and clears the session draft.
+  await press("Send Answer");
+  expect(mocks.directorRun).toHaveBeenCalledWith(
+    {
+      _tag: "external_inbox.answer",
+      questionId: question.id,
+      answer: "Offer a second shooter for this wedding only.",
+      thisClientOnly: true,
+    },
+    expect.objectContaining({ key: `externalInbox:${question.id}` }),
+  );
+  expect(session.drafts.has(draftKey)).toBe(false);
+});
+
+it("clears a saved Team Inbox draft and scope after 2-step No Reply Needed dismissal", async () => {
+  mocks.directorRun.mockResolvedValue({});
+  const session = makeSession();
+  const question = {
+    id: "rq-draft-2",
+    clientName: "Hotel Plaza",
+    channel: "SMS",
+    clientMessage: "All set, thanks!",
+    question: "Anything else for Hotel Plaza?",
+    proposedReply: null,
+    reasons: [],
+    ageMinutes: 10,
+    urgent: false,
+    createdAt: at,
+    recentMessages: [],
+  };
+  const draftKey = JSON.stringify([environmentId, "externalInbox", question.id]);
+
+  await render({ kind: "externalInbox", question: question as never }, vi.fn(), session);
+  await press(/^Answer,/);
+  await act(() =>
+    renderer!.root.findByType("input").props.onChangeText("Already handled by phone"),
+  );
+  await press("Remember for Future Clients");
+  expect(session.drafts.has(draftKey)).toBe(true);
+
+  await press("No Reply Needed");
+  await press("Tap Again to Confirm No Reply Needed");
+  expect(mocks.directorRun).toHaveBeenCalledWith(
+    {
+      _tag: "external_inbox.answer",
+      questionId: question.id,
+      answer: "Already handled by phone",
+      thisClientOnly: true,
+      noReplyNeeded: true,
+    },
+    expect.objectContaining({ key: `externalInbox:dismiss:${question.id}` }),
+  );
+  expect(session.drafts.has(draftKey)).toBe(false);
+});
+
+it("enables height keyboard avoidance on Android modal sheets without double-offsetting iOS", async () => {
+  mocks.platform.OS = "android";
+  await render({ kind: "approval", approval: spend });
+  await press(/^Review,/);
+  expect(renderer!.root.findByType("aside").props.behavior).toBe("height");
+
+  await act(() => renderer?.unmount());
+  renderer = undefined;
+
+  mocks.platform.OS = "ios";
+  await render({ kind: "approval", approval: spend });
+  await press(/^Review,/);
+  expect(renderer!.root.findByType("aside").props.behavior).toBeUndefined();
+});
+
+it("retains spend and Team Inbox drafts on failed submit and isolates drafts per item ID", async () => {
+  const session = makeSession();
+
+  // Failed spend submit retains the note draft.
+  await render({ kind: "approval", approval: spend }, vi.fn(), session);
+  mocks.answer.mockResolvedValue({ _tag: "Failure" });
+  await press(/^Review,/);
+  await press("Add a Note");
+  await act(() =>
+    renderer!.root.findByType("input").props.onChangeText("Hold until invoice arrives"),
+  );
+  await press("Approve");
+  const buttons = mocks.alert.mock.calls.at(-1)?.[2] as Array<{ onPress?: () => void }>;
+  await act(async () => {
+    buttons[1]?.onPress?.();
+  });
+  expect(session.drafts.get(JSON.stringify([environmentId, "spend", spend.id]))).toBe(
+    "Hold until invoice arrives",
+  );
+
+  await act(() => renderer?.unmount());
+  renderer = undefined;
+
+  // Failed Team Inbox submit retains draft text + scope and does not leak to another question ID.
+  mocks.directorRun.mockResolvedValue(null);
+  const questionA = {
+    id: "rq-fail-a",
+    clientName: "Alpha Weddings",
+    channel: "Email",
+    clientMessage: "Can we change the start time?",
+    question: "What should Team Inbox tell Alpha Weddings?",
+    proposedReply: null,
+    reasons: [],
+    ageMinutes: 5,
+    urgent: false,
+    createdAt: at,
+    recentMessages: [],
+  };
+  const questionB = { ...questionA, id: "rq-fail-b", clientName: "Beta Events" };
+
+  await render({ kind: "externalInbox", question: questionA as never }, vi.fn(), session);
+  await press(/^Answer,/);
+  await act(() => renderer!.root.findByType("input").props.onChangeText("Start at 3pm for Alpha"));
+  await press("Remember for Future Clients");
+  await press("Send Answer");
+  expect(session.drafts.get(JSON.stringify([environmentId, "externalInbox", questionA.id]))).toBe(
+    JSON.stringify({ answer: "Start at 3pm for Alpha", thisClientOnly: true }),
+  );
+
+  await act(() => renderer?.unmount());
+  renderer = undefined;
+
+  await render({ kind: "externalInbox", question: questionB as never }, vi.fn(), session);
+  await press(/^Answer,/);
+  expect(renderer!.root.findByType("input").props.value).toBe("");
+  expect(
+    renderer!.root.findAllByType("button").map((node) => node.props.accessibilityLabel),
+  ).toContain("Remember for Future Clients");
+});
+
+it("keeps an in-flight Team Inbox send disabled after dismissing and reopening the sheet", async () => {
+  const session = makeSession();
+  const question = {
+    id: "rq-inflight-1",
+    clientName: "Cedar Hall",
+    channel: "Email",
+    clientMessage: "Is raw footage included?",
+    question: "What should Team Inbox tell Cedar Hall?",
+    proposedReply: null,
+    reasons: [],
+    ageMinutes: 8,
+    urgent: false,
+    createdAt: at,
+    recentMessages: [],
+  };
+  mocks.directorPending = `externalInbox:${question.id}`;
+
+  await render({ kind: "externalInbox", question: question as never }, vi.fn(), session);
+  await press(/^Answer,/);
+  await act(() =>
+    renderer!.root.findByType("input").props.onChangeText("Raw footage is an add-on."),
+  );
+  await press("Dismiss Sheet");
+  await press(/^Answer,/);
+
+  const sendingBtn = renderer!.root
+    .findAllByType("button")
+    .find((node) => node.props.accessibilityLabel === "Sending\u2026");
+  expect(sendingBtn?.props.disabled).toBe(true);
 });

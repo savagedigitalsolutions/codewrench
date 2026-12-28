@@ -33,7 +33,8 @@ export interface SidebarThreadHeaderProps {
   projectScope: ReactNode;
   onNewProject: () => void;
   /** Receives the click so Shift+click can skip the project picker. */
-  onNewThread: (event: ReactMouseEvent) => void;
+  /** Left out when the sidebar shows its own New Session button. */
+  onNewThread: ((event: ReactMouseEvent) => void) | undefined;
   newThreadDisabled: boolean;
   newThreadShortcutLabel: string | null | undefined;
   newThreadInProjectShortcutLabel: string | null | undefined;
@@ -82,10 +83,14 @@ export function SidebarThreadHeader({
 
   return (
     <div className="flex flex-col gap-1">
-      <div className="flex items-center gap-1">
+      {/* Without New Thread here there are more tools than fit beside a usable search field. */}
+      <div className={cn("flex gap-1", onNewThread ? "items-center" : "flex-col")}>
         <div
           ref={searchFieldRef}
-          className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-1.5 text-sm font-medium text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
+          className={cn(
+            "flex h-8 min-w-0 items-center gap-2 rounded-md px-2 py-1.5 text-sm font-medium text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground",
+            onNewThread && "flex-1",
+          )}
         >
           <SearchIcon className="size-4 shrink-0 text-(--sidebar-icon-color)" />
           <SidebarInput
@@ -138,26 +143,30 @@ export function SidebarThreadHeader({
               </SidebarHeaderIconButton>
             </>
           ) : null}
-          <SidebarHeaderIconButton
-            label="New thread"
-            tooltip={
-              showNewThreadInProjectHint ? (
-                <span className="flex flex-col gap-0.5">
-                  <span>{newThreadLabel}</span>
-                  <span className="text-muted-foreground">
-                    New thread in current project: Shift+click
-                    {newThreadInProjectShortcutLabel ? ` (${newThreadInProjectShortcutLabel})` : ""}
+          {onNewThread ? (
+            <SidebarHeaderIconButton
+              label="New thread"
+              tooltip={
+                showNewThreadInProjectHint ? (
+                  <span className="flex flex-col gap-0.5">
+                    <span>{newThreadLabel}</span>
+                    <span className="text-muted-foreground">
+                      New thread in current project: Shift+click
+                      {newThreadInProjectShortcutLabel
+                        ? ` (${newThreadInProjectShortcutLabel})`
+                        : ""}
+                    </span>
                   </span>
-                </span>
-              ) : (
-                newThreadLabel
-              )
-            }
-            disabled={newThreadDisabled}
-            onClick={onNewThread}
-          >
-            <SquarePenIcon />
-          </SidebarHeaderIconButton>
+                ) : (
+                  newThreadLabel
+                )
+              }
+              disabled={newThreadDisabled}
+              onClick={onNewThread}
+            >
+              <SquarePenIcon />
+            </SidebarHeaderIconButton>
+          ) : null}
         </div>
       </div>
     </div>

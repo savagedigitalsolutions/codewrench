@@ -1,3 +1,4 @@
+import { computerFailureMessage } from "@t3tools/client-runtime/state/computers";
 import type {
   ComputerImportSignInsResult,
   EnvironmentId,
@@ -36,7 +37,6 @@ import {
   signInProfileChoices,
   signInReadFailure,
 } from "./bringSignIns.logic";
-import { computerFailureMessage } from "./computers.logic";
 
 type Step =
   | { readonly kind: "profiles"; readonly choices: ReadonlyArray<SignInProfileChoice> | null }

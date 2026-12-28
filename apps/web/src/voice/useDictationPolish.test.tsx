@@ -11,6 +11,7 @@ afterEach(() => {
 });
 function fixture(request: Parameters<typeof useDictationPolish>[0]["request"]) {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  localStorage.setItem(polishModeStorageKey("account", "environment"), "cleanup");
   const node = document.createElement("div");
   document.body.append(node);
   const root = createRoot(node);
@@ -110,7 +111,7 @@ it.each(["manual", "session"] as const)(
     }
   },
 );
-it("remembers mode per account/environment and defaults unknown values to cleanup", async () => {
+it("remembers mode per account/environment and keeps unknown or inaccessible preferences verbatim", async () => {
   const f = fixture(async () => suggestion);
   try {
     await f.render();
@@ -118,11 +119,11 @@ it("remembers mode per account/environment and defaults unknown values to cleanu
       f.value.setMode("polished");
     });
     await f.render("two", "another-account");
-    expect(f.value.snapshot?.mode).toBe("cleanup");
+    expect(f.value.snapshot?.mode).toBe("verbatim");
     await f.render("three", "account");
     expect(f.value.snapshot?.mode).toBe("polished");
     expect(polishModeStorageKey("a:b", "c")).not.toBe(polishModeStorageKey("a", "b:c"));
-    expect(readPolishMode({ getItem: () => "unknown" }, "key")).toBe("cleanup");
+    expect(readPolishMode({ getItem: () => "unknown" }, "key")).toBe("verbatim");
     expect(
       readPolishMode(
         {
@@ -132,7 +133,7 @@ it("remembers mode per account/environment and defaults unknown values to cleanu
         },
         "key",
       ),
-    ).toBe("cleanup");
+    ).toBe("verbatim");
   } finally {
     await f.close();
   }

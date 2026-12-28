@@ -1,6 +1,7 @@
 import { assert, describe, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
 
+import { ProjectId } from "./baseSchemas.ts";
 import { ThreadMetadataMcpUpdateInput } from "./threadMetadataMcp.ts";
 
 const decodeUpdate = Schema.decodeUnknownSync(ThreadMetadataMcpUpdateInput);
@@ -35,12 +36,23 @@ describe("ThreadMetadataMcpUpdateInput", () => {
     assert.deepEqual(decodeUpdate({ action: "unlink_pull_request" }), {
       action: "unlink_pull_request",
     });
+    assert.deepEqual(decodeUpdate({ action: "move_project", projectId: "project-target" }), {
+      action: "move_project",
+      projectId: ProjectId.make("project-target"),
+    });
   });
 
   it("rejects missing action data and fields from another action", () => {
     assert.throws(() => decodeUpdate({ action: "rename" }));
     assert.throws(() => decodeUpdate({ action: "regenerate_title", title: "Not allowed" }));
     assert.throws(() => decodeUpdate({ action: "link_pull_request" }));
+    assert.throws(() => decodeUpdate({ action: "move_project" }));
+    assert.throws(() =>
+      decodeUpdate({ action: "move_project", projectId: "project-target", title: "Nope" }),
+    );
+    assert.throws(() =>
+      decodeUpdate({ action: "rename", title: "Valid", projectId: "project-target" }),
+    );
     assert.throws(() =>
       decodeUpdate({
         action: "unlink_pull_request",

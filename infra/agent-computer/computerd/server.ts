@@ -8,6 +8,7 @@ import * as NodeStreamPromises from "node:stream/promises";
 
 import type { Actions } from "./actions.ts";
 import type { CdpMux } from "./cdpMux.ts";
+import { type Clipboard, parseClipboardWriteInput } from "./clipboard.ts";
 import { resolveInHome } from "./files.ts";
 import { type ActionResult, type DisplaySize, parseAction } from "./protocol.ts";
 
@@ -29,6 +30,7 @@ export const CDP_UPGRADE = "computerd-cdp";
 
 const MAX_ACTION_BYTES = 64 * 1024;
 const MAX_FILE_BYTES = 100 * 1024 * 1024;
+const MAX_CLIPBOARD_BODY_BYTES = 24 * 1024 * 1024;
 
 export interface HealthReport {
   readonly ok: boolean;
@@ -42,6 +44,7 @@ export interface ServerOptions {
   readonly home: string;
   readonly display: DisplaySize;
   readonly actions: Pick<Actions, "perform" | "screenshot">;
+  readonly clipboard?: Clipboard;
   readonly cdp: CdpMux;
   /** Opens a connection to Xvnc's own unix socket inside the container. */
   readonly connectVnc: () => NodeNet.Socket;
@@ -156,6 +159,50 @@ export const createComputerServer = (options: ServerOptions) => {
     json(response, 405, { error: "GET or PUT." });
   };
 
+  const handleClipboard = async (
+    request: NodeHttp.IncomingMessage,
+    response: NodeHttp.ServerResponse,
+    knownHash: string | null,
+  ) => {
+    if (options.clipboard === undefined) {
+      json(response, 501, { error: "Clipboard is not enabled." });
+      return;
+    }
+    if (request.method === "GET") {
+      const content = await options.clipboard.read();
+      if (knownHash !== null && knownHash.length > 0 && content.hash === knownHash) {
+        response.writeHead(304, { "content-length": 0 });
+        response.end();
+        return;
+      }
+      json(response, 200, content);
+      return;
+    }
+    if (request.method === "POST") {
+      let body: unknown;
+      try {
+        body = JSON.parse((await readBody(request, MAX_CLIPBOARD_BODY_BYTES)).toString("utf8"));
+      } catch (error) {
+        const tooLarge = error instanceof Error && error.message === "too_large";
+        json(response, tooLarge ? 413 : 400, {
+          error: tooLarge
+            ? "Clipboard payload exceeds the maximum size."
+            : "Clipboard body must be valid JSON.",
+        });
+        return;
+      }
+      const parsed = parseClipboardWriteInput(body);
+      if (!parsed.ok) {
+        json(response, parsed.status, { error: parsed.message });
+        return;
+      }
+      const written = await options.clipboard.write(parsed.input);
+      json(response, 200, written);
+      return;
+    }
+    json(response, 405, { error: "GET or POST." });
+  };
+
   const server = NodeHttp.createServer((request, response) => {
     const url = new URL(request.url ?? "/", "http://computerd");
     const route = `${request.method} ${url.pathname}`;
@@ -167,6 +214,9 @@ export const createComputerServer = (options: ServerOptions) => {
       if (route === "POST /actions") return handleAction(request, response);
       if (url.pathname === "/files") {
         return handleFiles(request, response, url.searchParams.get("path") ?? "");
+      }
+      if (url.pathname === "/clipboard") {
+        return handleClipboard(request, response, url.searchParams.get("knownHash"));
       }
       json(response, 404, { error: "Unknown route." });
     };

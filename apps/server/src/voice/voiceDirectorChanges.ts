@@ -6,7 +6,7 @@ import type {
 } from "@t3tools/contracts";
 
 /**
- * Changes by voice. Each one is read back first and runs only after the owner says yes in a new
+ * Changes by voice. Each one is read back first and runs only after the owner explicitly confirms in a new
  * utterance within a minute. Spending, deleting data, client messages and secrets never run by
  * voice; those go to the owner's screen. Pure, so the confirmation rules are tested directly.
  */
@@ -31,6 +31,21 @@ export type ChangeCall =
       readonly title: string;
       readonly decision: "approve" | "retry" | "cancel";
       readonly readBackOverride?: string;
+      readonly note?: string;
+    }
+  | {
+      readonly tool: "reassign_item";
+      readonly itemId: DirectorItemId;
+      readonly title: string;
+      readonly agentId: string;
+      readonly agentName: string;
+      readonly waiting: boolean;
+    }
+  | {
+      readonly tool: "delegate_item";
+      readonly itemId: DirectorItemId;
+      readonly title: string;
+      readonly note?: string;
     }
   | { readonly tool: "retry_item"; readonly itemId: DirectorItemId; readonly title: string }
   | {
@@ -58,6 +73,8 @@ export type ChangeRequest =
       readonly query: string | null;
       readonly decision?: "approve" | "cancel";
     }
+  | { readonly tool: "reassign_item"; readonly agent: string }
+  | { readonly tool: "delegate_item" }
   | { readonly tool: "retry_item"; readonly query: string }
   | { readonly tool: "cancel_item"; readonly query: string }
   | { readonly tool: "pause_all" }
@@ -71,6 +88,7 @@ export interface PendingChange {
   readonly token: string;
   readonly call: ChangeCall;
   readonly readBack: string;
+  readonly itemRevision?: number;
   /** How many utterances the call had heard when the read-back was spoken. */
   readonly heardAtReadBack: number;
   readonly expiresAt: number;
@@ -102,13 +120,16 @@ const NEVER: ReadonlyArray<readonly [NeverByVoice, RegExp]> = [
   ],
   [
     "spending",
-    /\b(buy|purchase|pay|payment|spend|spending|order (?:a|an|the|more|new|some)|place an order|checkout|subscribe|subscription|upgrade (?:the |my |our )?(?:plan|account|subscription|tier)|refund|charge (?:the|a|my|their|card)|invoice|billing|pricing|price|prices|discount|budget)\b/,
+    /\b(buy|buying|purchase|purchasing|pay|paying|payment|spend|spending|order (?:a|an|the|more|new|some)|place an order|checkout|subscribe|(?:renew|upgrade|cancel|start|pay for|approve) (?:\w+ ){0,3}(?:plan|account|subscription|tier|billing)|refund|charge (?:the|a|my|their|card)|(?:pay|issue|create|approve) (?:the |an? |my |our )?invoice|(?:change|update|approve|raise|increase|set) (?:the |my |our )?(?:billing|pricing|price|prices|discount|budget))\b/,
   ],
   [
     "client_send",
-    /\b(send|sending|email|e mail|emails|sms|reply|respond|dm|publish|post|message (?:the|him|her|them|client|couple)|text (?:the|him|her|them|back|client|couple))\b/,
+    /\b(send (?:this|that|it)(?: one)?(?: now)?$|send(?:ing)? (?:\w+ ){0,4}(?:email|e mail|message|text|sms|dm|link|gallery|invoice|reply|quote|contract|proposal|to (?:the |a )?(?:client|couple|customer|him|her|them))|email(?:ing)? (?:the |a |my |our |him |her |them |client|couple)|e mail (?:the |a |my |our |him |her |them |client|couple)|sms (?:the |a |him |her |them |client|couple)|dm (?:the |a |him |her |them |client|couple)|publish(?:ing)? (?:the |a |this |that |to )?\w+|post(?:ing)? (?:the |a |this |that )?(?:to |on )?(?:instagram|facebook|tiktok|linkedin|twitter|x|social|blog|site)|reply(?:ing)? to (?:the |a )?(?:client|couple|customer|email|message|thread)|message (?:the|him|her|them|client|couple)|text (?:the|him|her|them|back|client|couple))\b/,
   ],
-  ["deleting", /\b(delete|deleting|erase|wipe|purge|destroy|drop|trash|remove all|clear out)\b/],
+  [
+    "deleting",
+    /\b(delete|deleting|erase|erasing|wipe|wiping|purge|purging|destroy|destroying|drop (?:the |all )?(?:table|tables|database|db|data|records|files|drafts)|trash (?:the |all )?(?:files|drafts|data|records)|remove all|clear out)\b/,
+  ],
 ];
 
 /** The kind of request that is never done by voice, or null. */
@@ -128,39 +149,107 @@ const QUESTION =
   /^(did|do|does|is|are|was|were|what|when|why|who|how|has|have|can|could|will|which)\b/;
 /** A question about a hard-stop topic is still a question; only requests are refused. */
 export const isRequest = (text: string) => !QUESTION.test(strip(text));
+const TOLD =
+  /^(?:(?:so|okay|ok|and|hey|hi|well|director)[, ]+)*(?:tell me (?:what|why|how|where|which|who|about|more)|explain|describe)\b/i;
+const THEN_MORE = /\b(?:and|then) (?!(?:what|why|how|when|where|which|who)\b)/i;
+/** Words that can only want an answer: "tell me what we should do", never "tell Sam", "tell me when it is done" or "and close it". */
+export const asksToBeTold = (text: string) => TOLD.test(text.trim()) && !THEN_MORE.test(text);
+
+export const CONFIRM_PROMPT = 'Say "Director, confirm" or say no to cancel.';
+
+// Match the complete raw utterance. Normalization must not strip a question, quote or qualifier.
+const DIRECTED_CONFIRMATION =
+  /^(?:hey[ ,]+)?director[ ,]+(?:yes[ ,]+)?(?:confirm(?: (?:it|that))?|go ahead|do it)[.!]?$/i;
+export const isDirectedConfirmation = (text: string) => DIRECTED_CONFIRMATION.test(text.trim());
 
 const YES =
   /^(yes|yeah|yep|yup|sure|confirm|confirmed|correct|do it|go ahead|go for it|please do|that's right|that is right|ok do it|okay do it|affirmative)(?: (?:go ahead|do it|please do))?$/;
+const CANCEL_NAMED = /^cancel (?!(?:that|it|this)(?: one)?$)\S/;
 const NO =
   /^(no|nope|stop|never ?mind|cancel|cancel that|cancel it|forget it|don't|do not|wait|hold on|scratch that)\b/;
 export const isYes = (text: string) => {
   const words = strip(text);
   return YES.test(words) && !/\b(no|not|don't|wait|but)\b/.test(words);
 };
-/** "Stop" and "never mind" drop only the change waiting for a yes, never running work. */
+const CORRECTS =
+  /^(?:no|nope|wait|hold on)(?: (?:no|sorry|wait))* (?:i (?:meant|mean|said|was (?:talking|asking) about)|the other (?:one|ones)\b)(?!.*\b(?:no|not|don't|stop|cancel|never ?mind|forget|leave|wait|nothing)\b)/;
+/**
+ * "No, I meant the other one" says what was wanted. It is still a no to whatever was waiting, so
+ * this only matters where nothing is.
+ */
+export const isCorrection = (text: string) => CORRECTS.test(strip(text));
+/** "Stop" and "never mind" drop only the change waiting for confirmation, never running work. */
 export const isNo = (text: string) => {
   const words = strip(text);
   if (/^wait (?:why|what|which|who|how|when|where|is|are|does|do|did|can|could|will)\b/.test(words))
     return false;
-  return NO.test(words) && !/^cancel (?!that$|it$|this$)\S/.test(words);
+  return NO.test(words) && !CANCEL_NAMED.test(words) && !STOP_ALL_WORK.test(words);
 };
 
-const NOT_A_SUBJECT = /^(that|it|this|everything|all|all work|the director|the board)$/;
+const EXPLICIT_STOP =
+  /^(?:stop|never ?mind|cancel(?: that| it| this)?|forget it|scratch that|hold on)\b/;
+/** The forms above that settle something, for a caller that needs to know which words those are. */
+export const DECIDING_FORMS: ReadonlyArray<RegExp> = [
+  DIRECTED_CONFIRMATION,
+  YES,
+  NO,
+  EXPLICIT_STOP,
+];
+/** Distinguishes explicit stop/cancel commands from conversational "no" answers to a Director question. */
+export const isExplicitStop = (text: string) => {
+  const words = strip(text);
+  return EXPLICIT_STOP.test(words) && !CANCEL_NAMED.test(words) && !STOP_ALL_WORK.test(words);
+};
+
+/** "All the agents", "all of them": the whole board, not an agent or an item called that. */
+const EVERY_ONE =
+  "(?:all (?:of )?(?:the |my |our |your |these |those )?(?:agents?|work|jobs|lanes|tasks|items)|all of (?:it|them|this|that)|them all|every (?:single )?(?:agent|job|lane|task|item)|everyone|everything)";
+/** An order about the work, where "stop" and "stop all of that" only take back what was said. */
+const STOP_ALL_WORK = new RegExp(`^stop (?!all of (?:it|this|that)\\b)${EVERY_ONE}\\b`);
+const NOT_A_SUBJECT = new RegExp(
+  `^(?:that|it|this|that one|this one|all|the director|the board|${EVERY_ONE})$`,
+);
 const PRONOUN_SUBJECT =
   /^(that|it|this|that one|this one|the latest|the pending one|the approval|the request)$/;
-const BOARD_TARGET = /^(everything|all|all work|the director|the board|all agents|work)$/;
+const BOARD_TARGET = new RegExp(`^(?:all|the director|the board|work|${EVERY_ONE})$`);
+const WHOLE_BOARD = new RegExp(
+  `^(?:(pause|freeze|hold) (?:${EVERY_ONE}|all|the director|the board|work)|(stop) ${EVERY_ONE}|(start|carry on|continue|resume|unpause|un pause) (?:${EVERY_ONE}|the director|the board))\\b(.*)$`,
+);
+
+/** Nothing in "pause everything for a minute" changes what is paused. "Except the gallery" does. */
+const WHOLE_BOARD_TAIL =
+  /^(?: (?:please|now|right now|immediately|at once|today|for (?:now|today|a (?:bit|minute|moment|second|while)|me)|on the board|that's running|until i (?:say(?: so)?|get back|tell you(?: otherwise)?)|again|thanks|thank you|then))*$/;
+
+/** "Approve the album but not the prints" is more than the shortcut for either half. */
+const QUALIFIED =
+  /^(?:pause|freeze|resume|unpause|un pause|cancel|kill|abort|retry|rerun|re run|restart|approve|allow|accept|sign off on|decline|deny|reject|refuse)\b.*\b(?:except|unless|but (?:not|only|keep|leave)|(?:only )?if|instead of|rather than)\b/;
+/** An item called "Refund if it rains" is no condition. */
+const outsideTitles = (text: string, titles: ReadonlyArray<string>) =>
+  titles.reduce((rest, title) => {
+    const name = clean(title);
+    return name === "" ? rest : ` ${rest} `.replace(` ${name} `, " it ").trim();
+  }, text);
+
+/** "Okay then, pause everything": what comes before the order adds nothing to it. */
+const BEFORE_AN_ORDER =
+  /^(?:(?:ok|okay|so|and|then|hey|please|director|now|right|alright|all right|well|oh|um|uh|also)\s+)+/;
 
 /** Maps an utterance to a change, or null when it is not one. */
-export const parseChangeIntent = (utterance: string): ChangeRequest | null => {
-  const text = strip(utterance);
+export const parseChangeIntent = (
+  utterance: string,
+  /** On a natural call, "to the board called X" names the item X. */
+  natural = false,
+  /** What the board's items are called, so that an "if" in a name is not taken for a condition. */
+  titles: ReadonlyArray<string> = [],
+): ChangeRequest | null => {
+  const text = strip(clean(utterance).replace(BEFORE_AN_ORDER, ""));
   if (!text || /^tell me about\b/.test(text)) return null;
-  if (
-    /^(pause|freeze|hold) (everything|all|all work|the director|the board|all agents|work)\b/.test(
-      text,
-    ) ||
-    /^stop (everything|all work|all agents)\b/.test(text)
-  )
-    return { tool: "pause_all" };
+  const wholeBoard = WHOLE_BOARD.exec(text);
+  if (wholeBoard) {
+    if (!WHOLE_BOARD_TAIL.test(wholeBoard[4]!)) return null;
+    return { tool: wholeBoard[3] ? "resume_all" : "pause_all" };
+  }
+  if (QUALIFIED.test(outsideTitles(text, titles))) return null;
   const pauseAgent = /^(?:pause|freeze) (?:the )?(.+)$/.exec(text)?.[1]?.trim();
   if (pauseAgent && !NOT_A_SUBJECT.test(pauseAgent) && !BOARD_TARGET.test(pauseAgent))
     return { tool: "pause_agent", agent: pauseAgent };
@@ -171,8 +260,6 @@ export const parseChangeIntent = (utterance: string): ChangeRequest | null => {
       return { tool: "resume_all" };
     if (!NOT_A_SUBJECT.test(target)) return { tool: "resume_agent", agent: target };
   }
-  if (/^(start|carry on|continue) (everything|all work|the director|the board)\b/.test(text))
-    return { tool: "resume_all" };
   const subject = (pattern: RegExp) => {
     const found = pattern.exec(text)?.[1]?.trim();
     return found && !NOT_A_SUBJECT.test(found) ? found : null;
@@ -180,9 +267,11 @@ export const parseChangeIntent = (utterance: string): ChangeRequest | null => {
   const cancel = subject(/^(?:cancel|kill|abort) (?:the )?(.+)$/);
   if (cancel) return { tool: "cancel_item", query: cancel };
   const retry =
-    subject(/^(?:retry|rerun|re run|restart) (?:the )?(.+)$/) ??
-    subject(/^(?:run|try|do) (?:the )?(.+?) again$/);
-  if (retry) return { tool: "retry_item", query: retry };
+    /^(?:retry|rerun|re run|restart) (?:the )?(.+)$/.exec(text)?.[1] ??
+    /^(?:run|try|do) (?:the )?(.+?) again$/.exec(text)?.[1];
+  if (retry && !BOARD_TARGET.test(retry)) return { tool: "retry_item", query: retry };
+  if (/^mark (?:it|this|that)(?: one| item)? (?:as )?(?:done|complete)$/.test(text))
+    return { tool: "answer_escalation", query: null };
   const approveRaw =
     /^(?:approve|allow|accept|sign off on|okay|ok) (?:the )?(.+)$/.exec(text)?.[1]?.trim() ??
     (/^go ahead(?: with (?:the )?(it|that|this|that one|this one))?$/.test(text) ? "it" : null);
@@ -197,11 +286,48 @@ export const parseChangeIntent = (utterance: string): ChangeRequest | null => {
     if (!NOT_A_SUBJECT.test(declineRaw))
       return { tool: "answer_escalation", query: declineRaw, decision: "cancel" };
   }
+  const assignment =
+    /^(?:assign|reassign|give|hand off|delegate) (?:it|this|that)(?: one| task| item)? to (.+)$/.exec(
+      text,
+    ) ??
+    /^(?:have|ask|get|tell) (.+?) (?:to )?(?:do|handle|take|work on|take care of) (?:it|this|that)(?: one| task| item)?$/.exec(
+      text,
+    );
+  if (assignment) {
+    const agent = assignment[1]!.replace(/^the /, "");
+    return agent === "director" ? { tool: "delegate_item" } : { tool: "reassign_item", agent };
+  }
+  if (
+    /^(?:(?:you )?(?:handle|take care of) (?:it|that|this)(?: one)?|(?:you )?make the call)$/.test(
+      text,
+    )
+  )
+    return { tool: "delegate_item" };
   const delegated = /^(?:have|ask|get|tell) (.+?) to (.+)$/.exec(text);
-  if (delegated) return { tool: "dispatch_item", agent: delegated[1]!, task: delegated[2]! };
+  if (delegated) {
+    const target = delegated[1]!.trim();
+    // Let direct instructions to the Director flow to the autonomous Voice Director LLM
+    // so it can message the Director's thread, open sessions, or coordinate multiple lanes.
+    if (/^(?:the )?director$/i.test(target)) return null;
+    return { tool: "dispatch_item", agent: target, task: delegated[2]! };
+  }
   const addressed = /^(?:have|ask|get|tell) (.+)$/.exec(text);
-  if (addressed)
+  if (addressed) {
+    if (/^(?:the )?director\b/i.test(addressed[1]!.trim())) return null;
     return { tool: "dispatch_item", agent: null, task: addressed[1]!, addressed: true };
+  }
+  // Never hijack requests to spin up/create an agent, session, or thread into a dumb board queue item;
+  // those belong to the autonomous Voice Director (launch_session / create_agent).
+  if (
+    /^(?:create|start|open|spin up|launch|make|add)\b/.test(text) &&
+    /\b(?:agent|specialist|worker|assistant|session|thread|chat|conversation)s?\b/.test(text)
+  ) {
+    return null;
+  }
+  const named = subject(
+    /^(?:dispatch|queue|queue up|add|create|start|put)(?: a| an| new| a new)?(?: item| task| job)(?: to| on| for)?(?: the| my| our)?(?: board| queue| backlog)(?: called| named| titled| saying| to| for) (.+)$/,
+  );
+  if (natural && named) return { tool: "dispatch_item", agent: null, task: named };
   const task = subject(
     /^(?:dispatch|queue|queue up|add|create|start|put)(?: a| an| new| a new)?(?: item| task| job| work| piece of work)?(?: to| for| called| that| on)? (.+?)(?: on the board| to the board)?$/,
   );
@@ -296,6 +422,11 @@ export const resolveChange = (
     if (found.length > 1) return { kind: "say", speech: which(found) };
     return found[0]!;
   };
+  const referencedItem = (): DirectorItem | Resolved =>
+    board.items.find((entry) => entry.id === context?.lastReferencedItemId) ?? {
+      kind: "say",
+      speech: "Which current board item do you mean?",
+    };
   const isItem = (value: DirectorItem | Resolved): value is DirectorItem => "id" in value;
   switch (request.tool) {
     case "pause_all":
@@ -361,28 +492,52 @@ export const resolveChange = (
         },
       };
     }
+    case "delegate_item":
+    case "reassign_item": {
+      const item = referencedItem();
+      if (!isItem(item)) return item;
+      if (
+        item.state !== "needs_owner" &&
+        !(request.tool === "reassign_item" && item.state === "queued")
+      )
+        return {
+          kind: "say",
+          speech: "That item is no longer waiting for a decision or assignment.",
+        };
+      if (item.questionKind === "allow" || neverByVoice(`${item.title} ${item.question ?? ""}`))
+        return {
+          kind: "screen",
+          reason: "hard_stop",
+          speech: "That decision needs your review on screen.",
+        };
+      if (request.tool === "delegate_item")
+        return {
+          kind: "call",
+          call: { tool: "delegate_item", itemId: item.id, title: item.title },
+        };
+      const matches = agents.filter(
+        (agent) => clean(agent.name).replace(/^the /, "") === request.agent,
+      );
+      if (matches.length !== 1)
+        return { kind: "say", speech: "Which agent should take it? Please use their full name." };
+      const agent = matches[0]!;
+      if (agent.id === item.laneAgentId)
+        return { kind: "say", speech: `${agent.name} already has ${quote(item.title)}.` };
+      return {
+        kind: "call",
+        call: {
+          tool: "reassign_item",
+          itemId: item.id,
+          title: item.title,
+          agentId: agent.id,
+          agentName: agent.name,
+          waiting: item.state === "needs_owner",
+        },
+      };
+    }
     case "answer_escalation": {
       const decision = request.decision ?? "approve";
-      let item: DirectorItem | Resolved;
-      if (request.query === null) {
-        const referenced = context?.lastReferencedItemId
-          ? board.items.find((entry) => entry.id === context.lastReferencedItemId)
-          : undefined;
-        const needs = board.items.filter((entry) => entry.state === "needs_owner");
-        if (referenced && referenced.state === "needs_owner") {
-          item = referenced;
-        } else if (needs.length === 1) {
-          item = needs[0]!;
-        } else if (needs.length > 1) {
-          item = { kind: "say", speech: which(needs) };
-        } else if (referenced) {
-          item = referenced;
-        } else {
-          item = { kind: "say", speech: "Nothing is waiting for approval right now." };
-        }
-      } else {
-        item = pick(request.query);
-      }
+      const item = request.query === null ? referencedItem() : pick(request.query);
       if (!isItem(item)) return item;
       if (item.state !== "needs_owner")
         return { kind: "say", speech: `${item.title} is not waiting for an answer.` };
@@ -410,7 +565,7 @@ export const resolveChange = (
       };
     }
     case "retry_item": {
-      const item = pick(request.query);
+      const item = PRONOUN_SUBJECT.test(request.query) ? referencedItem() : pick(request.query);
       if (!isItem(item)) return item;
       if (item.state === "needs_owner") {
         if (item.questionKind === "allow")
@@ -454,9 +609,10 @@ export const resolveChange = (
   }
 };
 
-/** The spoken read-back; the change runs only after a fresh yes. */
+/** The spoken read-back; the change runs only after a directed confirmation. */
 export const readBack = (call: ChangeCall, agents: ReadonlyArray<VoiceAgent>): string => {
-  const ask = "Say yes to confirm.";
+  const ask =
+    ("note" in call && call.note ? `With the note ${quote(call.note)}. ` : "") + CONFIRM_PROMPT;
   switch (call.tool) {
     case "dispatch_item": {
       const lane = agents.find((agent) => agent.id === call.laneAgentId)?.name;
@@ -464,8 +620,13 @@ export const readBack = (call: ChangeCall, agents: ReadonlyArray<VoiceAgent>): s
     }
     case "add_outcome":
       return `I'll add the outcome ${quote(call.title)} for the Director to plan. ${ask}`;
+    case "reassign_item":
+      return `I'll assign ${quote(call.title)} to ${call.agentName}.${call.waiting ? " The decision will still be yours." : ""} ${ask}`;
+    case "delegate_item":
+      return `I'll ask the Director to decide ${quote(call.title)}. ${ask}`;
     case "answer_escalation":
-      if (call.readBackOverride) return call.readBackOverride;
+      if (call.readBackOverride)
+        return call.readBackOverride.replace(/Say yes to confirm\.$/, CONFIRM_PROMPT);
       return call.decision === "approve"
         ? `I'll approve ${quote(call.title)}. ${ask}`
         : call.decision === "cancel"
@@ -502,15 +663,23 @@ export const toCommand = (call: ChangeCall): DirectorCommand => {
         title: call.title,
         detail: call.detail,
       };
-    case "answer_escalation":
-      return call.decision === "cancel"
-        ? {
-            _tag: "item.answer",
-            itemId: call.itemId,
-            decision: "cancel",
-            note: "Declined by voice.",
-          }
-        : { _tag: "item.answer", itemId: call.itemId, decision: call.decision };
+    case "reassign_item":
+      return { _tag: "item.reassign", itemId: call.itemId, laneAgentId: call.agentId };
+    case "delegate_item":
+      return {
+        _tag: "item.delegate_to_director",
+        itemId: call.itemId,
+        ...(call.note ? { note: call.note } : {}),
+      };
+    case "answer_escalation": {
+      const note = call.note ?? (call.decision === "cancel" ? "Declined by voice." : null);
+      return {
+        _tag: "item.answer",
+        itemId: call.itemId,
+        decision: call.decision,
+        ...(note ? { note } : {}),
+      };
+    }
     case "retry_item":
       return { _tag: "item.retry", itemId: call.itemId };
     case "cancel_item":
@@ -532,6 +701,10 @@ export const doneSpeech = (call: ChangeCall): string => {
       return `Done. ${quote(call.title)} is on the board.`;
     case "add_outcome":
       return `Done. ${quote(call.title)} is added as an outcome for the Director to plan.`;
+    case "reassign_item":
+      return `${call.agentName} now has ${quote(call.title)}.`;
+    case "delegate_item":
+      return `I asked the Director to decide ${quote(call.title)}.`;
     case "answer_escalation":
       return call.decision === "approve"
         ? `Done. I approved ${quote(call.title)}.`
@@ -557,11 +730,11 @@ export type ConfirmOutcome = "confirmed" | "expired" | "no_new_speech" | "unknow
 
 /**
  * `confirm(token)`: succeeds only for the change waiting now, within a minute of its read-back,
- * and only when the owner has spoken since the read-back. The voice model can never confirm for
- * them, because only the owner's own speech moves `heard`.
+ * and only on a later accepted turn. The caller checks directed authorization on the raw
+ * transcript before invoking this function. No speaker identity is inferred.
  */
 export const confirm = (
-  pending: PendingChange | null,
+  pending: Pick<PendingChange, "token" | "heardAtReadBack" | "expiresAt"> | null,
   token: string,
   heard: number,
   now: number,

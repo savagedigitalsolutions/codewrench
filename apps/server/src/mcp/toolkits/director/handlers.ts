@@ -1,8 +1,12 @@
+import { OrchestratorMcpFailure } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 
 import * as DirectorMcpService from "../../DirectorMcpService.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import { DirectorToolkit } from "./tools.ts";
+
+export const ITEM_CREATE_MODEL_REQUIRED_MESSAGE =
+  "Set jobKind (planning, build, review, copy, research or sweep) so the model guide picks the right model, or pass an explicit model pin.";
 
 const withService = <A, E>(
   run: (
@@ -36,7 +40,23 @@ const handlers = {
       service.command(scope, { _tag: "initiative.update", ...input }),
     ),
   item_create: (input) =>
-    withService((service, scope) => service.command(scope, { _tag: "item.create", ...input })),
+    Effect.gen(function* () {
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      if (!McpInvocationContext.holdsOrchestration(scope)) {
+        return yield* new OrchestratorMcpFailure({
+          code: "capability_denied",
+          message: "This MCP credential does not grant orchestration capabilities.",
+        });
+      }
+      if (input.jobKind == null && input.model == null) {
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: ITEM_CREATE_MODEL_REQUIRED_MESSAGE,
+        });
+      }
+      const service = yield* DirectorMcpService.DirectorMcpService;
+      return yield* service.command(scope, { _tag: "item.create", ...input });
+    }),
   item_close: (input) =>
     withService((service, scope) => service.command(scope, { _tag: "item.cancel", ...input })),
   item_assign: (input) =>

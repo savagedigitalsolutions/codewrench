@@ -2,7 +2,13 @@ import { ThreadDetailsControl } from "./ThreadDetailsControl";
 import { useNavigate } from "@tanstack/react-router";
 import { CalendarClockIcon, PencilIcon, PlayIcon, Settings2Icon } from "lucide-react";
 import { useState } from "react";
-import type { EnvironmentId, ScheduledTask, ThreadId } from "@t3tools/contracts";
+import {
+  describeScheduledTaskRunNow,
+  isScheduledTaskWaitingForCapacity,
+  type EnvironmentId,
+  type ScheduledTask,
+  type ThreadId,
+} from "@t3tools/contracts";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -97,8 +103,23 @@ export function ThreadAutomationsPanel(props: {
       input: { id: task.id },
     });
     setBusyTaskId(null);
-    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-      reportFailure("Could not run automation", squashAtomCommandFailure(result));
+    if (result._tag === "Failure") {
+      if (!isAtomCommandInterrupted(result)) {
+        reportFailure("Could not run automation", squashAtomCommandFailure(result));
+      }
+      return;
+    }
+    const waiting =
+      result.value.waitingForCapacity ?? isScheduledTaskWaitingForCapacity(result.value.task);
+    if (waiting) {
+      toastManager.add(
+        stackedThreadToast({
+          type: "info",
+          title: "Waiting for capacity",
+          description:
+            result.value.message ?? describeScheduledTaskRunNow(result.value.task).message,
+        }),
+      );
     }
   };
 

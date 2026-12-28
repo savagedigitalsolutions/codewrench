@@ -24,6 +24,7 @@ import {
   type ProviderThreadId,
   type ProviderTurnId,
   type RunAttemptId,
+  type RunId,
   type ThreadId,
   type OrchestrationV2MessagePresentation,
   MessageId,
@@ -51,6 +52,8 @@ import {
 import * as CheckpointService from "./CheckpointService.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "./IdAllocator.ts";
+import { LocalToolRepeatBreaker } from "./LocalToolRepeatBreaker.ts";
+import { isLocalProviderInstanceConfig } from "./RunAdmission.ts";
 import type {
   ProviderAdapterV2Event,
   ProviderAdapterV2RuntimePolicy,
@@ -159,6 +162,29 @@ export function selectInheritedBackgroundTurnItems(input: {
     !isSettledTurnItemStatus(turnItem.status)
       ? [{ id: turnItem.id, runId: turnItem.runId }]
       : [],
+  );
+}
+
+/**
+ * Whether earlier runs left something at work inside this provider thread's process, so that
+ * ending the process would stop it. Tasks CodeWrench handed to other threads run in sessions of
+ * their own and do not count.
+ */
+export function hasWorkInProcess(input: {
+  readonly providerThread: OrchestrationV2ProviderThread;
+  readonly runId: RunId;
+  readonly turnItems: ReadonlyArray<OrchestrationV2TurnItem>;
+}): boolean {
+  return (
+    (input.providerThread.pendingBackgroundTasks?.length ?? 0) > 0 ||
+    input.turnItems.some(
+      (item) =>
+        item.providerThreadId === input.providerThread.id &&
+        item.runId !== input.runId &&
+        backgroundCapableTurnItemTypes.has(item.type) &&
+        !(item.type === "subagent" && item.origin === "app_owned") &&
+        !isSettledTurnItemStatus(item.status),
+    )
   );
 }
 
@@ -544,6 +570,7 @@ export interface RunExecutionServiceV2StartRootRunInput {
   readonly shouldStartProviderTurn?: () => Effect.Effect<boolean, never>;
   readonly shouldFinalizeRun?: () => Effect.Effect<boolean, never>;
   readonly hasUnpairedRunInterruptRequest?: () => Effect.Effect<boolean, never>;
+  readonly stopSession?: (detail: string) => Effect.Effect<void, unknown>;
   readonly message: ProviderAdapterV2TurnMessage;
   readonly modelSelection: ModelSelection;
   readonly runtimePolicy: ProviderAdapterV2RuntimePolicy;
@@ -995,13 +1022,14 @@ export const layer: Layer.Layer<
             failure,
             threadDisposition: "reusable",
           });
-          const responseStreamingMode = yield* Effect.gen(function* () {
-            const responseStreamingMode = yield* serverSettings.getSettings.pipe(
-              Effect.map(
-                (settings) =>
-                  resolveProjectSettings(settings, input.appThread.projectId).settings
-                    .responseStreamingMode,
-              ),
+          const preparation = yield* Effect.gen(function* () {
+            const settings = yield* serverSettings.getSettings;
+            const responseStreamingMode = resolveProjectSettings(
+              settings,
+              input.appThread.projectId,
+            ).settings.responseStreamingMode;
+            const isLocalProvider = isLocalProviderInstanceConfig(
+              settings.providerInstances?.[input.run.providerInstanceId],
             );
             yield* checkpointService
               .captureBaseline({
@@ -1024,7 +1052,7 @@ export const layer: Layer.Layer<
             ) {
               return null;
             }
-            return responseStreamingMode;
+            return { responseStreamingMode, isLocalProvider };
           }).pipe(
             Effect.catchCause((cause) =>
               Effect.gen(function* () {
@@ -1070,9 +1098,11 @@ export const layer: Layer.Layer<
                 }),
             ),
           );
-          if (responseStreamingMode === null) {
+          if (preparation === null) {
             return;
           }
+          const { responseStreamingMode } = preparation;
+          const repeatBreaker = preparation.isLocalProvider ? new LocalToolRepeatBreaker() : null;
           const terminalEvent = yield* Ref.make<ProviderTerminalEvent | null>(null);
           const latestTurnItemOrdinal = yield* Ref.make(input.providerTurnOrdinal * 100);
           const latestProviderThread = yield* Ref.make(input.providerThread);
@@ -1127,7 +1157,10 @@ export const layer: Layer.Layer<
             ReadonlySet<OrchestrationV2TurnItem["id"]>
           >(new Set(inheritedBackgroundTurnItemsById.keys()));
           const openRunOwnedSubagents = yield* Ref.make(emptyOpenRunOwnedSubagentProjection());
-          const finalizeRootRun = (terminal: ProviderTerminalEvent) =>
+          const finalizeRootRun = (
+            terminal: ProviderTerminalEvent,
+            options?: { readonly failureItemPersisted?: boolean },
+          ) =>
             Effect.gen(function* () {
               if (yield* Ref.get(rootRunFinalized)) {
                 return;
@@ -1159,7 +1192,7 @@ export const layer: Layer.Layer<
                       (yield* Ref.get(latestTurnItemOrdinal)) + 1,
                     )
                   : terminal,
-                failureItemPersisted: terminal.status === "failed",
+                failureItemPersisted: options?.failureItemPersisted ?? terminal.status === "failed",
                 refreshAfterTurn,
               }).pipe(
                 Effect.mapError(
@@ -1603,7 +1636,79 @@ export const layer: Layer.Layer<
                       Math.max(current, event.turnItem.ordinal),
                     );
                   }
-                  if (event.type === "turn.terminal") {
+                  const repeatTrip =
+                    repeatBreaker !== null &&
+                    !(yield* Ref.get(rootTerminalSeen)) &&
+                    event.type === "turn_item.updated" &&
+                    event.turnItem.runId === input.run.id &&
+                    event.turnItem.parentItemId === null
+                      ? repeatBreaker.record(event.turnItem)
+                      : null;
+                  if (repeatTrip !== null) {
+                    assistantStreaming.clearPending();
+                    yield* cancelIdleFlush;
+                    const failure = makeProviderFailure({
+                      class: "unknown",
+                      code: "repeated_tool_call",
+                      message: repeatTrip.reason,
+                      retryable: false,
+                    });
+                    const failedTerminal = makeFailedTerminalEvent(
+                      failure,
+                      (yield* Ref.get(latestTurnItemOrdinal)) + 1,
+                    );
+                    yield* Effect.logWarning("orchestration-v2.local-tool-repeat-breaker.tripped", {
+                      threadId: input.run.threadId,
+                      runId: input.run.id,
+                      providerInstanceId: input.run.providerInstanceId,
+                      count: repeatTrip.count,
+                      command: repeatTrip.command,
+                    });
+                    yield* Ref.set(terminalEvent, failedTerminal);
+                    yield* Ref.set(rootTerminalSeen, true);
+                    yield* finalizeRootRun(failedTerminal, { failureItemPersisted: false });
+                    const providerTurnId =
+                      (yield* Ref.get(eventRouting)).rootProviderTurnId ??
+                      (event.type === "turn_item.updated" ? event.turnItem.providerTurnId : null) ??
+                      input.attempt.providerTurnId;
+                    let interrupted = false;
+                    if (providerTurnId !== null) {
+                      interrupted = yield* input.session
+                        .interruptTurn({
+                          providerThread: yield* Ref.get(latestProviderThread),
+                          providerTurnId,
+                        })
+                        .pipe(
+                          Effect.as(true),
+                          Effect.catchCause((cause) =>
+                            Effect.logWarning(
+                              "orchestration-v2.local-tool-repeat-breaker.interrupt-failed",
+                              {
+                                threadId: input.run.threadId,
+                                runId: input.run.id,
+                                providerTurnId,
+                                cause,
+                              },
+                            ).pipe(Effect.as(false)),
+                          ),
+                        );
+                    }
+                    if (!interrupted && input.stopSession !== undefined) {
+                      yield* input.stopSession(repeatTrip.reason).pipe(
+                        Effect.catchCause((cause) =>
+                          Effect.logWarning(
+                            "orchestration-v2.local-tool-repeat-breaker.stop-session-failed",
+                            {
+                              threadId: input.run.threadId,
+                              runId: input.run.id,
+                              providerSessionId: input.providerSessionId,
+                              cause,
+                            },
+                          ),
+                        ),
+                      );
+                    }
+                  } else if (event.type === "turn.terminal") {
                     assistantStreaming.clearPending();
                     yield* cancelIdleFlush;
                     yield* Ref.set(terminalEvent, event);

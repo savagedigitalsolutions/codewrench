@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vite-plus/test";
-import { createSegmentAccumulator, createTranscriptAccumulator } from "./transcriptAccumulator.ts";
+import {
+  createSegmentAccumulator,
+  createTranscriptAccumulator,
+  createUtteranceAccumulator,
+} from "./transcriptAccumulator.ts";
 
 describe("createTranscriptAccumulator", () => {
   it("replaces revisions, even when they become much shorter or change punctuation", () => {
@@ -202,4 +206,21 @@ describe("request utterances", () => {
     transcript.reset();
     expect(transcript.update({ ...event(1, "Fresh"), sessionId: "fresh" })).toBe("Fresh");
   });
+});
+
+it("reconciles rolling previews without removing intentional repetitions", () => {
+  for (const transcript of [createTranscriptAccumulator(), createUtteranceAccumulator()]) {
+    transcript.update("Hello. I was wondering");
+    transcript.pause();
+    expect(transcript.update("i was wondering if it works")).toBe(
+      "Hello. I was wondering if it works",
+    );
+    expect(transcript.update("I was wondering if it works, works well.")).toBe(
+      "Hello. I was wondering if it works, works well.",
+    );
+    transcript.pause();
+    expect(transcript.update("Well, let's try again.")).toBe(
+      "Hello. I was wondering if it works, works well. Well, let's try again.",
+    );
+  }
 });

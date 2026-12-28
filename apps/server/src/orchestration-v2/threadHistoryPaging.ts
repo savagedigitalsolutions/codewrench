@@ -22,12 +22,17 @@ export const OLDER_THREAD_USER_TURN_LIMIT = 20;
 export const THREAD_HISTORY_MAX_RAW_TURNS = 150;
 
 /**
- * Stored-byte budget for the projection query behind a cold open or history
- * page. Stored rows still carry command output that the wire projection
+ * Stored-byte budget when explicitly paging through older history.
+ * Stored rows still carry command output that the wire projection
  * drops (roughly a tenth survives on tool-heavy threads), so this is several
  * times the wire budget; the selector below enforces the wire budget.
  */
 export const THREAD_HISTORY_QUERY_BYTE_BUDGET = 4 * THREAD_HISTORY_PAGE_POLICY.maxEncodedBytes;
+
+// A cold open can coincide with many other sessions reconnecting. Limit the
+// initial SQL payload before decoding items and walking their node ancestry.
+// Older rows stay accessible via the normal history cursor.
+export const THREAD_INITIAL_QUERY_BYTE_BUDGET = THREAD_HISTORY_PAGE_POLICY.maxEncodedBytes;
 
 /** Extra rows let the projection query retain an inclusive cursor and prove another page exists. */
 export const THREAD_HISTORY_SNAPSHOT_ROW_LIMIT = THREAD_HISTORY_PAGE_POLICY.maxItems + 2;

@@ -462,3 +462,17 @@ export function buildStopCheckReviewPrompt(input: StopCheckReviewPromptInput) {
   });
   return { prompt, outputSchema };
 }
+
+/** The caller's own instructions decide what the reply looks like, so the schema only wraps it. */
+export function buildCallAnswerPrompt(input: { readonly system: string; readonly user: string }) {
+  return {
+    prompt: [
+      input.system,
+      "",
+      input.user,
+      "",
+      'Put your whole reply, exactly as the instructions above ask for it, in "reply". Do not use tools.',
+    ].join("\n"),
+    outputSchema: Schema.Struct({ reply: Schema.String }),
+  };
+}

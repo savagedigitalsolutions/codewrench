@@ -12,10 +12,14 @@ import {
 import { makeBoard, makeItem } from "@t3tools/shared/director2Fixtures";
 import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
-import { act, type ComponentProps } from "react";
+import { act, useSyncExternalStore, type ComponentProps } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
+import {
+  planSessionWork,
+  workReceipt,
+} from "@t3tools/client-runtime/voice-conversation/work-updates";
 import { makeThreadProjectionFixture } from "../../../test-fixtures";
 import { useWorkbenchStore } from "../workbenchStore";
 import { buttonNamed, profile, typeInto } from "./director2.testUtils";
@@ -24,6 +28,7 @@ import { ItemTranscript } from "./ItemTranscript";
 const state = vi.hoisted(() => ({
   projection: null as OrchestrationV2ThreadProjection | null,
   board: null as DirectorBoard | null,
+  boardListeners: new Set<() => void>(),
   send: vi.fn(),
   stop: vi.fn(),
   handoff: vi.fn(),
@@ -40,6 +45,8 @@ vi.mock("../../../state/threads", () => ({
   }),
 }));
 vi.mock("../../../state/entities", () => ({
+  useServerConfigs: () =>
+    new Map([["home", { settings: { director2: { voiceDirectorCall: true } } }]]),
   useThreadShell: () => ({ source: { pendingAccessRequest: state.pendingAccess ? {} : null } }),
 }));
 vi.mock("../../../state/server", () => ({
@@ -51,7 +58,20 @@ vi.mock("../../../state/use-atom-command", () => ({
 }));
 vi.mock("../useWorkbenchStartTurn", () => ({ useWorkbenchStartTurn: () => state.send }));
 vi.mock("./useDirector2", () => ({
-  useDirectorBoard: () => ({ data: state.board, refresh: state.refresh }),
+  // Deliver board changes through the subscription, even when the compiler
+  // reuses the controls because the thread itself has not changed.
+  useDirectorBoard: (_environmentId: string, enabled: boolean) => ({
+    data: useSyncExternalStore(
+      (notify) => {
+        if (enabled) state.boardListeners.add(notify);
+        return () => {
+          state.boardListeners.delete(notify);
+        };
+      },
+      () => (enabled ? state.board : null),
+    ),
+    refresh: state.refresh,
+  }),
 }));
 vi.mock("@tanstack/react-router", () => ({
   Link: ({
@@ -126,6 +146,7 @@ afterEach(() => {
 
 it("sends a note through the composer with the session's existing settings", async () => {
   render();
+  expect(state.boardListeners.size).toBe(0);
   typeInto(note(), "  Please check the reply first.  ");
   await act(async () => buttonNamed(container, "Send Note")!.click());
   expect(state.send).toHaveBeenCalledWith({
@@ -187,6 +208,11 @@ it("shows legible recent activity and timestamps above steering, with full techn
   ).toBeTruthy();
   const technical = container.querySelector("details")!;
   expect(technical.open).toBe(false);
+  expect(technical.querySelectorAll("article")).toHaveLength(0);
+  act(() => {
+    technical.open = true;
+    technical.dispatchEvent(new Event("toggle"));
+  });
   expect(technical.textContent).toContain("More detail for the transcript.");
   expect(technical.textContent).toContain("git diff --stat");
 });
@@ -301,7 +327,9 @@ it("offers eligible handoffs, keeps refusals visible, and never moves running bo
     ...state.board,
     items: [makeItem({ threadId: target.threadId, state: "running" })],
   };
-  render();
+  act(() => {
+    for (const notify of state.boardListeners) notify();
+  });
   expect(buttonNamed(container, "Give to Another Agent")).toBeUndefined();
 });
 
@@ -310,5 +338,114 @@ it("clears the draft when the watched session changes", () => {
   typeInto(note(), "For this session only");
   const next = { ...target, threadId: ThreadId.make("next") };
   act(() => root.render(<ItemTranscript target={next} />));
+  expect(note()).toBeNull();
+  state.projection = {
+    ...state.projection!,
+    thread: { ...state.projection!.thread, id: next.threadId },
+  };
+  act(() => root.render(<ItemTranscript target={next} />));
   expect(note().value).toBe("");
+});
+
+it("pins Call Director to the session without sending a note or starting another thread", async () => {
+  const opened = vi.fn();
+  window.addEventListener("workbench:open-voice-conversation", opened, { once: true });
+  await render();
+  await act(() => buttonNamed(container, "Call Director")!.click());
+  expect(opened.mock.calls[0]?.[0].detail).toMatchObject({ ...target, kind: "work" });
+  expect(state.send).not.toHaveBeenCalled();
+});
+
+it("routes a correction, status check and interrupt against the same live session", () => {
+  const work = { target, projection: state.projection!, live: true, pendingAccess: false };
+  expect(planSessionWork(work, "Check offline mode instead", "cmd1")).toMatchObject({
+    type: "send",
+    request: {
+      environmentId: target.environmentId,
+      input: {
+        threadId: target.threadId,
+        commandId: "cmd1",
+        dispatchMode: "steer",
+        runtimeMode: work.projection.thread.runtimeMode,
+        modelSelection: work.projection.thread.modelSelection,
+        message: { messageId: "cmd1", text: expect.stringContaining("Check offline mode instead") },
+      },
+    },
+  });
+  expect(planSessionWork(work, "What’s happening?", "cmd2")).toMatchObject({
+    type: "reply",
+    message: "This session is running.",
+  });
+  expect(planSessionWork(work, "Stop work!", "cmd3")).toEqual({
+    type: "stop",
+    request: { environmentId: target.environmentId, input: { threadId: target.threadId } },
+  });
+  expect(planSessionWork(work, "Show preview", "cmd4")).toEqual({ type: "open", preview: true });
+  expect(
+    planSessionWork(
+      { ...work, projection: { ...work.projection, runs: [] } },
+      "Check the preview",
+      "cmd5",
+    ),
+  ).toMatchObject({ type: "send", request: { input: { dispatchMode: "auto" } } });
+  expect(workReceipt("stop", true)).toMatch(/waiting/i);
+  expect(workReceipt("send", false)).toMatch(/before retrying/i);
+});
+it("never dispatches an instruction into an unavailable, pending, archived or different session", () => {
+  const projection = state.projection!;
+  const work = { target, projection, live: true, pendingAccess: false };
+  for (const blocked of [
+    { ...work, live: false },
+    { ...work, pendingAccess: true },
+    { ...work, projection: null },
+    { ...work, target: { ...target, threadId: ThreadId.make("other") } },
+    {
+      ...work,
+      projection: {
+        ...projection,
+        thread: { ...projection.thread, archivedAt: projection.thread.createdAt },
+      },
+    },
+    {
+      ...work,
+      projection: {
+        ...projection,
+        thread: { ...projection.thread, deletedAt: projection.thread.createdAt },
+      },
+    },
+  ]) {
+    expect(planSessionWork(blocked, "yes", "cmd")).toMatchObject({ type: "reply" });
+  }
+});
+
+it("distinguishes admission holds from active work while keeping stop available", () => {
+  const projection = state.projection!;
+  state.projection = {
+    ...projection,
+    runs: [
+      { ...projection.runs[0]!, status: "starting", admissionHoldReason: "Waiting for a slot" },
+    ],
+  };
+  render();
+  expect(container.textContent).toContain("Queued");
+  expect(buttonNamed(container, "Stop")).toBeTruthy();
+  expect(container.querySelector("textarea")).toBeNull();
+  expect(state.boardListeners.size).toBe(0);
+  const work = { target, projection: state.projection, live: true, pendingAccess: false };
+  expect(planSessionWork(work, "status", "cmd")).toMatchObject({
+    type: "reply",
+    message: "Work is queued.",
+  });
+  expect(planSessionWork(work, "stop", "cmd2")).toMatchObject({ type: "stop" });
+  expect(planSessionWork(work, "Change the title", "cmd3")).toMatchObject({ type: "reply" });
+  expect(
+    planSessionWork(
+      {
+        ...work,
+        projection: { ...projection, runs: [...work.projection.runs, ...projection.runs] },
+      },
+      "status",
+      "cmd4",
+    ),
+  ).toMatchObject({ message: "This session is running." });
 });

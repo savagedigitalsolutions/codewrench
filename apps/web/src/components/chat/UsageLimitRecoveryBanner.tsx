@@ -28,10 +28,12 @@ type RecoveryProps = {
   /** Accounts other than the one that hit its limit. Empty hides the option. */
   accounts: ReadonlyArray<RecoveryAccount>;
   onContinueOn: (account: RecoveryAccount) => Promise<void>;
+  /** Clears stored quota holds and re-checks the account (e.g. after a plan upgrade). */
+  onCheckAgain?: () => Promise<void>;
 };
 
 export function usageLimitRecoveryBannerItem(props: RecoveryProps): ComposerBannerStackItem {
-  const { runId, resetAt, stoppedAt, accounts } = props;
+  const { runId, resetAt, stoppedAt, accounts, onCheckAgain } = props;
   const canSchedule = resetAt !== null && Date.parse(resetAt) > Date.parse(stoppedAt);
   return {
     id: `usage-limit-recovery:${runId}`,
@@ -48,9 +50,15 @@ export function usageLimitRecoveryBannerItem(props: RecoveryProps): ComposerBann
       .filter(Boolean)
       .join(" "),
     actions:
-      canSchedule || accounts.length > 0 ? (
+      canSchedule || accounts.length > 0 || onCheckAgain ? (
         <div className="flex flex-col gap-2">
-          {canSchedule ? <RecoveryActions key={`${runId}:${resetAt}`} {...props} /> : null}
+          {canSchedule || onCheckAgain ? (
+            <RecoveryActions
+              key={`${runId}:${resetAt ?? "none"}`}
+              {...props}
+              canSchedule={canSchedule}
+            />
+          ) : null}
           {accounts.length > 0 ? <ContinueElsewhere key={runId} {...props} /> : null}
         </div>
       ) : null,
@@ -127,8 +135,17 @@ function ContinueElsewhere({ accounts, onContinueOn }: RecoveryProps) {
   );
 }
 
-function RecoveryActions({ runId, resetAt, recovery, snoozedUntil, onChange }: RecoveryProps) {
+function RecoveryActions({
+  runId,
+  resetAt,
+  recovery,
+  snoozedUntil,
+  onChange,
+  onCheckAgain,
+  canSchedule,
+}: RecoveryProps & { readonly canSchedule: boolean }) {
   const [pending, setPending] = useState(false);
+  const [checkingAgain, setCheckingAgain] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
@@ -167,20 +184,41 @@ function RecoveryActions({ runId, resetAt, recovery, snoozedUntil, onChange }: R
     }
     setPending(false);
   }
+  async function checkAgain() {
+    if (!onCheckAgain) return;
+    setCheckingAgain(true);
+    setError(null);
+    try {
+      await onCheckAgain();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not check account status.");
+    }
+    setCheckingAgain(false);
+  }
+  const busy = pending || checkingAgain;
   return (
     <div className="flex flex-wrap items-center gap-2">
-      <Button size="xs" variant="ghost" disabled={pending} onClick={() => void toggle("resume")}>
-        {pending ? "Saving..." : scheduled ? "Cancel auto-resume" : "Resume at reset"}
-      </Button>
-      {!snoozed ? (
-        <Button
-          size="xs"
-          variant="ghost"
-          disabled={pending || Date.parse(resetAt!) <= nowMs}
-          onClick={() => void toggle("snooze")}
-        >
-          {pending ? "Saving..." : "Snooze until reset"}
+      {onCheckAgain ? (
+        <Button size="xs" variant="outline" disabled={busy} onClick={() => void checkAgain()}>
+          {checkingAgain ? "Checking…" : "Check again"}
         </Button>
+      ) : null}
+      {canSchedule ? (
+        <>
+          <Button size="xs" variant="ghost" disabled={busy} onClick={() => void toggle("resume")}>
+            {pending ? "Saving..." : scheduled ? "Cancel auto-resume" : "Resume at reset"}
+          </Button>
+          {!snoozed ? (
+            <Button
+              size="xs"
+              variant="ghost"
+              disabled={busy || Date.parse(resetAt!) <= nowMs}
+              onClick={() => void toggle("snooze")}
+            >
+              {pending ? "Saving..." : "Snooze until reset"}
+            </Button>
+          ) : null}
+        </>
       ) : null}
       {error ? (
         <p role="alert" className="basis-full text-xs text-destructive">

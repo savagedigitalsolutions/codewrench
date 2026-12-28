@@ -18,6 +18,7 @@ const licenseGeneratorSource = path.join(
 const escapedWorkspaceRoot = workspaceRoot.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const mobileShikiRoot = path.dirname(require.resolve("shiki/package.json", { paths: [__dirname] }));
 const generatedDeviceStreamRoot = path.join(__dirname, ".generated", "device-stream");
+const generatedComputerScreenRoot = path.join(__dirname, ".generated", "computer-screen");
 const resolveShikiDependencyRoot = (packageName) => {
   const entryPath = require.resolve(packageName, { paths: [mobileShikiRoot] });
   let currentDir = path.dirname(entryPath);
@@ -48,6 +49,7 @@ config.resolver = {
     ...config.resolver?.extraNodeModules,
     "@t3tools/mobile-third-party-licenses": generatedLicenseModuleRoot,
     "@t3tools/mobile-device-stream": generatedDeviceStreamRoot,
+    "@t3tools/mobile-computer-screen": generatedComputerScreenRoot,
     shiki: mobileShikiRoot,
     "@shikijs/core": resolveShikiDependencyRoot("@shikijs/core"),
     "@shikijs/engine-javascript": resolveShikiDependencyRoot("@shikijs/engine-javascript"),
@@ -95,35 +97,46 @@ async function generateMobileThirdPartyLicenses() {
   ]);
 }
 
-async function prepareDeviceStream() {
-  const { generateDeviceStreamScript } = await import(
-    pathToFileURL(path.join(__dirname, "scripts", "generate-device-stream.mts")).href
+async function prepareWebViewScripts() {
+  const { generateComputerScreenScript, generateDeviceStreamScript } = await import(
+    pathToFileURL(path.join(__dirname, "scripts", "generate-webview-scripts.mts")).href
   );
-  await generateDeviceStreamScript();
+  await Promise.all([generateDeviceStreamScript(), generateComputerScreenScript()]);
   if (process.env.NODE_ENV !== "production") {
     let rebuild = Promise.resolve();
-    for (const [directory, files] of [
-      [path.join(__dirname, "src/features/devices"), ["device-stream.browser.ts"]],
+    for (const [directory, files, generate] of [
+      [
+        path.join(__dirname, "src/features/devices"),
+        ["device-stream.browser.ts"],
+        generateDeviceStreamScript,
+      ],
       [
         path.join(workspaceRoot, "packages/client-runtime/src/device"),
         ["stream.ts", "hubAccess.ts"],
+        generateDeviceStreamScript,
+      ],
+      [
+        path.join(__dirname, "src/features/computers"),
+        ["computer-screen.browser.ts", "computer-screen-geometry.ts"],
+        generateComputerScreenScript,
       ],
     ]) {
       // The generated module participates in Metro's normal Fast Refresh.
       fs.watch(directory, { persistent: false }, (_event, filename) => {
         if (filename && !files.includes(String(filename))) return;
-        rebuild = rebuild.then(generateDeviceStreamScript).catch((error) => {
-          console.error("Could not rebuild the device stream:", error);
+        rebuild = rebuild.then(generate).catch((error) => {
+          console.error("Could not rebuild a WebView script:", error);
         });
       });
     }
   }
 }
 
-module.exports = Promise.all([generateMobileThirdPartyLicenses(), prepareDeviceStream()]).then(() =>
-  withUniwindConfig(config, {
-    cssEntryFile: "./global.css",
-    extraThemes,
-    polyfills: { rem: 14 },
-  }),
+module.exports = Promise.all([generateMobileThirdPartyLicenses(), prepareWebViewScripts()]).then(
+  () =>
+    withUniwindConfig(config, {
+      cssEntryFile: "./global.css",
+      extraThemes,
+      polyfills: { rem: 14 },
+    }),
 );

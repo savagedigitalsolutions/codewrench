@@ -15,7 +15,9 @@ import {
   stopNativeDictation,
   transcribeDictation,
 } from "./methods/dictation.ts";
+import { installCallSpeech } from "./methods/callSpeech.ts";
 import { getVoiceKeyStatus, openKeyboardSettings, setVoiceOverlay } from "./methods/voice.ts";
+import { setDirectorOverlay } from "./methods/directorOverlay.ts";
 import { pickAgentImportFile } from "./methods/agentImport.ts";
 import * as Effect from "effect/Effect";
 
@@ -69,6 +71,8 @@ import {
   revealLocalPath,
   checkSystemPermission,
   pasteAsText,
+  readClipboard,
+  writeClipboard,
   probeRemoteEditors,
   pickFolder,
   pickProjectFavicon,
@@ -91,7 +95,18 @@ import {
   setSnapShotShortcutSuppressed,
 } from "./methods/snapShot.ts";
 import * as PreviewIpc from "./methods/preview.ts";
-import { describeHostControl, invokeHostControl } from "./methods/hostControl.ts";
+import {
+  describeHostControl,
+  getComputerTrustStatus,
+  getLocalDirectorStatus,
+  invokeHostControl,
+  openLocalDirectorPermission,
+  offerComputerTrust,
+  requestComputerTrust,
+  revokeComputerTrust,
+  revokeLocalDirectorTrust,
+  startLocalDirector,
+} from "./methods/hostControl.ts";
 import * as AppActivationIpc from "./methods/appActivation.ts";
 import { getWslState, setWslBackendEnabled, setWslDistro, setWslOnly } from "./methods/wsl.ts";
 
@@ -104,6 +119,7 @@ export const installDesktopIpcHandlers = Effect.fn("desktop.ipc.installHandlers"
   yield* ipc.handle(signOutOfAccount);
   yield* ipc.handle(openAccountPage);
   yield* ipc.handle(setVoiceOverlay);
+  yield* ipc.handle(setDirectorOverlay);
   yield* ipc.handle(getVoiceKeyStatus);
   yield* ipc.handle(openKeyboardSettings);
   yield* ipc.handle(getDictationStatus);
@@ -111,6 +127,7 @@ export const installDesktopIpcHandlers = Effect.fn("desktop.ipc.installHandlers"
   yield* ipc.handle(previewDictation);
   yield* ipc.handle(downloadDictationModel);
   yield* ipc.handle(cancelDictationModelDownload);
+  yield* installCallSpeech();
   yield* ipc.handle(startNativeDictation);
   yield* ipc.handle(stopNativeDictation);
   yield* ipc.handle(cancelNativeDictation);
@@ -180,6 +197,8 @@ export const installDesktopIpcHandlers = Effect.fn("desktop.ipc.installHandlers"
   yield* ipc.handle(revealLocalPath);
   yield* ipc.handle(checkSystemPermission);
   yield* ipc.handle(pasteAsText);
+  yield* ipc.handle(readClipboard);
+  yield* ipc.handle(writeClipboard);
   yield* ipc.handle(probeRemoteEditors);
   yield* ipc.handle(getUpdateState);
   yield* ipc.handle(setUpdateChannel);
@@ -191,6 +210,14 @@ export const installDesktopIpcHandlers = Effect.fn("desktop.ipc.installHandlers"
   }
   yield* ipc.handle(describeHostControl);
   yield* ipc.handle(invokeHostControl);
+  yield* ipc.handle(getLocalDirectorStatus);
+  yield* ipc.handle(openLocalDirectorPermission);
+  yield* ipc.handle(startLocalDirector);
+  yield* ipc.handle(revokeLocalDirectorTrust);
+  yield* ipc.handle(getComputerTrustStatus);
+  yield* ipc.handle(requestComputerTrust);
+  yield* ipc.handle(offerComputerTrust);
+  yield* ipc.handle(revokeComputerTrust);
   yield* ipc.handle(PreviewIpc.listBrowserImportSources);
   yield* ipc.handle(PreviewIpc.importBrowserCookies);
   yield* ipc.handle(PreviewIpc.listSignInSites);

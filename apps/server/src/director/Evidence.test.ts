@@ -1,7 +1,10 @@
 import * as NodeOS from "node:os";
+import { HostProcessPlatform } from "@t3tools/shared/hostProcess";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, describe, it } from "@effect/vitest";
+import * as Schema from "effect/Schema";
+import * as TestClock from "effect/testing/TestClock";
+import { assert, describe, it, vi } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -21,6 +24,10 @@ import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as Evidence from "./Evidence.ts";
+import {
+  GitHubAccountScopeConfig,
+  type GitHubHostAccounts,
+} from "../sourceControl/gitHubAccountScope.ts";
 
 const layer = Evidence.layer.pipe(
   Layer.provide(ProcessRunner.layer),
@@ -69,12 +76,15 @@ const failedRun: ProcessRunner.ProcessRunOutput = {
 };
 
 /** Pull request number to what GitHub says about it. */
-const pullRequestLayer = (byNumber: Record<number, PullRequestChecks>) =>
+const pullRequestLayer = (
+  byNumber: Record<number, PullRequestChecks>,
+  view: () => ProcessRunner.ProcessRunOutput = () => failedRun,
+) =>
   Evidence.layer.pipe(
-    // The cheap state read finds GitHub not answering either.
+    // By default, GitHub does not answer the cheap state read either.
     Layer.provide(
       Layer.mock(ProcessRunner.ProcessRunner)({
-        run: () => Effect.succeed(failedRun),
+        run: () => Effect.succeed(view()),
       }),
     ),
     Layer.provide(Layer.mock(ProjectService.ProjectService)({})),
@@ -96,6 +106,130 @@ const run = (name: string, status: "success" | "failure" | "pending" | "cancelle
 });
 
 describe("Evidence", () => {
+  it.effect.skipIf(HostProcessPlatform.defaultValue() === "win32")(
+    "requires a private waiting receipt and fresh open head for each December 19 review",
+    () => {
+      const now = Date.parse("2026-12-19T22:13:03.664-05:00");
+      const encode = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+      const repo = "example/marketing-site";
+      const checks: Record<number, PullRequestChecks> = {};
+      let response = failedRun;
+      return Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const home = yield* fs.makeTempDirectoryScoped();
+        vi.stubEnv("HOME", home);
+        const dir = home + "/.local/state/codewrench/site-holds";
+        yield* fs.makeDirectory(dir, { recursive: true, mode: 0o700 });
+        yield* TestClock.setTime(now);
+        const evidence = yield* Evidence.Evidence;
+        // Events 25284–25287. Receipt heads and write dates from the Dec 18 audit.
+        for (const [number, head, scope, modified] of [
+          [645, "aee33fc7420e9f1436b5a9d160ae8ca4fdf961c4", "review", "2026-12-16T18:14:48Z"],
+          [654, "0e6b36b67efbe8773ab458f95cfcd4665aa58558", "mixed", "2026-12-17T03:04:33Z"],
+          [641, "a88ec3f1a0c15170c246109cf6f1d54bd18462d2", "review", "2026-12-17T04:06:31Z"],
+          [642, "be75e8770d0acffef78b9cca92d723bcc436661a", "mixed", "2026-12-17T04:08:06Z"],
+        ] as const) {
+          const target = `https://github.com/${repo}/pull/${number}`;
+          const file = `${dir}/marketing-site-${number}.json`;
+          const check = () =>
+            evidence.check({
+              acceptance: [{ kind: "pr_merged", target }],
+              projectId: ProjectId.make("site"),
+            });
+          const data = { repo, number, head, scope, state: "waiting", due: "2026-12-23" };
+          const seconds = Date.parse(modified) / 1000;
+          const write = (payload: string) =>
+            fs
+              .writeFileString(file, payload, { mode: 0o600 })
+              .pipe(Effect.andThen(fs.utimes(file, seconds, seconds)));
+          const live = {
+            url: target,
+            state: "OPEN",
+            mergedAt: null,
+            isDraft: false,
+            isCrossRepository: false,
+            baseRefName: "main",
+            headRefOid: head,
+            labels: [],
+            reviewDecision: "",
+          };
+          const good = {
+            ...failedRun,
+            stderr: "",
+            code: ChildProcessSpawner.ExitCode(0),
+            stdout: encode(live),
+          };
+          response = good;
+          checks[number] = { state: "open", checks: [run("CI", "success")] };
+          assert.isUndefined((yield* check()).siteHold);
+          yield* write(encode(data));
+          const result = yield* check();
+          assert.equal(result.verdict, "pending");
+          assert.isTrue(result.pullRequestOpen);
+          assert.deepEqual(result.siteHold, {
+            target,
+            checkedAt: now,
+            dueAt: Date.parse("2026-12-23T00:00:00-05:00"),
+          });
+          if (number !== 645) continue;
+          for (const change of [
+            { headRefOid: "a".repeat(40) },
+            { url: target + "1" },
+            { state: "CLOSED" },
+            { isDraft: true },
+            { isCrossRepository: true },
+            { baseRefName: "other" },
+            { labels: [{ name: "needs-owner" }] },
+            { labels: [{ name: "held:impact-hold" }, { name: "do-not-merge" }] },
+            { reviewDecision: "CHANGES_REQUESTED" },
+            { labels: null },
+          ]) {
+            response = { ...good, stdout: encode({ ...live, ...change }) };
+            assert.isUndefined((yield* check()).siteHold);
+          }
+          response = failedRun;
+          assert.isUndefined((yield* check()).siteHold);
+          response = good;
+          for (const change of [
+            { number: 654 },
+            { repo: "example/studio-website" },
+            { scope: "unknown" },
+            { state: "closed" },
+            { due: "2026-12-19" },
+            { due: "2026-12-18" },
+            { due: "2026-12-24" },
+            { due: "2026-12-32" },
+            { due: "2026-12-23T05:00:00Z" },
+          ]) {
+            yield* write(encode({ ...data, ...change }));
+            assert.isUndefined((yield* check()).siteHold);
+          }
+          yield* write("{");
+          assert.isUndefined((yield* check()).siteHold);
+          yield* write(encode(data));
+          yield* fs.chmod(file, 0o644);
+          assert.isUndefined((yield* check()).siteHold);
+          yield* fs.chmod(file, 0o600);
+          yield* fs.rename(file, file + ".original");
+          yield* fs.symlink(file + ".original", file);
+          assert.isUndefined((yield* check()).siteHold);
+          yield* fs.rename(file + ".original", file);
+          assert.isDefined((yield* check()).siteHold);
+          checks[number] = { state: "open", checks: [], checksUnavailable: "permission-denied" };
+          response = failedRun;
+          assert.isUndefined((yield* check()).siteHold);
+          checks[number] = { state: "open", checks: [run("CI", "failure")] };
+          assert.equal((yield* check()).verdict, "blocked");
+          checks[number] = { state: "merged", checks: [run("CI", "success")] };
+          assert.equal((yield* check()).verdict, "pass");
+        }
+      }).pipe(
+        Effect.ensuring(Effect.sync(() => vi.unstubAllEnvs())),
+        Effect.provide(pullRequestLayer(checks, () => response)),
+      );
+    },
+  );
+
   it("combines: any failure fails, then pending, then a person's check", () => {
     assert.equal(Evidence.combineEvidence([]).verdict, "needs_owner");
     assert.equal(
@@ -130,6 +264,7 @@ describe("Evidence", () => {
       ]);
       assert.equal(failed.verdict, "fail");
       assert.include(failed.detail, "exited 3");
+      assert.notInclude(failed.detail, "nope", "command text and output stay off the timeline");
       assert.equal((yield* check([{ kind: "file", target: "/etc/hostname" }])).verdict, "pass");
       assert.equal((yield* check([{ kind: "file", target: "/nope/missing" }])).verdict, "fail");
       assert.equal((yield* check([{ kind: "file", target: "relative.txt" }])).verdict, "ambiguous");
@@ -768,5 +903,338 @@ describe("Evidence", () => {
       assert.equal((yield* check("gone")).verdict, "pass");
       assert.equal((yield* check("unknown")).verdict, "ambiguous");
     }).pipe(Effect.provide(layer.pipe(Layer.provideMerge(SqlitePersistenceMemory)))),
+  );
+
+  it.effect(
+    "scopes gh pr view and workflow_runs fallback calls by repository owner when active account drifted",
+    () =>
+      Effect.gen(function* () {
+        const calls: Array<{ args: ReadonlyArray<string>; env?: NodeJS.ProcessEnv }> = [];
+        const sha = "c".repeat(40);
+        const scopedLayer = Evidence.layer.pipe(
+          Layer.provide(
+            Layer.mock(ProcessRunner.ProcessRunner)({
+              run: (input) => {
+                const args = input.args ?? [];
+                calls.push({ args, ...(input.env ? { env: input.env } : {}) });
+                if (args[0] === "auth" && args[1] === "token") {
+                  const userIdx = args.indexOf("--user");
+                  const user = userIdx >= 0 ? args[userIdx + 1] : "";
+                  return Effect.succeed({
+                    ...failedRun,
+                    stdout: `tok_${user}\n`,
+                    stderr: "",
+                    code: ChildProcessSpawner.ExitCode(0),
+                  });
+                }
+                if (input.env?.GH_TOKEN !== "tok_example") {
+                  return Effect.succeed({
+                    ...failedRun,
+                    stderr:
+                      "GraphQL: Could not resolve to a Repository with the name 'example/studio-website'. (repository)",
+                  });
+                }
+                if (args[0] === "pr" && args[1] === "view") {
+                  return Effect.succeed({
+                    ...failedRun,
+                    stdout: JSON.stringify({
+                      state: "MERGED",
+                      mergedAt: "2026-12-09T06:29:20Z",
+                      headRefOid: sha,
+                    }),
+                    stderr: "",
+                    code: ChildProcessSpawner.ExitCode(0),
+                  });
+                }
+                if (args[0] === "api") {
+                  return Effect.succeed({
+                    ...failedRun,
+                    stdout: JSON.stringify({
+                      workflow_runs: [
+                        {
+                          name: "CI",
+                          status: "completed",
+                          conclusion: "success",
+                          updated_at: "2026-12-09T06:28:00Z",
+                        },
+                      ],
+                    }),
+                    stderr: "",
+                    code: ChildProcessSpawner.ExitCode(0),
+                  });
+                }
+                return Effect.succeed(failedRun);
+              },
+            }),
+          ),
+          Layer.provide(Layer.mock(ProjectService.ProjectService)({})),
+          Layer.provide(
+            Layer.mock(PullRequestService.PullRequestService)({
+              checks: () =>
+                Effect.fail(new PullRequestUnavailableError({ reason: "provider-unsupported" })),
+            }),
+          ),
+          Layer.provide(
+            Layer.succeed(HttpClient.HttpClient)(HttpClient.make(() => Effect.die("unused"))),
+          ),
+          Layer.provideMerge(NodeServices.layer),
+        );
+
+        const result = yield* Effect.gen(function* () {
+          const evidence = yield* Evidence.Evidence;
+          return yield* evidence.check({
+            acceptance: [
+              {
+                kind: "pr_merged",
+                target: "https://github.com/example/studio-website/pull/1702",
+              },
+            ],
+            projectId: ProjectId.make("no-project"),
+          });
+        }).pipe(
+          Effect.provide(scopedLayer),
+          Effect.provideService(GitHubAccountScopeConfig, {
+            hosts: new Map<string, GitHubHostAccounts>([
+              [
+                "github.com",
+                {
+                  activeUser: "savagedigitalsolutions",
+                  users: ["example", "savagedigitalsolutions"],
+                },
+              ],
+            ]),
+            processEnv: {},
+          }),
+        );
+
+        assert.equal(result.verdict, "pass");
+        assert.include(result.detail, "merged with green checks");
+        const prCall = calls.find((c) => c.args[0] === "pr");
+        const apiCall = calls.find((c) => c.args[0] === "api");
+        assert.strictEqual(prCall?.env?.GH_TOKEN, "tok_example");
+        assert.strictEqual(apiCall?.env?.GH_TOKEN, "tok_example");
+        assert.strictEqual(
+          calls.filter((c) => c.args[0] === "auth" && c.args[1] === "token").length,
+          1,
+        );
+      }),
+  );
+
+  it.effect(
+    "recovers on Could not resolve to a Repository for org PRs when multiple accounts are configured",
+    () =>
+      Effect.gen(function* () {
+        const calls: Array<{ args: ReadonlyArray<string>; env?: NodeJS.ProcessEnv }> = [];
+        const scopedLayer = Evidence.layer.pipe(
+          Layer.provide(
+            Layer.mock(ProcessRunner.ProcessRunner)({
+              run: (input) => {
+                const args = input.args ?? [];
+                calls.push({ args, ...(input.env ? { env: input.env } : {}) });
+                if (args[0] === "auth" && args[1] === "token") {
+                  const userIdx = args.indexOf("--user");
+                  const user = userIdx >= 0 ? args[userIdx + 1] : "";
+                  return Effect.succeed({
+                    ...failedRun,
+                    stdout: `tok_${user}\n`,
+                    stderr: "",
+                    code: ChildProcessSpawner.ExitCode(0),
+                  });
+                }
+                if (args[0] === "pr" && args[1] === "view") {
+                  if (input.env?.GH_TOKEN !== "tok_example") {
+                    return Effect.succeed({
+                      ...failedRun,
+                      stderr:
+                        "GraphQL: Could not resolve to a Repository with the name 'acme-studios/portal'. (repository)",
+                    });
+                  }
+                  return Effect.succeed({
+                    ...failedRun,
+                    stdout: JSON.stringify({
+                      state: "MERGED",
+                      mergedAt: "2026-12-09T06:29:20Z",
+                    }),
+                    stderr: "",
+                    code: ChildProcessSpawner.ExitCode(0),
+                  });
+                }
+                return Effect.succeed(failedRun);
+              },
+            }),
+          ),
+          Layer.provide(Layer.mock(ProjectService.ProjectService)({})),
+          Layer.provide(
+            Layer.mock(PullRequestService.PullRequestService)({
+              checks: () =>
+                Effect.fail(new PullRequestUnavailableError({ reason: "provider-unsupported" })),
+            }),
+          ),
+          Layer.provide(
+            Layer.succeed(HttpClient.HttpClient)(HttpClient.make(() => Effect.die("unused"))),
+          ),
+          Layer.provideMerge(NodeServices.layer),
+        );
+
+        const result = yield* Effect.gen(function* () {
+          const evidence = yield* Evidence.Evidence;
+          return yield* evidence.check({
+            acceptance: [
+              {
+                kind: "pr_merged",
+                target: "https://github.com/acme-studios/portal/pull/99",
+              },
+            ],
+            projectId: ProjectId.make("no-project"),
+          });
+        }).pipe(
+          Effect.provide(scopedLayer),
+          Effect.provideService(GitHubAccountScopeConfig, {
+            hosts: new Map<string, GitHubHostAccounts>([
+              [
+                "github.com",
+                {
+                  activeUser: "savagedigitalsolutions",
+                  users: ["example", "savagedigitalsolutions"],
+                },
+              ],
+            ]),
+            processEnv: {},
+          }),
+        );
+
+        assert.equal(result.verdict, "pass");
+        const prCalls = calls.filter((c) => c.args[0] === "pr");
+        assert.strictEqual(prCalls.length, 2);
+        assert.strictEqual(prCalls[0]?.env?.GH_TOKEN, undefined);
+        assert.strictEqual(prCalls[1]?.env?.GH_TOKEN, "tok_example");
+      }),
+  );
+
+  it.effect(
+    "falls back to authenticated GitHub CLI when a url check returns 404 for a private PR URL",
+    () =>
+      Effect.gen(function* () {
+        const ghCalls: Array<ReadonlyArray<string>> = [];
+        const urlFallbackLayer = Evidence.layer.pipe(
+          Layer.provide(
+            Layer.mock(ProcessRunner.ProcessRunner)({
+              run: (input) => {
+                const args = input.args ?? [];
+                ghCalls.push(args);
+                if (args[0] === "pr" && args[1] === "view" && args[2] === "299") {
+                  return Effect.succeed({
+                    ...failedRun,
+                    stdout: JSON.stringify({
+                      state: "OPEN",
+                      mergedAt: null,
+                      headRefOid: "a".repeat(40),
+                    }),
+                    stderr: "",
+                    code: ChildProcessSpawner.ExitCode(0),
+                  });
+                }
+                if (args[0] === "pr" && args[1] === "view" && args[2] === "300") {
+                  return Effect.succeed({
+                    ...failedRun,
+                    stdout: JSON.stringify({
+                      state: "MERGED",
+                      mergedAt: "2026-12-12T20:00:00Z",
+                      headRefOid: "b".repeat(40),
+                    }),
+                    stderr: "",
+                    code: ChildProcessSpawner.ExitCode(0),
+                  });
+                }
+                return Effect.succeed({
+                  ...failedRun,
+                  stderr: "GraphQL: Could not resolve to a PullRequest with the number of 999.",
+                });
+              },
+            }),
+          ),
+          Layer.provide(Layer.mock(ProjectService.ProjectService)({})),
+          Layer.provide(Layer.mock(PullRequestService.PullRequestService)({})),
+          Layer.provide(
+            Layer.succeed(HttpClient.HttpClient)(
+              HttpClient.make((request) =>
+                Effect.succeed(
+                  HttpClientResponse.fromWeb(request, new Response("Not Found", { status: 404 })),
+                ),
+              ),
+            ),
+          ),
+          Layer.provideMerge(NodeServices.layer),
+        );
+
+        yield* Effect.gen(function* () {
+          const evidence = yield* Evidence.Evidence;
+
+          const openPr = yield* evidence.check({
+            acceptance: [
+              {
+                kind: "url",
+                target: "https://github.com/example/staff-mobile/pull/299",
+              },
+            ],
+            projectId: null,
+          });
+          assert.equal(openPr.verdict, "pass");
+          assert.include(openPr.detail, "GitHub CLI (open)");
+
+          const mergedPr = yield* evidence.check({
+            acceptance: [
+              {
+                kind: "url",
+                target: "https://github.com/example/staff-mobile/pull/300",
+              },
+            ],
+            projectId: null,
+          });
+          assert.equal(mergedPr.verdict, "pass");
+          assert.include(mergedPr.detail, "GitHub CLI (merged)");
+
+          const missingPr = yield* evidence.check({
+            acceptance: [
+              {
+                kind: "url",
+                target: "https://github.com/example/staff-mobile/pull/999",
+              },
+            ],
+            projectId: null,
+          });
+          assert.equal(missingPr.verdict, "fail");
+          assert.include(missingPr.detail, "answered 404.");
+
+          const callsBeforeExpect = ghCalls.length;
+          const withExpect = yield* evidence.check({
+            acceptance: [
+              {
+                kind: "url",
+                target: "https://github.com/example/staff-mobile/pull/299",
+                expect: "Expected Body",
+              },
+            ],
+            projectId: null,
+          });
+          assert.equal(withExpect.verdict, "fail");
+          assert.include(withExpect.detail, "answered 404.");
+          assert.strictEqual(ghCalls.length, callsBeforeExpect);
+
+          const nonGitHub = yield* evidence.check({
+            acceptance: [{ kind: "url", target: "https://example.com/missing" }],
+            projectId: null,
+          });
+          assert.equal(nonGitHub.verdict, "fail");
+          assert.include(nonGitHub.detail, "answered 404.");
+          assert.strictEqual(ghCalls.length, callsBeforeExpect);
+        }).pipe(
+          Effect.provide(urlFallbackLayer),
+          Effect.provideService(GitHubAccountScopeConfig, {
+            hosts: new Map<string, GitHubHostAccounts>(),
+            processEnv: {},
+          }),
+        );
+      }),
   );
 });

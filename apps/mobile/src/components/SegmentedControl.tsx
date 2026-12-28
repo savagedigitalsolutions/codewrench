@@ -14,58 +14,57 @@ export function SegmentedControl<Value extends number | string>(
   if (Platform.OS === "android") {
     return <MaterialSegmentedControl {...props} />;
   }
+  const activeIndex = Math.max(
+    0,
+    props.options.findIndex((option) => option.value === props.selected),
+  );
   return (
     <View
       accessible={false}
       className={cn(
-        "flex-row overflow-hidden",
-        "rounded-full border-continuous bg-card",
+        "flex-row overflow-hidden p-0.5",
+        "rounded-full border border-border/80 border-continuous bg-grouped-card",
         props.className,
       )}
     >
-      <Animated.View
-        pointerEvents="none"
-        layout={LinearTransition.duration(200)
-          .easing(Easing.out(Easing.cubic))
-          .reduceMotion(ReduceMotion.System)}
-        className="absolute inset-y-0 rounded-full bg-secondary"
-        style={{
-          width: `${100 / props.options.length}%`,
-          start: `${
-            (Math.max(
-              0,
-              props.options.findIndex((option) => option.value === props.selected),
-            ) *
-              100) /
-            props.options.length
-          }%`,
-        }}
-      />
-      {props.options.map((option) => {
-        const active = option.value === props.selected;
-        return (
-          <Pressable
-            key={String(option.value)}
-            accessibilityRole={Platform.OS === "ios" ? "button" : (props.role ?? "button")}
-            accessibilityLabel={option.accessibilityLabel ?? option.label}
-            accessibilityState={{ selected: active }}
-            onPress={() => props.onSelect(option.value)}
-            className={cn(
-              "flex-1 items-center justify-center rounded-full",
-              compact ? "h-9" : "h-11",
-            )}
-          >
-            <Text
+      <View className="flex-1 flex-row relative">
+        <Animated.View
+          pointerEvents="none"
+          layout={LinearTransition.duration(200)
+            .easing(Easing.out(Easing.cubic))
+            .reduceMotion(ReduceMotion.System)}
+          className="absolute inset-y-0 rounded-full border border-border/70 bg-card shadow-xs"
+          style={{
+            width: `${100 / props.options.length}%`,
+            start: `${(activeIndex * 100) / props.options.length}%`,
+          }}
+        />
+        {props.options.map((option) => {
+          const active = option.value === props.selected;
+          return (
+            <Pressable
+              key={String(option.value)}
+              accessibilityRole={Platform.OS === "ios" ? "button" : (props.role ?? "button")}
+              accessibilityLabel={option.accessibilityLabel ?? option.label}
+              accessibilityState={{ selected: active }}
+              onPress={() => props.onSelect(option.value)}
               className={cn(
-                compact ? "text-xs" : "text-sm",
-                active ? "font-t3-medium text-secondary-foreground" : "text-foreground-muted",
+                "flex-1 items-center justify-center rounded-full",
+                compact ? "h-8" : "h-10",
               )}
             >
-              {option.label}
-            </Text>
-          </Pressable>
-        );
-      })}
+              <Text
+                className={cn(
+                  compact ? "text-xs" : "text-sm",
+                  active ? "font-t3-bold text-foreground" : "font-t3-medium text-foreground-muted",
+                )}
+              >
+                {option.label}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
     </View>
   );
 }

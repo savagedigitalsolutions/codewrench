@@ -1,5 +1,6 @@
 import { failedRunProviderLabel } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveSessionStatus } from "@t3tools/client-runtime/state/session-status";
+import { isThreadMarkedSettled } from "@t3tools/client-runtime/state/thread-attention";
 import { isSidebarHopFocus } from "./sidebar/sidebarHopFocus";
 import { resolveMessagePresentation } from "@t3tools/client-runtime/user-message";
 import { SessionAgentsPanel } from "./chat/SessionAgentsPanel";
@@ -79,7 +80,11 @@ import {
 } from "./ChatView.logic";
 import { useLoadBalancedEnvironment } from "../hooks/useLoadBalancedEnvironment";
 import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
-import { resumableRun } from "@t3tools/shared/orchestrationV2ThreadError";
+import {
+  latestExecutedRun,
+  resumableRun,
+  worktreeWasNotCreated,
+} from "@t3tools/shared/orchestrationV2ThreadError";
 import type { UsageLimitSourceSnapshots } from "@t3tools/contracts";
 import {
   collectProviderUsageLimits,
@@ -90,7 +95,7 @@ import { feedbackBannerItem } from "./chat/ComposerFeedback";
 import { usageLimitsBannerItem } from "./chat/ComposerUsageLimits";
 import { getTerminalLabel } from "@t3tools/shared/terminalLabels";
 import * as Schema from "effect/Schema";
-import { Minimize2Icon } from "lucide-react";
+import { Minimize2Icon, RotateCwIcon } from "lucide-react";
 import {
   questionAttachmentDraftId,
   questionAttachmentDraftPrefix,
@@ -142,6 +147,7 @@ import { isPasteAsTextShortcut } from "@t3tools/client-runtime/text-paste";
 import { effectiveSnoozed, threadWokeAt } from "@t3tools/client-runtime/state/thread-settled";
 import { isScratchProject } from "@t3tools/client-runtime/state/projects";
 import { useScratchProject } from "../hooks/useScratchProject";
+import { inboxNeed } from "./inbox/workspaceInbox.logic";
 import { useThreadActions } from "../hooks/useThreadActions";
 import {
   deriveProviderSubagentStatus,
@@ -261,6 +267,7 @@ import {
   userInputSubmitErrorMessage,
   type PendingUserInputDraftAnswer,
 } from "../pendingUserInput";
+import { useQuestionAnswerDraftStore } from "../questionAnswerDraftStore";
 import { useUiStateStore } from "../uiStateStore";
 import { useWorkspaceMutationRefresh } from "../hooks/useWorkspaceMutationRefresh";
 import {
@@ -288,6 +295,7 @@ import { useElementWidth } from "../hooks/useElementWidth";
 import { usePreviewPanelInlineSize } from "../hooks/usePreviewPanelInlineSize";
 import {
   RIGHT_PANEL_INLINE_LAYOUT_MEDIA_QUERY,
+  RIGHT_PANEL_ROOM_TO_OPEN_ITSELF_MEDIA_QUERY,
   type ThreadPanelPresentation,
 } from "../rightPanelLayout";
 import { PopoverCreateHandle } from "./ui/popover";
@@ -373,6 +381,7 @@ import {
   useClientSettings,
   useClientSettingsHydrated,
   useEnvironmentSettings,
+  useProjectGroupingSettings,
 } from "../hooks/useSettings";
 import { useNowMinute } from "../hooks/useNowMinute";
 import { RUN_NUDGE_TEXT } from "@t3tools/client-runtime/work-log/run-wait";
@@ -393,10 +402,7 @@ import {
   preventTerminalCloseShortcut,
 } from "../lib/terminalCloseShortcut";
 import { resolveNewDraftStartFromOrigin } from "../lib/chatThreadActions";
-import {
-  deriveLogicalProjectKeyFromSettings,
-  selectProjectGroupingSettings,
-} from "../logicalProject";
+import { deriveLogicalProjectKeyFromSettings } from "../logicalProject";
 import { buildDraftThreadRouteParams, buildThreadRouteParams } from "../threadRoutes";
 import {
   isSameSidebarThreadRef,
@@ -603,8 +609,10 @@ import {
   reconcileMountedTerminalThreadIds,
   resolveComposerInteractionMode,
   resolveComposerProviderSelection,
+  resolveResumeModelSelection,
   getAntigravitySendBlockReason,
   observeProactivePanelUserChoice,
+  resolveEntryEvidence,
   resolveProactiveTurnDiffAction,
   resolveThreadMetadataUpdateForNextTurn,
   resolveSendEnvMode,
@@ -808,6 +816,8 @@ type ChatViewProps =
       threadId: ThreadId;
       onDiffPanelOpen?: () => void;
       reserveTitleBarControlInset?: boolean;
+      /** Show the session's pull request or changes beside the conversation when the page opens. */
+      opensEvidence?: boolean;
       forceExpandedMobileComposer?: boolean;
       routeKind: "server";
       draftId?: never;
@@ -1528,6 +1538,7 @@ export default function ChatView(props: ChatViewProps) {
     forceExpandedMobileComposer = false,
   } = props;
   const draftId = routeKind === "draft" ? props.draftId : null;
+  const opensEvidence = routeKind === "server" && props.opensEvidence === true;
   const handleNewThread = useNewThreadHandler();
   const { settleThread, pinThread, confirmAndUnpinThread } = useThreadActions();
   const routeThreadRef = useMemo(
@@ -1652,6 +1663,7 @@ export default function ChatView(props: ChatViewProps) {
     status: threadStatus,
   });
   const threadDetailLoading = threadSyncPhase === "loading";
+  const threadRequestsLive = serverProjection !== null && threadStatus === "live";
   // A cold open has nothing to paint yet; the delay keeps fast opens from flashing the label.
   const timelineLoadingLabel = useDelayedStatus(
     routeThreadKey,
@@ -1865,9 +1877,12 @@ export default function ChatView(props: ChatViewProps) {
     const current =
       composer?.readSnapshot().value ?? store.getComposerDraft(composerDraftTarget)?.prompt ?? "";
     const previousSession = dictationSessionRef.current;
-    // A final callback or Send can repeat the last hypothesis; preserve its accepted polish.
+    // Stop often repeats the last preview. Finalize it without touching the editor again.
     if (previousSession?.sourceText === text && previousSession.written === current) {
-      if (final) composerRef.current?.setPendingTextFrom(null);
+      if (final) {
+        dictationPolish.record(previousSession, true);
+        composerRef.current?.setPendingTextFrom(null);
+      }
       return;
     }
     const result = applyDictatedText(previousSession, current, text);
@@ -1875,7 +1890,7 @@ export default function ChatView(props: ChatViewProps) {
       dictationSessionRef.current = result.session;
       return;
     }
-    dictationPolish.record(result.session, previousSession === null);
+    dictationPolish.record(result.session, final);
     if (
       composer &&
       current !== result.prompt &&
@@ -2000,12 +2015,8 @@ export default function ChatView(props: ChatViewProps) {
   const [respondingUserInputRequestIds, setRespondingUserInputRequestIds] = useState<
     RuntimeRequestId[]
   >([]);
-  const [pendingUserInputAnswersByRequestId, setPendingUserInputAnswersByRequestId] = useState<
-    Record<string, Record<string, PendingUserInputDraftAnswer>>
-  >({});
-  const [pendingUserInputQuestionIndexByRequestId, setPendingUserInputQuestionIndexByRequestId] =
-    useState<Record<string, number>>({});
   const shouldUsePlanSidebarSheet = useMediaQuery(RIGHT_PANEL_INLINE_LAYOUT_MEDIA_QUERY);
+  const hasRoomForEntryEvidence = useMediaQuery(RIGHT_PANEL_ROOM_TO_OPEN_ITSELF_MEDIA_QUERY);
   const isMobileViewport = useMediaQuery("max-sm");
   const [workspaceLayoutRef, workspaceLayoutWidth] = useElementWidth<HTMLDivElement>();
   const chatRootRef = useRef<HTMLDivElement>(null);
@@ -2217,16 +2228,21 @@ export default function ChatView(props: ChatViewProps) {
   const activeLatestRun = isServerThread ? serverLatestRun : (activeThread?.latestRun ?? null);
   const activeActivityRun = isServerThread ? serverActivityRun : (activeThread?.latestRun ?? null);
   const activeRuntime = isServerThread ? serverRuntime : (activeThread?.runtime ?? null);
+  const worktreeMissing = useMemo(
+    () => isServerThread && serverProjection !== null && worktreeWasNotCreated(serverProjection),
+    [isServerThread, serverProjection],
+  );
   const hasHeldQueuedRuns =
     isServerThread &&
+    !worktreeMissing &&
     serverProjection?.runs.some((run) => run.status === "queued" && run.queueHeld === true) ===
       true;
   const resumableRunId = useMemo(
     () =>
-      !isServerThread || serverProjection === null
+      !isServerThread || serverProjection === null || worktreeMissing
         ? null
         : (resumableRun(serverProjection.runs)?.id ?? null),
-    [isServerThread, serverProjection],
+    [isServerThread, serverProjection, worktreeMissing],
   );
   const parentSubagentThreadId =
     activeThread?.lineage.relationshipToParent === "subagent"
@@ -2675,7 +2691,7 @@ export default function ChatView(props: ChatViewProps) {
   const handleNewThreadInActiveProject = useCallback(() => {
     startNewThreadForProject(activeProjectRef, handleNewThread);
   }, [activeProjectRef, handleNewThread]);
-  const projectGroupingSettings = selectProjectGroupingSettings(settings);
+  const projectGroupingSettings = useProjectGroupingSettings();
   const activeDraftLogicalProjectKey =
     !isServerThread && activeProject
       ? deriveLogicalProjectKeyFromSettings(activeProject, projectGroupingSettings)
@@ -3341,6 +3357,9 @@ export default function ChatView(props: ChatViewProps) {
     activeThreadId,
     activePendingUserInput?.requestId,
   ]);
+  const activeQuestionAnswerDraft = useQuestionAnswerDraftStore(
+    (state) => state.draftsByRequestKey[activePendingRequestKey],
+  );
   const pendingQuestionDraftKeys = useMemo(
     () =>
       activeThreadId
@@ -3387,7 +3406,8 @@ export default function ChatView(props: ChatViewProps) {
     ),
   );
   useEffect(() => {
-    if (!activeThread) return;
+    // Until the server's copy is live the question may be missing, not answered.
+    if (!activeThread || !threadRequestsLive) return;
     const questionThread = activeThread;
     const currentRequests = pendingUserInputs;
     const prefix = questionAttachmentDraftPrefix(environmentId, questionThread.id);
@@ -3411,7 +3431,12 @@ export default function ChatView(props: ChatViewProps) {
       if (key.startsWith(prefix) && !retained.has(DraftId.make(key)))
         clearQuestionAttachmentDraft(DraftId.make(key));
     }
-  }, [environmentId, activeThread, pendingUserInputs]);
+    useQuestionAnswerDraftStore.getState().retainThreadRequests(
+      environmentId,
+      questionThread.id,
+      currentRequests.map((request) => request.requestId),
+    );
+  }, [environmentId, activeThread, pendingUserInputs, threadRequestsLive]);
   const activePendingDraftAnswers = useMemo(() => {
     if (!activePendingUserInput || !activeThreadId) return EMPTY_PENDING_USER_INPUT_ANSWERS;
     return Object.fromEntries(
@@ -3427,7 +3452,7 @@ export default function ChatView(props: ChatViewProps) {
         return [
           question.id,
           {
-            ...pendingUserInputAnswersByRequestId[activePendingRequestKey]?.[question.id],
+            ...activeQuestionAnswerDraft?.answers[question.id],
             attachmentCount: attachments.length,
             attachmentsBlocked:
               (attachments.length > 0 && !supportsQuestionAttachments) ||
@@ -3445,11 +3470,10 @@ export default function ChatView(props: ChatViewProps) {
     questionUploadsBlocked,
     supportsQuestionAttachments,
     questionPreparations,
-    pendingUserInputAnswersByRequestId,
-    activePendingRequestKey,
+    activeQuestionAnswerDraft,
   ]);
   const activePendingQuestionIndex = activePendingUserInput
-    ? (pendingUserInputQuestionIndexByRequestId[activePendingRequestKey] ?? 0)
+    ? (activeQuestionAnswerDraft?.questionIndex ?? 0)
     : 0;
   const activePendingProgress = useMemo(
     () =>
@@ -4041,8 +4065,13 @@ export default function ChatView(props: ChatViewProps) {
       ),
     [timelineEntries],
   );
+  // A cached but empty thread waits in the "syncing" phase, which has no loading label of its own.
+  const timelineIsWaiting = timelineEntries.length === 0 && threadSyncPhase !== null;
+  const timelineWaitIsSlow =
+    useDelayedStatus(routeThreadKey, timelineIsWaiting ? "waiting" : null) !== null;
   const displayedTimeline = resolveThreadSwitchTimeline({
-    loading: timelineEntries.length === 0 && threadSyncPhase !== null,
+    loading: timelineIsWaiting,
+    loadingIsSlow: timelineWaitIsSlow,
     activeThreadKey,
     nextEntries: timelineEntries,
     rememberedForActive: peekRememberedThreadTimeline<typeof timelineEntries>(activeThreadKey),
@@ -5701,6 +5730,60 @@ export default function ChatView(props: ChatViewProps) {
     shouldUsePlanSidebarSheet,
     threadDetailLoading,
   ]);
+  const entryPullRequest =
+    proactivePullRequestsKey === null
+      ? null
+      : !pullRequestsCapabilityKnown
+        ? undefined
+        : supportsPullRequests && linkedThreadPullRequest !== null && visiblePullRequestCount <= 1
+          ? pullRequestSurface(linkedThreadPullRequest)
+          : pullRequestsSurfaceAvailable
+            ? ({ id: "pull-requests", kind: "pull-requests" } as const)
+            : null;
+  const agentWorking =
+    activeRunningTurnId !== null && !(activeThreadShell && inboxNeed(activeThreadShell) !== null);
+  const latestRunChangedFiles =
+    (turnDiffSummaries.find((checkpoint) => checkpoint.runId === activeLatestRun?.runId)?.files
+      .length ?? 0) > 0;
+  const entryEvidenceThreadRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!isServerThread || activeThreadKey === null || activeThreadRef === null) return;
+    if (entryEvidenceThreadRef.current === activeThreadKey) return;
+    const panels = useRightPanelStore.getState();
+    const userActionRevision = panels.getUserActionRevision(activeThreadRef);
+    // On a phone, a tablet or a small laptop the panel would cover or crowd the conversation, so it
+    // opens by hand there.
+    const evidence =
+      opensEvidence && hasRoomForEntryEvidence
+        ? resolveEntryEvidence({
+            panel: selectThreadRightPanelState(panels.byThreadKey, activeThreadRef),
+            userActionRevision,
+            pullRequest: entryPullRequest,
+            threadLoading: threadDetailLoading,
+            agentWorking,
+            hasOwnWorktree: activeThread?.worktreePath != null,
+            latestRunChangedFiles,
+            gitStatus: gitStatusQuery.data,
+          })
+        : null;
+    if (evidence === "defer") return;
+    entryEvidenceThreadRef.current = activeThreadKey;
+    if (evidence !== null) {
+      panels.openProactive(activeThreadRef, evidence, userActionRevision);
+    }
+  }, [
+    activeThread?.worktreePath,
+    activeThreadKey,
+    activeThreadRef,
+    agentWorking,
+    entryPullRequest,
+    gitStatusQuery.data,
+    isServerThread,
+    latestRunChangedFiles,
+    hasRoomForEntryEvidence,
+    opensEvidence,
+    threadDetailLoading,
+  ]);
   const closePreviewPanel = useCallback(() => {
     if (activeThreadRef) {
       // Closing the panel on a live browser or device floats it instead of dropping it. Not while
@@ -6981,7 +7064,7 @@ export default function ChatView(props: ChatViewProps) {
     activeThreadWokeAt,
   ]);
   const activeThreadSettled =
-    supportsSettlement && activeThreadShell?.settledOverride === "settled";
+    supportsSettlement && activeThreadShell !== null && isThreadMarkedSettled(activeThreadShell);
   const unsettleThreadMutation = useAtomCommand(threadEnvironment.unsettle, {
     reportFailure: false,
   });
@@ -7508,14 +7591,39 @@ export default function ChatView(props: ChatViewProps) {
             });
             if (result._tag === "Failure") throw squashAtomCommandFailure(result);
           },
+          ...(serverRuntime.providerInstanceId
+            ? {
+                onCheckAgain: () => checkProviderAgain(serverRuntime.providerInstanceId!),
+              }
+            : {}),
         })
       : null;
+  // The stopped reply is the last thing in the conversation, with nothing to say why it ends there.
+  const stoppedByRestart =
+    resumableRunId !== null &&
+    !isResuming &&
+    serverProjection?.runs.find((run) => run.id === resumableRunId)?.stoppedByRestart === true;
+  const restartBanner: ComposerBannerStackItem | null = stoppedByRestart
+    ? {
+        id: `stopped-by-restart:${resumableRunId}`,
+        variant: "warning",
+        icon: <RotateCwIcon />,
+        title: "Stopped by a Server Restart",
+        description: "The agent did not finish. Continue picks up where it left off.",
+        actions: (
+          <Button size="xs" onClick={() => void onResume()}>
+            Continue
+          </Button>
+        ),
+      }
+    : null;
   // The copy side of an agent's conversation says so, and asks before the first message typed in it.
   const copyGuard = useConversationCopyGuard(environmentId, threadId);
   const copyBannerItem = copyGuard.bannerItem;
   const composerBannerItems = useMemo<ComposerBannerStackEntry[]>(() => {
     const copyItems = copyBannerItem === null ? [] : [copyBannerItem];
     const limitRecoveryItems = limitRecoveryBanner === null ? [] : [limitRecoveryBanner];
+    const restartItems = restartBanner === null ? [] : [restartBanner];
     const resumeCompactionItems =
       resumeCompactionBannerItem === null ? [] : [resumeCompactionBannerItem];
     const wokeThreadItems = wokeThreadBannerItem === null ? [] : [wokeThreadBannerItem];
@@ -7528,6 +7636,7 @@ export default function ChatView(props: ChatViewProps) {
         ...copyItems,
         ...feedbackBannerItems,
         ...limitRecoveryItems,
+        ...restartItems,
         ...usageLimitsItems,
         ...projectCloneItems,
         ...systemComposerBannerItems,
@@ -7540,6 +7649,7 @@ export default function ChatView(props: ChatViewProps) {
       ...copyItems,
       ...feedbackBannerItems,
       ...limitRecoveryItems,
+      ...restartItems,
       ...usageLimitsItems,
       ...projectCloneItems,
       ...systemComposerBannerItems,
@@ -7597,6 +7707,7 @@ export default function ChatView(props: ChatViewProps) {
     localCheckoutBranchMismatch,
     parkedThreadBannerItem,
     projectCloneBannerItem,
+    restartBanner,
     resumeCompactionBannerItem,
     showBranchMismatchBanner,
     systemComposerBannerItems,
@@ -8496,7 +8607,36 @@ export default function ChatView(props: ChatViewProps) {
     }
   };
 
-  const onResume = () => resumeThread();
+  // The server keeps no worktree to come back to, so the message moves to a new thread that asks
+  // for one again. It waits in the composer: the reason may need fixing, or another branch.
+  const retryInNewWorktree = async () => {
+    if (!activeThread || !activeProject || !serverProjection) return;
+    const run = latestExecutedRun(serverProjection.runs);
+    const message = serverProjection.messages.find(
+      (candidate) => candidate.runId === run?.id && candidate.role === "user",
+    );
+    const opened = await handleNewThread(
+      scopeProjectRef(activeThread.environmentId, activeProject.id),
+      { fresh: true, envMode: "worktree" },
+    );
+    if (opened === null) return;
+    const store = useComposerDraftStore.getState();
+    if (message) store.setPrompt(opened.draftId, message.text);
+    if (message && message.attachments.length > 0) {
+      toastManager.add({ type: "info", title: "Attach your files again before you send." });
+    }
+  };
+
+  const onResume = () =>
+    resumeThread(
+      resolveResumeModelSelection({
+        threadModelSelection: activeThread?.modelSelection,
+        composerModelSelection: composerRef.current?.getSendContext().selectedModelSelection,
+        composerModelSelectionExplicit,
+        supportsProviderSwitchingViaHandoff,
+        providers: providerInstanceEntries,
+      }),
+    );
   // `modelSelection` moves the resumed thread to another account; without it the
   // thread carries on where it stopped.
   const resumeThread = async (modelSelection?: ModelSelection) => {
@@ -9935,14 +10075,14 @@ export default function ChatView(props: ChatViewProps) {
         markPromotedDraftThreadByRef(backgroundThreadRef);
         try {
           backgroundDraftOpened = Boolean(
-            await handleNewThread(
-              scopeProjectRef(activeProject.environmentId, activeProject.id),
-              resolveBackgroundDraftWorkspaceOptions({
+            await handleNewThread(scopeProjectRef(activeProject.environmentId, activeProject.id), {
+              ...resolveBackgroundDraftWorkspaceOptions({
                 envMode: sendEnvMode,
                 branch: activeThreadBranch,
                 startFromOrigin,
               }),
-            ),
+              keepsView: true,
+            }),
           );
         } catch (error) {
           clearBackgroundDraftSubmissionByRef(backgroundThreadRef);
@@ -10225,10 +10365,9 @@ export default function ChatView(props: ChatViewProps) {
       if (!activePendingUserInput) {
         return;
       }
-      setPendingUserInputQuestionIndexByRequestId((existing) => ({
-        ...existing,
-        [activePendingRequestKey]: nextQuestionIndex,
-      }));
+      useQuestionAnswerDraftStore
+        .getState()
+        .setQuestionIndex(activePendingRequestKey, nextQuestionIndex);
     },
     [activePendingUserInput, activePendingRequestKey],
   );
@@ -10243,35 +10382,26 @@ export default function ChatView(props: ChatViewProps) {
       // The option replaces the custom answer. Anything typed there is the
       // user's text, so it goes back to the thread draft instead of vanishing.
       const displacedAnswer =
-        pendingUserInputAnswersByRequestId[activePendingRequestKey]?.[questionId]?.customAnswer;
+        useQuestionAnswerDraftStore.getState().draftsByRequestKey[activePendingRequestKey]?.answers[
+          questionId
+        ]?.customAnswer;
       const currentPrompt =
         useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)?.prompt ?? "";
       const nextPrompt = carryDisplacedCustomAnswerIntoPrompt(currentPrompt, displacedAnswer);
       if (nextPrompt !== currentPrompt) {
         setComposerDraftPrompt(composerDraftTarget, nextPrompt);
       }
-      setPendingUserInputAnswersByRequestId((existing) => {
-        const question =
-          (activePendingProgress?.activeQuestion?.id === questionId
-            ? activePendingProgress.activeQuestion
-            : undefined) ??
-          activePendingUserInput.questions.find((entry) => entry.id === questionId);
-        if (!question) {
-          return existing;
-        }
-
-        return {
-          ...existing,
-          [activePendingRequestKey]: {
-            ...existing[activePendingRequestKey],
-            [questionId]: togglePendingUserInputOptionSelection(
-              question,
-              existing[activePendingRequestKey]?.[questionId],
-              optionValue,
-            ),
-          },
-        };
-      });
+      const question =
+        (activePendingProgress?.activeQuestion?.id === questionId
+          ? activePendingProgress.activeQuestion
+          : undefined) ?? activePendingUserInput.questions.find((entry) => entry.id === questionId);
+      if (question) {
+        useQuestionAnswerDraftStore
+          .getState()
+          .updateAnswer(activePendingRequestKey, questionId, (current) =>
+            togglePendingUserInputOptionSelection(question, current, optionValue),
+          );
+      }
       promptRef.current = "";
       composerRef.current?.resetCursorState({ cursor: 0 });
     },
@@ -10282,7 +10412,6 @@ export default function ChatView(props: ChatViewProps) {
       clearUserInputSubmitError,
       composerDraftTarget,
       composerRef,
-      pendingUserInputAnswersByRequestId,
       setComposerDraftPrompt,
     ],
   );
@@ -10304,16 +10433,11 @@ export default function ChatView(props: ChatViewProps) {
       }
       clearUserInputSubmitError(activePendingRequestKey);
       promptRef.current = value;
-      setPendingUserInputAnswersByRequestId((existing) => ({
-        ...existing,
-        [activePendingRequestKey]: {
-          ...existing[activePendingRequestKey],
-          [questionId]: setPendingUserInputCustomAnswer(
-            existing[activePendingRequestKey]?.[questionId],
-            value,
-          ),
-        },
-      }));
+      useQuestionAnswerDraftStore
+        .getState()
+        .updateAnswer(activePendingRequestKey, questionId, (current) =>
+          setPendingUserInputCustomAnswer(current, value),
+        );
       const snapshot = composerRef.current?.readSnapshot();
       if (
         snapshot?.value !== value ||
@@ -10907,6 +11031,14 @@ export default function ChatView(props: ChatViewProps) {
     },
     [activeThreadRef, diffOpen, isServerThread, onDiffPanelOpen],
   );
+  const reviewWork = useMemo(
+    () => ({
+      checkpoints: turnDiffSummaries,
+      sessions: isPreviewSupportedInRuntime() ? activePreviewState.sessions : null,
+      onOpenTurn: onOpenTurnDiff,
+    }),
+    [activePreviewState.sessions, onOpenTurnDiff, turnDiffSummaries],
+  );
   // The revert handler is read from a ref at call-time so the callback
   // reference is fully stable and never busts TimelineRowCtx identity.
   const onRevertToTurnCountRef = useRef(onRevertToTurnCount);
@@ -11414,8 +11546,8 @@ export default function ChatView(props: ChatViewProps) {
                 </div>
               </div>
             ) : null}
-            {/* Banners overlay the timeline without changing its content height. */}
-            <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex flex-col">
+            {/* Banners take their own room above the timeline, so they never cover a message. */}
+            <div className="flex shrink-0 flex-col">
               <ProviderStatusBanner
                 status={visibleProviderStatus}
                 onDismiss={() => setDismissedProviderStatusBannerKey(providerStatusBannerKey)}
@@ -11448,6 +11580,9 @@ export default function ChatView(props: ChatViewProps) {
                   setThreadErrorBannerDismissTick((tick) => tick + 1);
                 }}
                 {...(resumableRunId === null || isResuming ? {} : { onContinue: onResume })}
+                {...(worktreeMissing && visibleThreadError === serverRuntime?.lastError
+                  ? { onRetryWorktree: () => void retryInNewWorktree() }
+                  : {})}
                 {...(activeProviderInstanceId === null
                   ? {}
                   : {
@@ -11589,7 +11724,11 @@ export default function ChatView(props: ChatViewProps) {
                   onManualNavigation={cancelTimelineLiveFollowForUserNavigation}
                   cancelPositionRestoreRef={cancelPositionRestoreRef}
                   hideEmptyPlaceholder={isDraftHeroState || threadDetailLoading}
-                  loadingLabel={timelineLoadingLabel}
+                  loadingLabel={
+                    timelineLoadingLabel !== null && activeEnvironmentUnavailable
+                      ? "Messages load when the connection is back."
+                      : timelineLoadingLabel
+                  }
                   // Keep the changing virtualized timeline off a CSS mask layer.
                   topFadeEnabled={false}
                   {...(paintOnlyDisplayedTimeline || threadHistoryControls === undefined
@@ -11711,6 +11850,7 @@ export default function ChatView(props: ChatViewProps) {
                           ) : null}
                           {!composerMounted ? null : (
                             <ChatComposer
+                              reviewWork={reviewWork}
                               multipleModelSelections={multipleModelSelections}
                               supportsMultipleModels={
                                 serverConfig?.environment.capabilities.requiredWorktreeBootstrap ===

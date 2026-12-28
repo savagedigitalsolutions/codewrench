@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+uid=$(stat -c %u /run/cw-voice)
+gid=$(stat -c %g /run/cw-voice)
+test "$uid" -gt 0
+exec /usr/bin/docker run --rm --name cw-director-voice --pull=never --network none \
+  --user "$uid:$gid" --group-add 1001 --read-only --tmpfs /tmp:rw,nosuid,nodev,size=256m --tmpfs /phonetics:rw,nosuid,nodev,exec,size=32m \
+  --mount type=bind,source=/run/cw-voice,target=/run/cw-voice \
+  --mount type=bind,source=/opt/cw-voice/worker.py,target=/worker.py,readonly \
+  --memory 5g --memory-swap 5g --cpus 4 --pids-limit 160 --cap-drop ALL --security-opt no-new-privileges \
+  --gpus device=0 -e USE_GPU=true -e DEVICE=gpu -e OMP_NUM_THREADS=3 -e MKL_NUM_THREADS=3 \
+  -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 -e HF_HUB_OFFLINE=1 \
+  --entrypoint /app/.venv/bin/python sha256:edafd3f24b7a2e5d4d8991fbd9b3d0f42fd1ed0e3e4ccf5e25d3e939e1e47e38 -u /worker.py

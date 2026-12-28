@@ -12,9 +12,12 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { McpSchema, McpServer } from "effect/unstable/ai";
 
+import * as AgentWorkspace from "../../agents/AgentWorkspace.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../../project/ProjectService.ts";
 import * as ServerSettings from "../../serverSettings.ts";
+import * as ScheduledTasks from "../../scheduledTasks/ScheduledTaskService.ts";
+import * as OrchestratorService from "../OrchestratorMcpService.ts";
 import { restrictScope } from "../AgentToolAccess.ts";
 import * as McpInvocationContext from "../McpInvocationContext.ts";
 import { AttachmentHandlersLive } from "./attachment/handlers.ts";
@@ -95,6 +98,7 @@ const registrations = Layer.mergeAll(
   Layer.provide(
     Layer.mergeAll(
       threads,
+      Layer.mock(AgentWorkspace.AgentWorkspace)({ threadAgent: () => Effect.succeed(null) }),
       NodeCrypto.layer,
       ServerSettings.layerTest({ enableAgentCrossProjectAccess: false }),
       Layer.mock(ProjectService.ProjectService)({}),
@@ -197,5 +201,52 @@ it.effect("keeps launching into a worktree behind the Worktrees switch", () =>
         message: "This agent's Worktrees access is switched off.",
       });
     }
+  }).pipe(Effect.provide(registrations)),
+);
+
+it.effect("Run Now respects the caller's private schedule visibility even within one project", () =>
+  Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    const invoked: string[] = [];
+    const run = (taskId: string) =>
+      server.callTool({ name: "run_scheduled_task_now", arguments: { taskId } }).pipe(
+        Effect.provideService(McpInvocationContext.McpInvocationContext, fullScope),
+        Effect.provideService(McpSchema.McpServerClient, client),
+        Effect.provide(
+          Layer.mergeAll(
+            Layer.mock(OrchestratorService.OrchestratorMcpService)({
+              listScheduledTasks: (scope) => {
+                expect(scope.threadId).toBe(ownThreadId);
+                return Effect.succeed({ tasks: [{ scheduledTaskId: "visible" }] } as never);
+              },
+            }),
+            Layer.mock(ScheduledTasks.ScheduledTaskService)({
+              list: () =>
+                Effect.succeed({
+                  tasks: [
+                    { id: "private", projectId },
+                    { id: "visible", projectId },
+                  ],
+                } as never),
+              runNow: ({ id }) => {
+                invoked.push(id);
+                return Effect.succeed({
+                  task: {
+                    id,
+                    threadId: null,
+                    lastRunStatus: "running",
+                    runCount: 1,
+                    nextRunAt: null,
+                  },
+                } as never);
+              },
+            }),
+          ),
+        ),
+      );
+    expect((yield* run("private")).structuredContent).toMatchObject({ code: "invalid_request" });
+    expect(invoked).toEqual([]);
+    expect((yield* run("visible")).structuredContent).toMatchObject({ taskId: "visible" });
+    expect(invoked).toEqual(["visible"]);
   }).pipe(Effect.provide(registrations)),
 );

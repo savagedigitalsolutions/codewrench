@@ -35,6 +35,7 @@ import {
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
 import { videoMimeType } from "@t3tools/shared/video";
+import { modelSelectionsEqual } from "@t3tools/shared/model";
 import {
   appendCodexArtifactTemplateUsePrompt,
   codexArtifactTemplateUsePrompt,
@@ -201,6 +202,47 @@ export function resolveProactiveTurnDiffAction(input: {
     0,
   );
   return input.checkpoint.files.length >= 3 || changedLines >= 50 ? "open" : "ignore";
+}
+
+type EvidenceSurface = Extract<
+  RightPanelSurface,
+  { kind: "diff" | "pull-request" | "pull-requests" }
+>;
+
+/**
+ * What to show beside a conversation when its page opens: a linked pull request, otherwise the
+ * session's own uncommitted changes. Null leaves the panel alone, which is always the answer once
+ * the user arranged it; a browser tab alone does not count, since the agent adds those.
+ */
+export function resolveEntryEvidence(input: {
+  panel: { readonly isOpen: boolean; readonly surfaces: ReadonlyArray<RightPanelSurface> };
+  userActionRevision: number;
+  pullRequest: EvidenceSurface | null | undefined;
+  threadLoading: boolean;
+  agentWorking: boolean;
+  hasOwnWorktree: boolean;
+  latestRunChangedFiles: boolean;
+  gitStatus:
+    | { readonly isRepo: boolean; readonly hasWorkingTreeChanges: boolean }
+    | null
+    | undefined;
+}): "defer" | EvidenceSurface | null {
+  if (
+    input.panel.isOpen ||
+    input.userActionRevision > 0 ||
+    input.panel.surfaces.some((surface) => surface.kind !== "preview")
+  ) {
+    return null;
+  }
+  if (input.pullRequest) return input.pullRequest;
+  if (input.pullRequest === undefined || input.threadLoading) return "defer";
+  // Changes still being written are not ready to judge, and a shared checkout may hold someone
+  // else's, so those only count when this session's latest run wrote some.
+  if (input.agentWorking || !(input.hasOwnWorktree || input.latestRunChangedFiles)) return null;
+  if (!input.gitStatus) return "defer";
+  return input.gitStatus.isRepo && input.gitStatus.hasWorkingTreeChanges
+    ? { id: "diff", kind: "diff" }
+    : null;
 }
 
 export function codexArtifactTemplatePromptToAppend(
@@ -408,6 +450,11 @@ export function isPaintOnlyThreadTimeline(
 
 export function resolveThreadSwitchTimeline<T extends readonly unknown[]>(input: {
   loading: boolean;
+  /**
+   * The wait has gone on long enough to say so. The previous thread's timeline only bridges a quick
+   * switch; left up any longer, offline above all, it reads as this thread's own conversation.
+   */
+  loadingIsSlow?: boolean;
   activeThreadKey: string | null;
   nextEntries: T;
   rememberedForActive?: T | null;
@@ -426,6 +473,7 @@ export function resolveThreadSwitchTimeline<T extends readonly unknown[]>(input:
   const lastReady = input.lastReady ?? peekHeldThreadTimeline<T>();
   if (
     input.loading &&
+    !input.loadingIsSlow &&
     lastReady !== null &&
     lastReady.threadKey !== null &&
     lastReady.threadKey !== input.activeThreadKey &&
@@ -562,6 +610,56 @@ export function shouldWriteThreadErrorToCurrentServerThread(input: {
     input.serverThread.environmentId === input.routeThreadRef.environmentId &&
     input.serverThread.id === input.targetThreadId,
   );
+}
+
+/**
+ * Choose a model selection override for Continue/resume actions.
+ * Returns the composer's selection when the user explicitly switched models/providers,
+ * or when the thread's bound provider has been disabled and the composer resolved to an enabled one.
+ */
+export function resolveResumeModelSelection(input: {
+  threadModelSelection: ModelSelection | null | undefined;
+  composerModelSelection: ModelSelection | null | undefined;
+  composerModelSelectionExplicit: boolean;
+  supportsProviderSwitchingViaHandoff: boolean;
+  providers: ReadonlyArray<Pick<ProviderInstanceEntry, "instanceId" | "enabled" | "status">>;
+}): ModelSelection | undefined {
+  const {
+    threadModelSelection,
+    composerModelSelection,
+    composerModelSelectionExplicit,
+    supportsProviderSwitchingViaHandoff,
+    providers,
+  } = input;
+  if (!threadModelSelection || !composerModelSelection) {
+    return undefined;
+  }
+  if (
+    composerModelSelection.instanceId === NO_PROVIDER_MODEL_SELECTION.instanceId ||
+    modelSelectionsEqual(composerModelSelection, threadModelSelection)
+  ) {
+    return undefined;
+  }
+  const switchingProvider = composerModelSelection.instanceId !== threadModelSelection.instanceId;
+  if (switchingProvider && !supportsProviderSwitchingViaHandoff) {
+    return undefined;
+  }
+  const composerProvider = providers.find(
+    (provider) => provider.instanceId === composerModelSelection.instanceId,
+  );
+  if (!composerProvider || !composerProvider.enabled || composerProvider.status === "disabled") {
+    return undefined;
+  }
+  if (composerModelSelectionExplicit) {
+    return composerModelSelection;
+  }
+  const threadProvider = providers.find(
+    (provider) => provider.instanceId === threadModelSelection.instanceId,
+  );
+  const threadProviderDisabled =
+    threadProvider !== undefined &&
+    (threadProvider.enabled === false || threadProvider.status === "disabled");
+  return threadProviderDisabled ? composerModelSelection : undefined;
 }
 
 /** Use the same enabled instance for the composer, provider status, and chat actions. */

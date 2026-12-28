@@ -87,6 +87,14 @@ itself, or **Skip** to leave them for a setup script. It resolves in the same or
 workspace default: a `"worktreeSubmodules"` value in the `t3.json` of the branch being checked out
 applies when the project and environment are both on **Inherit**.
 
+## When a worktree can't be created
+
+If Git can't create the worktree, the thread stops and shows **The worktree was not created** with
+the reason. Messages you queued while it was being set up stay queued, so nothing runs in your main
+checkout. Choose **Try Again** to open a new draft with your original message and **New worktree**
+already selected. Attach any files again before you send. A new message typed in the stopped thread
+runs in the current checkout.
+
 ## Storage cleanup
 
 Open **Settings → Storage** to enable automatic cleanup on one machine or all connected

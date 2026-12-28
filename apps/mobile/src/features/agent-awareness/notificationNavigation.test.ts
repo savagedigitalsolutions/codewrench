@@ -190,6 +190,43 @@ describe("extractAgentNotificationDeepLink", () => {
 });
 
 describe("routeAgentNotificationResponseOnce", () => {
+  it.each([
+    { environmentId: "env", decisionKey: "approval:one&two" },
+    { deepLink: "/today?environmentId=env&focusDecisionKey=approval%3Aone%26two" },
+  ])("retries a failed Director navigation and ignores a repeated delivery of %o", (data) => {
+    const navigate = vi.fn().mockImplementationOnce(() => {
+      throw new Error("Navigator unavailable");
+    });
+    const input = {
+      handledResponseIds: new Set<string>(),
+      response: responseWithData(data),
+      navigate,
+    };
+    expect(() => routeAgentNotificationResponseOnce(input)).toThrow("Navigator unavailable");
+    routeAgentNotificationResponseOnce(input);
+    routeAgentNotificationResponseOnce(input);
+    expect(navigate).toHaveBeenCalledTimes(2);
+    const url = new URL(navigate.mock.calls[1]![0], "https://codewrench.local");
+    expect(url.pathname).toBe("/director");
+    expect(url.searchParams.get("environmentId")).toBe("env");
+    expect(url.searchParams.get("focusDecisionKey")).toBe("approval:one&two");
+  });
+
+  it("keeps the explicit thread destination on a Director alert that carries both IDs", () => {
+    const navigate = vi.fn();
+    routeAgentNotificationResponseOnce({
+      handledResponseIds: new Set(),
+      response: responseWithData({
+        environmentId: "home",
+        threadId: "proof",
+        decisionKey: "q",
+        deepLink: "/threads/home/proof",
+      }),
+      navigate,
+    });
+    expect(navigate).toHaveBeenCalledExactlyOnceWith("/threads/home/proof");
+  });
+
   it("does not navigate twice when the initial and listener responses refer to one notification", () => {
     const handledResponseIds = new Set<string>();
     const navigations: Array<string> = [];

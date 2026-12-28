@@ -2,6 +2,7 @@ import { vi } from "vite-plus/test";
 import { historyResponseItems } from "../ContextHandoffBudget.ts";
 import { assert, describe, it } from "@effect/vitest";
 import {
+  agentGoalTaskId,
   CommandId,
   type ChatAttachment,
   EventId,
@@ -446,6 +447,253 @@ const waitForIdle = Effect.fn("ProviderSwitchTest.waitForIdle")(function* (
     yield* Effect.sleep("5 millis");
   }
   return yield* Effect.die(new Error("Provider switch test timed out waiting for idle"));
+});
+
+describe("scheduled wake admission", () => {
+  it.live.each([
+    "astra",
+    "local",
+    "fallback",
+    "missing",
+    "ordinary",
+    "retry",
+    "retry-current",
+    "competing-attempt",
+    "moved-model",
+    "stale",
+    "ambiguous",
+    "moved",
+    "blocked",
+    "wrong-model",
+    "missing-task",
+    "other-astra",
+    "other-local",
+    "other-ordinary",
+    "other-missing-task",
+    "other-reassigned",
+    "other-ambiguous",
+    "other-late-auditor",
+    "other-late-astra",
+    "other-retry",
+    "other-retry-current",
+    "other-competing-attempt",
+    "other-manual",
+    "other-binding-only",
+    "other-agent-only",
+  ] as const)("checks the effective attempt for %s", (example) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const cwd = yield* checkpointWorkspace(`wake-${example}`);
+        const scenario = example.replace(/^other-/, "");
+        const sql = yield* SqlClient.SqlClient;
+        const ordinary = ["ordinary", "late-auditor", "late-astra", "binding-only"].includes(
+          scenario,
+        );
+        const owner = ordinary ? "org:platform-engineering" : "org:system-auditor";
+        const goal = example.startsWith("other-") ? "additional:review" : owner;
+        const task = agentGoalTaskId(goal);
+        const time = "2026-12-20T04:00:00.000Z";
+        const trigger = scenario === "manual" ? "manual" : "scheduled";
+        const fire = `${task}:${Date.parse(time)}:${trigger}`;
+        const wake = ThreadId.make(`director-worker:wake:${fire}`);
+        const messageId = MessageId.make(`scheduled-task-message:${fire}`);
+        const astra = { ...CODEX_MODEL_SELECTION, model: "gpt-6.3-astra" };
+        const local = {
+          instanceId: ProviderInstanceId.make("local"),
+          model: "qwen4-35b-a3b-think",
+        };
+        const selection =
+          (ordinary && scenario !== "late-astra") || ["local", "fallback"].includes(scenario)
+            ? local
+            : scenario === "wrong-model"
+              ? CODEX_MODEL_SELECTION
+              : astra;
+        const document = {
+          profile: { id: owner },
+          primaryThreadId: `agent:${owner}`,
+          threadIds: [wake],
+          goals: [{ id: goal, scheduledTaskId: task, status: "active" }],
+        };
+        yield* sql`INSERT INTO workbench_agents (id, revision, document)
+        VALUES (${owner},1,${yield* encodeJson(document)})`;
+        if (scenario === "ambiguous") {
+          yield* sql`INSERT INTO workbench_agents (id, revision, document)
+          VALUES ('second',1,${yield* encodeJson({ ...document, profile: { id: "second" } })})`;
+        }
+        const binding =
+          scenario === "binding-only"
+            ? "agent:org:system-auditor"
+            : scenario === "agent-only"
+              ? "agent:org:platform-engineering"
+              : document.primaryThreadId;
+        yield* sql`INSERT INTO scheduled_tasks
+        (task_id,title,prompt,enabled,schedule_json,project_id,thread_id,workspace_strategy_json,
+         model_selection_json,runtime_mode,interaction_mode,created_by,creation_source,
+         created_at,updated_at,last_run_at,last_run_status,run_count,execution_json)
+        VALUES (${task},'Review','Review',1,'{}',${projectId},${binding},'{}',${yield* encodeJson(astra)},
+          'full-access','default','user','server',${time},${time},${time},'running',1,
+          ${yield* encodeJson({ messageId })})`;
+        const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+        const generation = yield* Ref.make(0);
+        const adapter = makeTestAdapter({
+          instanceId: selection.instanceId,
+          driver: selection === local ? CLAUDE_DRIVER : CODEX_DRIVER,
+          capabilities:
+            selection === local ? ClaudeProviderCapabilitiesV2 : CodexProviderCapabilitiesV2,
+          modelSelection: selection,
+          capturedTurns,
+          nativeThreadGeneration: generation,
+          nativeSessionLost: ({ nativeId }) =>
+            scenario.startsWith("retry") && nativeId?.endsWith(":0") === true,
+          responseByRunOrdinal: { 1: "Reviewed" },
+        });
+        const registry = ProviderAdapterRegistry.makeLayer([
+          {
+            ...adapter,
+            openSession: (args) =>
+              adapter.openSession(args).pipe(
+                Effect.map((runtime) => ({
+                  ...runtime,
+                  providerSession:
+                    scenario === "missing"
+                      ? { ...runtime.providerSession, model: null }
+                      : runtime.providerSession,
+                  ensureThread: (input) =>
+                    runtime.ensureThread(input).pipe(
+                      Effect.tap(() =>
+                        Effect.gen(function* () {
+                          if (
+                            scenario === "stale" ||
+                            (scenario === "retry" && (yield* Ref.get(generation)) > 1)
+                          ) {
+                            yield* sql`UPDATE scheduled_tasks SET execution_json = '{"messageId":"new-fire"}'`;
+                          }
+                          if (scenario === "competing-attempt") {
+                            yield* sql`INSERT INTO orchestration_v2_projection_run_attempts
+                              (attempt_id, thread_id, run_id, attempt_ordinal, root_node_id, provider,
+                               provider_thread_id, status, provider_instance_id, payload_json)
+                              SELECT 'other', thread_id, run_id, 2, root_node_id, provider,
+                                provider_thread_id, status, provider_instance_id,
+                                json_set(payload_json,'$.id','other','$.attemptOrdinal',2)
+                              FROM orchestration_v2_projection_run_attempts WHERE thread_id = ${wake}`;
+                          }
+                          if (["reassigned", "late-auditor", "late-astra"].includes(scenario)) {
+                            const next = ordinary
+                              ? "org:system-auditor"
+                              : "org:platform-engineering";
+                            yield* sql`UPDATE workbench_agents SET id = ${next},
+                              document = json_set(document, '$.profile.id', ${next},
+                                '$.primaryThreadId', ${`agent:${next}`})`;
+                            yield* sql`UPDATE scheduled_tasks SET thread_id = ${`agent:${next}`}`;
+                          }
+                          if (scenario === "moved-model")
+                            yield* sql`UPDATE orchestration_v2_projection_threads
+                              SET payload_json=json_set(payload_json,'$.modelSelection.model','other')
+                              WHERE thread_id = ${wake}`;
+                          if (scenario === "moved")
+                            yield* sql`UPDATE workbench_agents SET document = json_set(document,'$.threadIds',json('[]'))`;
+                          if (scenario === "blocked")
+                            yield* sql`UPDATE scheduled_tasks SET enabled=0, last_run_status='blocked'`;
+                        }).pipe(Effect.orDie),
+                      ),
+                    ),
+                })),
+              ),
+          },
+        ]);
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("wake:create"),
+            threadId: wake,
+            projectId,
+            createdBy: "user",
+            creationSource: "server",
+            origin: "scheduled",
+            title: "Review",
+            modelSelection: scenario === "fallback" ? astra : selection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("wake:dispatch"),
+            threadId: wake,
+            createdBy: "user",
+            creationSource: "server",
+            messageId,
+            text: "Review",
+            attachments: [],
+            ...(scenario === "missing-task" ? {} : { scheduledTaskId: task }),
+            modelSelection: selection,
+            dispatchMode: { type: "queue_after_active" },
+          });
+          yield* orchestrator.streamStoredEvents.pipe(
+            Stream.filter(
+              ({ event }) =>
+                event.type === "run.updated" &&
+                (event.payload.status === "completed" || event.payload.status === "failed"),
+            ),
+            Stream.runHead,
+          );
+          const projection = yield* orchestrator.getThreadProjection(wake);
+          const allowed = ["astra", "ordinary", "manual", "retry-current"].includes(scenario);
+          assert.equal(projection.runs[0]?.status, allowed ? "completed" : "failed");
+          assert.equal(
+            (yield* Ref.get(capturedTurns)).length,
+            scenario === "retry-current" ? 2 : allowed || scenario === "retry" ? 1 : 0,
+          );
+          if (scenario.startsWith("retry")) {
+            assert.equal(projection.attempts.length, 2);
+            assert.equal(yield* Ref.get(generation), 2);
+          }
+          if (
+            [
+              "stale",
+              "moved",
+              "blocked",
+              "competing-attempt",
+              "moved-model",
+              "reassigned",
+              "late-auditor",
+              "late-astra",
+            ].includes(scenario)
+          )
+            assert.equal(yield* Ref.get(generation), 1);
+          if (
+            [
+              "local",
+              "fallback",
+              "wrong-model",
+              "missing-task",
+              "ambiguous",
+              "missing",
+              "binding-only",
+              "agent-only",
+            ].includes(scenario)
+          )
+            assert.equal(yield* Ref.get(generation), 0);
+        }).pipe(
+          Effect.provide(
+            makeOrchestratorV2ReplayLayerWithRegistry(
+              {
+                name: `wake-${example}`,
+                runtimePolicyOverride: {
+                  cwd,
+                  approvalPolicy: "never",
+                  sandboxPolicy: { type: "readOnly" },
+                },
+              },
+              registry,
+            ),
+          ),
+        );
+      }).pipe(Effect.provide(SqlitePersistenceMemory)),
+    ),
+  );
 });
 
 describe("orchestration v2 provider switching", () => {
@@ -1454,6 +1702,614 @@ describe("orchestration v2 provider switching", () => {
               makeOrchestratorV2ReplayLayerWithRegistry(
                 {
                   name: "handoff-outgrown-window",
+                  runtimePolicyOverride: {
+                    cwd,
+                    approvalPolicy: "never",
+                    sandboxPolicy: { type: "readOnly" },
+                  },
+                },
+                registry,
+              ),
+            ),
+          );
+        }),
+      ),
+  );
+
+  it.live(
+    "rotates a saturated native session to a fresh native session when cross-provider handoff exceeds budget",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const cwd = yield* checkpointWorkspace("handoff-saturated-native-rotation");
+          const codexTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+          const claudeTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+          const codexInjected = yield* Ref.make<ReadonlyArray<unknown>>([]);
+          const codexGeneration = yield* Ref.make(0);
+          const returnCodexSelection = { ...CODEX_MODEL_SELECTION, model: "gpt-6.3-astra" };
+          const registry = ProviderAdapterRegistry.makeLayer([
+            makeTestAdapter({
+              instanceId: CODEX_MODEL_SELECTION.instanceId,
+              driver: CODEX_DRIVER,
+              capabilities: CodexProviderCapabilitiesV2,
+              modelSelection: CODEX_MODEL_SELECTION,
+              responseByRunOrdinal: { 1: "Initial Codex answer", 3: "Recovered Codex answer" },
+              capturedTurns: codexTurns,
+              injectedHistory: codexInjected,
+              nativeThreadGeneration: codexGeneration,
+              canReuseContextUsage: canReuseCodexContextUsage,
+              // Saturated native session before switching providers; Codex has no
+              // getModelContextWindow, so returning on another model leaves zero budget.
+              tokenUsageByRunOrdinal: { 1: { usedTokens: 250_000, maxTokens: 258_400 } },
+            }),
+            makeTestAdapter({
+              instanceId: CLAUDE_MODEL_SELECTION.instanceId,
+              driver: CLAUDE_DRIVER,
+              capabilities: ClaudeProviderCapabilitiesV2,
+              modelSelection: CLAUDE_MODEL_SELECTION,
+              responseByRunOrdinal: { 2: "Cross-provider Claude answer" },
+              capturedTurns: claudeTurns,
+            }),
+          ]);
+          yield* Effect.gen(function* () {
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+            const dispatch = (ordinal: number, text: string, selection: ModelSelection) =>
+              orchestrator.dispatch({
+                type: "message.dispatch",
+                commandId: CommandId.make(`saturated-rotation:${ordinal}`),
+                threadId,
+                messageId: MessageId.make(`saturated-rotation:${ordinal}`),
+                createdBy: "user",
+                creationSource: "web",
+                text,
+                attachments: [],
+                modelSelection: selection,
+                dispatchMode: { type: "start_immediately" },
+              });
+            const wait = (ordinal: number) =>
+              orchestrator.streamStoredEvents.pipe(
+                Stream.filter(
+                  ({ event }) =>
+                    event.type === "run.updated" &&
+                    event.payload.ordinal === ordinal &&
+                    (event.payload.status === "completed" || event.payload.status === "failed"),
+                ),
+                Stream.runHead,
+                Effect.andThen(worker.drain()),
+              );
+            yield* orchestrator.dispatch({
+              type: "thread.create",
+              commandId: CommandId.make("saturated-rotation:create"),
+              threadId,
+              projectId,
+              createdBy: "user",
+              creationSource: "web",
+              title: "Saturated native rotation",
+              modelSelection: CODEX_MODEL_SELECTION,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+            });
+            yield* dispatch(1, "Initial Codex work", CODEX_MODEL_SELECTION);
+            yield* wait(1);
+            yield* dispatch(2, "Cross-provider progress from run 2", CLAUDE_MODEL_SELECTION);
+            yield* wait(2);
+            const returnRequest =
+              "Return to Codex with the full current request intact and untruncated.";
+            yield* dispatch(3, returnRequest, returnCodexSelection);
+            yield* wait(3);
+
+            const projection = yield* orchestrator.getThreadProjection(threadId);
+            assert.deepEqual(
+              projection.runs.map((run) => run.status),
+              ["completed", "completed", "completed"],
+            );
+            assert.equal(yield* Ref.get(codexGeneration), 2);
+            const turns = yield* Ref.get(codexTurns);
+            assert.equal(turns.length, 2);
+            assert.equal(turns[1]!.text, returnRequest);
+            assert.deepEqual(
+              turns.map((turn) => turn.startsFreshNativeSession),
+              [undefined, true],
+            );
+            const codexThread = projection.providerThreads.find(
+              (thread) => thread.providerInstanceId === CODEX_MODEL_SELECTION.instanceId,
+            )!;
+            const rotatedNativeId = `${CODEX_DRIVER}:${threadId}:1`;
+            assert.equal(codexThread.nativeThreadRef?.nativeId, rotatedNativeId);
+            assert.equal(
+              projection.attempts.find((attempt) => attempt.runId === projection.runs[2]!.id)
+                ?.nativeThreadId,
+              rotatedNativeId,
+            );
+            assert.isTrue(
+              projection.contextHandoffs.some(
+                (handoff) =>
+                  handoff.strategy === "full_thread_summary" &&
+                  handoff.coveredRunOrdinals.from === 1 &&
+                  handoff.coveredRunOrdinals.to === 2 &&
+                  handoff.delivery?.nativeThreadId === rotatedNativeId &&
+                  handoff.delivery.status === "injected",
+              ),
+            );
+            assert.isTrue(
+              projection.contextTransfers.some(
+                (transfer) =>
+                  transfer.type === "provider_handoff" &&
+                  transfer.targetRunId === projection.runs[2]!.id &&
+                  transfer.status === "resolved_portable",
+              ),
+            );
+            const injectedJson = yield* encodeJson(yield* Ref.get(codexInjected));
+            assert.include(injectedJson, "Initial Codex work");
+            assert.include(injectedJson, "Cross-provider progress from run 2");
+          }).pipe(
+            Effect.provide(
+              makeOrchestratorV2ReplayLayerWithRegistry(
+                {
+                  name: "handoff-saturated-native-rotation",
+                  runtimePolicyOverride: {
+                    cwd,
+                    approvalPolicy: "never",
+                    sandboxPolicy: { type: "readOnly" },
+                  },
+                },
+                registry,
+              ),
+            ),
+          );
+        }),
+      ),
+  );
+
+  it.live.each([
+    ["request alone exceeds the full model window", "x".repeat(130_000)],
+    ["fresh session still cannot fit handoff coverage", "x".repeat(111_900)],
+  ] as const)(
+    "fails closed with ContextHandoffBudgetError without rotating when %s",
+    ([label, oversizedRequest]) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const slug = label.replaceAll(/[^a-z0-9]+/gi, "-");
+          const cwd = yield* checkpointWorkspace(`handoff-oversized-${slug}`);
+          const codexTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+          const claudeTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+          const codexGeneration = yield* Ref.make(0);
+          const returnCodexSelection = { ...CODEX_MODEL_SELECTION, model: "gpt-6.3-astra" };
+          const registry = ProviderAdapterRegistry.makeLayer([
+            makeTestAdapter({
+              instanceId: CODEX_MODEL_SELECTION.instanceId,
+              driver: CODEX_DRIVER,
+              capabilities: CodexProviderCapabilitiesV2,
+              modelSelection: CODEX_MODEL_SELECTION,
+              responseByRunOrdinal: { 1: "Initial Codex answer" },
+              capturedTurns: codexTurns,
+              nativeThreadGeneration: codexGeneration,
+              canReuseContextUsage: canReuseCodexContextUsage,
+              tokenUsageByRunOrdinal: { 1: { usedTokens: 250_000, maxTokens: 258_400 } },
+            }),
+            makeTestAdapter({
+              instanceId: CLAUDE_MODEL_SELECTION.instanceId,
+              driver: CLAUDE_DRIVER,
+              capabilities: ClaudeProviderCapabilitiesV2,
+              modelSelection: CLAUDE_MODEL_SELECTION,
+              responseByRunOrdinal: { 2: "Cross-provider Claude answer" },
+              capturedTurns: claudeTurns,
+            }),
+          ]);
+          yield* Effect.gen(function* () {
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+            const dispatch = (ordinal: number, text: string, selection: ModelSelection) =>
+              orchestrator.dispatch({
+                type: "message.dispatch",
+                commandId: CommandId.make(`oversized-${slug}:${ordinal}`),
+                threadId,
+                messageId: MessageId.make(`oversized-${slug}:${ordinal}`),
+                createdBy: "user",
+                creationSource: "web",
+                text,
+                attachments: [],
+                modelSelection: selection,
+                dispatchMode: { type: "start_immediately" },
+              });
+            const wait = (ordinal: number) =>
+              orchestrator.streamStoredEvents.pipe(
+                Stream.filter(
+                  ({ event }) =>
+                    event.type === "run.updated" &&
+                    event.payload.ordinal === ordinal &&
+                    (event.payload.status === "completed" || event.payload.status === "failed"),
+                ),
+                Stream.runHead,
+                Effect.andThen(worker.drain()),
+              );
+            yield* orchestrator.dispatch({
+              type: "thread.create",
+              commandId: CommandId.make(`oversized-${slug}:create`),
+              threadId,
+              projectId,
+              createdBy: "user",
+              creationSource: "web",
+              title: "Oversized handoff fails closed",
+              modelSelection: CODEX_MODEL_SELECTION,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+            });
+            yield* dispatch(1, "Initial Codex work", CODEX_MODEL_SELECTION);
+            yield* wait(1);
+            yield* dispatch(2, "Cross-provider progress from run 2", CLAUDE_MODEL_SELECTION);
+            yield* wait(2);
+            yield* dispatch(3, oversizedRequest, returnCodexSelection);
+            yield* wait(3);
+
+            const originalNativeId = `${CODEX_DRIVER}:${threadId}:0`;
+            const projection = yield* orchestrator.getThreadProjection(threadId);
+            assert.deepEqual(
+              projection.runs.map((run) => run.status),
+              ["completed", "completed", "failed"],
+            );
+            const errorItem = projection.turnItems.find(
+              (item) => item.runId === projection.runs[2]!.id && item.type === "error",
+            );
+            assert.equal(errorItem?.type, "error");
+            if (errorItem?.type === "error") {
+              assert.include(
+                errorItem.failure.message,
+                "Insufficient context allowance for the provider handoff",
+              );
+            }
+            assert.equal(yield* Ref.get(codexGeneration), 1);
+            const codexThread = projection.providerThreads.find(
+              (thread) => thread.providerInstanceId === CODEX_MODEL_SELECTION.instanceId,
+            )!;
+            assert.equal(codexThread.nativeThreadRef?.nativeId, originalNativeId);
+            assert.equal(
+              projection.attempts.find((attempt) => attempt.runId === projection.runs[2]!.id)
+                ?.nativeThreadId,
+              originalNativeId,
+            );
+            assert.deepEqual(
+              projection.contextHandoffs
+                .filter((handoff) => handoff.targetRunId === projection.runs[2]!.id)
+                .map((handoff) => handoff.strategy),
+              ["delta_since_target_last_seen"],
+            );
+            assert.equal(
+              projection.contextTransfers.filter(
+                (transfer) => transfer.targetRunId === projection.runs[2]!.id,
+              ).length,
+              1,
+            );
+            // Run 3 never started a truncated turn on Codex.
+            assert.equal((yield* Ref.get(codexTurns)).length, 1);
+
+            const handoffCountAfterRun3 = projection.contextHandoffs.length;
+            const transferCountAfterRun3 = projection.contextTransfers.length;
+
+            // Repeating the same oversized request must not mint a new native session
+            // or append extra handoff/transfer events either.
+            yield* dispatch(4, oversizedRequest, returnCodexSelection);
+            yield* wait(4);
+
+            const projectionAfterRetry = yield* orchestrator.getThreadProjection(threadId);
+            assert.deepEqual(
+              projectionAfterRetry.runs.map((run) => run.status),
+              ["completed", "completed", "failed", "failed"],
+            );
+            const retryErrorItem = projectionAfterRetry.turnItems.find(
+              (item) => item.runId === projectionAfterRetry.runs[3]!.id && item.type === "error",
+            );
+            assert.equal(retryErrorItem?.type, "error");
+            if (retryErrorItem?.type === "error") {
+              assert.include(
+                retryErrorItem.failure.message,
+                "Insufficient context allowance for the provider handoff",
+              );
+            }
+            assert.equal(yield* Ref.get(codexGeneration), 1);
+            const codexThreadAfterRetry = projectionAfterRetry.providerThreads.find(
+              (thread) => thread.providerInstanceId === CODEX_MODEL_SELECTION.instanceId,
+            )!;
+            assert.equal(codexThreadAfterRetry.nativeThreadRef?.nativeId, originalNativeId);
+            assert.equal(
+              projectionAfterRetry.attempts.find(
+                (attempt) => attempt.runId === projectionAfterRetry.runs[3]!.id,
+              )?.nativeThreadId,
+              originalNativeId,
+            );
+            assert.equal(projectionAfterRetry.contextHandoffs.length, handoffCountAfterRun3);
+            assert.equal(projectionAfterRetry.contextTransfers.length, transferCountAfterRun3);
+            assert.isFalse(
+              projectionAfterRetry.contextHandoffs.some(
+                (handoff) =>
+                  handoff.toProviderThreadId === codexThreadAfterRetry.id &&
+                  handoff.strategy === "full_thread_summary",
+              ),
+            );
+            assert.equal((yield* Ref.get(codexTurns)).length, 1);
+          }).pipe(
+            Effect.provide(
+              makeOrchestratorV2ReplayLayerWithRegistry(
+                {
+                  name: `handoff-oversized-${slug}`,
+                  runtimePolicyOverride: {
+                    cwd,
+                    approvalPolicy: "never",
+                    sandboxPolicy: { type: "readOnly" },
+                  },
+                },
+                registry,
+              ),
+            ),
+          );
+        }),
+      ),
+  );
+
+  it.live(
+    "rotates once when a fitting request follows repeated oversized failures on a saturated session",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const cwd = yield* checkpointWorkspace("handoff-oversized-then-fit");
+          const codexTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+          const codexInjected = yield* Ref.make<ReadonlyArray<unknown>>([]);
+          const claudeTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+          const codexGeneration = yield* Ref.make(0);
+          const returnCodexSelection = { ...CODEX_MODEL_SELECTION, model: "gpt-6.3-astra" };
+          const registry = ProviderAdapterRegistry.makeLayer([
+            makeTestAdapter({
+              instanceId: CODEX_MODEL_SELECTION.instanceId,
+              driver: CODEX_DRIVER,
+              capabilities: CodexProviderCapabilitiesV2,
+              modelSelection: CODEX_MODEL_SELECTION,
+              responseByRunOrdinal: {
+                1: "Initial Codex answer",
+                5: "Recovered Codex answer after fitting request",
+              },
+              capturedTurns: codexTurns,
+              injectedHistory: codexInjected,
+              nativeThreadGeneration: codexGeneration,
+              canReuseContextUsage: canReuseCodexContextUsage,
+              tokenUsageByRunOrdinal: { 1: { usedTokens: 250_000, maxTokens: 258_400 } },
+            }),
+            makeTestAdapter({
+              instanceId: CLAUDE_MODEL_SELECTION.instanceId,
+              driver: CLAUDE_DRIVER,
+              capabilities: ClaudeProviderCapabilitiesV2,
+              modelSelection: CLAUDE_MODEL_SELECTION,
+              responseByRunOrdinal: { 2: "Cross-provider Claude answer" },
+              capturedTurns: claudeTurns,
+            }),
+          ]);
+          yield* Effect.gen(function* () {
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+            const dispatch = (ordinal: number, text: string, selection: ModelSelection) =>
+              orchestrator.dispatch({
+                type: "message.dispatch",
+                commandId: CommandId.make(`oversized-then-fit:${ordinal}`),
+                threadId,
+                messageId: MessageId.make(`oversized-then-fit:${ordinal}`),
+                createdBy: "user",
+                creationSource: "web",
+                text,
+                attachments: [],
+                modelSelection: selection,
+                dispatchMode: { type: "start_immediately" },
+              });
+            const wait = (ordinal: number) =>
+              orchestrator.streamStoredEvents.pipe(
+                Stream.filter(
+                  ({ event }) =>
+                    event.type === "run.updated" &&
+                    event.payload.ordinal === ordinal &&
+                    (event.payload.status === "completed" || event.payload.status === "failed"),
+                ),
+                Stream.runHead,
+                Effect.andThen(worker.drain()),
+              );
+            yield* orchestrator.dispatch({
+              type: "thread.create",
+              commandId: CommandId.make("oversized-then-fit:create"),
+              threadId,
+              projectId,
+              createdBy: "user",
+              creationSource: "web",
+              title: "Oversized failures followed by fitting request",
+              modelSelection: CODEX_MODEL_SELECTION,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+            });
+            yield* dispatch(1, "Initial Codex work", CODEX_MODEL_SELECTION);
+            yield* wait(1);
+            yield* dispatch(2, "Cross-provider progress from run 2", CLAUDE_MODEL_SELECTION);
+            yield* wait(2);
+            yield* dispatch(3, "x".repeat(111_900), returnCodexSelection);
+            yield* wait(3);
+            assert.equal(yield* Ref.get(codexGeneration), 1);
+
+            yield* dispatch(4, "x".repeat(111_900), returnCodexSelection);
+            yield* wait(4);
+            assert.equal(yield* Ref.get(codexGeneration), 1);
+
+            const fittingRequest =
+              "Continue on Codex with a request that fits after fresh-session rotation.";
+            yield* dispatch(5, fittingRequest, returnCodexSelection);
+            yield* wait(5);
+
+            const projection = yield* orchestrator.getThreadProjection(threadId);
+            assert.deepEqual(
+              projection.runs.map((run) => run.status),
+              ["completed", "completed", "failed", "failed", "completed"],
+            );
+            assert.equal(yield* Ref.get(codexGeneration), 2);
+            const turns = yield* Ref.get(codexTurns);
+            assert.equal(turns.length, 2);
+            assert.equal(turns[1]!.text, fittingRequest);
+            const rotatedNativeId = `${CODEX_DRIVER}:${threadId}:1`;
+            const codexThread = projection.providerThreads.find(
+              (thread) => thread.providerInstanceId === CODEX_MODEL_SELECTION.instanceId,
+            )!;
+            assert.equal(codexThread.nativeThreadRef?.nativeId, rotatedNativeId);
+            assert.equal(
+              projection.attempts.find((attempt) => attempt.runId === projection.runs[4]!.id)
+                ?.nativeThreadId,
+              rotatedNativeId,
+            );
+            assert.isTrue(
+              projection.contextHandoffs.some(
+                (handoff) =>
+                  handoff.strategy === "full_thread_summary" &&
+                  handoff.coveredRunOrdinals.from === 1 &&
+                  handoff.coveredRunOrdinals.to === 4 &&
+                  handoff.delivery?.nativeThreadId === rotatedNativeId &&
+                  handoff.delivery.status === "injected",
+              ),
+            );
+            const injectedJson = yield* encodeJson(yield* Ref.get(codexInjected));
+            assert.include(injectedJson, "Initial Codex work");
+            assert.include(injectedJson, "Cross-provider progress from run 2");
+          }).pipe(
+            Effect.provide(
+              makeOrchestratorV2ReplayLayerWithRegistry(
+                {
+                  name: "handoff-oversized-then-fit",
+                  runtimePolicyOverride: {
+                    cwd,
+                    approvalPolicy: "never",
+                    sandboxPolicy: { type: "readOnly" },
+                  },
+                },
+                registry,
+              ),
+            ),
+          );
+        }),
+      ),
+  );
+
+  it.live(
+    "reuses a non-saturated native session on cross-provider return without unnecessary rotation",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const cwd = yield* checkpointWorkspace("handoff-nonsaturated-reuse");
+          const codexTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+          const claudeTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+          const codexInjected = yield* Ref.make<ReadonlyArray<unknown>>([]);
+          const codexGeneration = yield* Ref.make(0);
+          const returnCodexSelection = { ...CODEX_MODEL_SELECTION, model: "gpt-6.3-astra" };
+          const registry = ProviderAdapterRegistry.makeLayer([
+            makeTestAdapter({
+              instanceId: CODEX_MODEL_SELECTION.instanceId,
+              driver: CODEX_DRIVER,
+              capabilities: CodexProviderCapabilitiesV2,
+              modelSelection: CODEX_MODEL_SELECTION,
+              responseByRunOrdinal: { 1: "Initial Codex answer", 3: "Reused Codex answer" },
+              capturedTurns: codexTurns,
+              injectedHistory: codexInjected,
+              nativeThreadGeneration: codexGeneration,
+              canReuseContextUsage: canReuseCodexContextUsage,
+              tokenUsageByRunOrdinal: { 1: { usedTokens: 20_000, maxTokens: 258_400 } },
+            }),
+            makeTestAdapter({
+              instanceId: CLAUDE_MODEL_SELECTION.instanceId,
+              driver: CLAUDE_DRIVER,
+              capabilities: ClaudeProviderCapabilitiesV2,
+              modelSelection: CLAUDE_MODEL_SELECTION,
+              responseByRunOrdinal: { 2: "Cross-provider Claude answer" },
+              capturedTurns: claudeTurns,
+            }),
+          ]);
+          yield* Effect.gen(function* () {
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+            const dispatch = (ordinal: number, text: string, selection: ModelSelection) =>
+              orchestrator.dispatch({
+                type: "message.dispatch",
+                commandId: CommandId.make(`nonsaturated-reuse:${ordinal}`),
+                threadId,
+                messageId: MessageId.make(`nonsaturated-reuse:${ordinal}`),
+                createdBy: "user",
+                creationSource: "web",
+                text,
+                attachments: [],
+                modelSelection: selection,
+                dispatchMode: { type: "start_immediately" },
+              });
+            const wait = (ordinal: number) =>
+              orchestrator.streamStoredEvents.pipe(
+                Stream.filter(
+                  ({ event }) =>
+                    event.type === "run.updated" &&
+                    event.payload.ordinal === ordinal &&
+                    (event.payload.status === "completed" || event.payload.status === "failed"),
+                ),
+                Stream.runHead,
+                Effect.andThen(worker.drain()),
+              );
+            yield* orchestrator.dispatch({
+              type: "thread.create",
+              commandId: CommandId.make("nonsaturated-reuse:create"),
+              threadId,
+              projectId,
+              createdBy: "user",
+              creationSource: "web",
+              title: "Non-saturated native reuse",
+              modelSelection: CODEX_MODEL_SELECTION,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+            });
+            yield* dispatch(1, "Initial Codex work", CODEX_MODEL_SELECTION);
+            yield* wait(1);
+            yield* dispatch(2, "Cross-provider progress from run 2", CLAUDE_MODEL_SELECTION);
+            yield* wait(2);
+            yield* dispatch(3, "Continue on Codex", returnCodexSelection);
+            yield* wait(3);
+
+            const projection = yield* orchestrator.getThreadProjection(threadId);
+            assert.deepEqual(
+              projection.runs.map((run) => run.status),
+              ["completed", "completed", "completed"],
+            );
+            assert.equal(yield* Ref.get(codexGeneration), 1);
+            const turns = yield* Ref.get(codexTurns);
+            assert.equal(turns.length, 2);
+            assert.equal(turns[1]!.text, "Continue on Codex");
+            assert.deepEqual(
+              turns.map((turn) => turn.startsFreshNativeSession),
+              [undefined, undefined],
+            );
+            const codexThread = projection.providerThreads.find(
+              (thread) => thread.providerInstanceId === CODEX_MODEL_SELECTION.instanceId,
+            )!;
+            assert.equal(codexThread.nativeThreadRef?.nativeId, `${CODEX_DRIVER}:${threadId}:0`);
+            assert.isFalse(
+              projection.contextHandoffs.some(
+                (handoff) =>
+                  handoff.toProviderThreadId === codexThread.id &&
+                  handoff.strategy === "full_thread_summary",
+              ),
+            );
+            assert.include(
+              yield* encodeJson(yield* Ref.get(codexInjected)),
+              "Cross-provider progress from run 2",
+            );
+          }).pipe(
+            Effect.provide(
+              makeOrchestratorV2ReplayLayerWithRegistry(
+                {
+                  name: "handoff-nonsaturated-reuse",
                   runtimePolicyOverride: {
                     cwd,
                     approvalPolicy: "never",

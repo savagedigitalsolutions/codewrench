@@ -53,7 +53,7 @@ it.effect(
       );
       assert.deepEqual(a[1]!.capabilities, native[0]!.capabilities);
       assert.isNull(a[0]!.capabilities);
-      const b = yield* chatGptModels("account-b", native, "0.169.1").pipe(
+      const b = yield* chatGptModels("account-b", native, "0.177.4").pipe(
         Effect.provideService(HttpClient.HttpClient, http),
       );
       assert.deepEqual(
@@ -62,7 +62,7 @@ it.effect(
       );
       assert.deepEqual(requests, ["Bearer account-a", "Bearer account-b"]);
       // The Codex version rides along so OpenAI answers with the models that version can run.
-      assert.deepEqual(versions, [undefined, "0.169.1"]);
+      assert.deepEqual(versions, [undefined, "0.177.4"]);
     }),
 );
 

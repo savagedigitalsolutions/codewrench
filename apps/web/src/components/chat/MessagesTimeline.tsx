@@ -158,6 +158,7 @@ import type {
   ComposerContextRecord,
   KnownComposerContextRecord,
 } from "@t3tools/contracts";
+import { Badge } from "../ui/badge";
 import { Button, InlineButton } from "../ui/button";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { formatQuietLabel, resolveQuietMinutes } from "@t3tools/client-runtime/work-log/run-wait";
@@ -1440,7 +1441,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
           data-timeline-loading="true"
         >
           {loadingLabel === null ? null : (
-            <p className="text-sm text-muted-foreground/60" role="status">
+            <p className="text-sm text-muted-foreground" role="status">
               {loadingLabel}
             </p>
           )}
@@ -1552,7 +1553,7 @@ function TimelineHistoryControl(props: MessagesTimelineHistoryControls) {
             disabled={props.loading}
             aria-label="Load earlier turns"
             onClick={props.onLoadEarlier}
-            className="w-full py-1.5 text-xs text-muted-foreground/60 hover:text-foreground disabled:cursor-default"
+            className="w-full py-1.5 text-xs text-muted-foreground hover:text-foreground disabled:cursor-default"
           >
             {props.loading ? "Loading earlier turns…" : "Load earlier turns"}
           </button>
@@ -2071,7 +2072,7 @@ function UserVideoAttachment({ file }: { readonly file: ChatFileAttachment }) {
 
   if (asset === null && src === null) {
     return (
-      <div className="flex aspect-[4/3] w-full items-center justify-center rounded-lg border border-border/80 bg-black px-2 py-3 text-center text-2xs text-white/70">
+      <div className="flex aspect-[4/3] w-full items-center justify-center rounded-lg border border-border/80 bg-black px-2 py-3 text-center text-xs text-white/70">
         {file.name}
       </div>
     );
@@ -2421,7 +2422,7 @@ function UserMessageContentRow({
     <div className={cn("group flex flex-col gap-1", !coordination && "items-end")}>
       {userMessage.isAutomation ? (
         <p
-          className="me-1 text-2xs text-muted-foreground/70"
+          className="me-1 text-xs text-muted-foreground"
           data-user-message-attribution="automation"
         >
           {userMessage.scheduledTaskId ? (
@@ -2440,7 +2441,7 @@ function UserMessageContentRow({
           )}
         </p>
       ) : row.message.createdBy === "agent" ? (
-        <p className="me-1 text-2xs text-muted-foreground/70" data-user-message-attribution="agent">
+        <p className="me-1 text-xs text-muted-foreground" data-user-message-attribution="agent">
           {senderThreadId ? (
             <InlineButton
               onClick={() => ctx.onOpenThread(senderThreadId)}
@@ -2495,7 +2496,7 @@ function UserMessageContentRow({
                     />
                   </button>
                 ) : (
-                  <div className="flex min-h-[72px] items-center justify-center px-2 py-3 text-center text-2xs text-muted-foreground/70">
+                  <div className="flex min-h-[72px] items-center justify-center px-2 py-3 text-center text-xs text-muted-foreground">
                     {image.name}
                   </div>
                 )}
@@ -2598,9 +2599,7 @@ function UserMessageContentRow({
       row.projectedItem.item.status !== "pending" &&
       row.projectedItem.item.status !== "waiting" ? (
         <div className="me-1 flex items-center gap-1.5">
-          <span className="rounded-full border border-destructive/25 bg-destructive/8 px-1.5 py-0.5 text-3xs font-medium text-destructive">
-            {row.projectedItem.item.status}
-          </span>
+          <Badge variant="error">{row.projectedItem.item.status}</Badge>
         </div>
       ) : null}
       <div className="flex w-full max-w-[80%] items-center justify-end pe-1 text-xs tabular-nums opacity-0 transition-opacity duration-200 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover:opacity-100">
@@ -2816,7 +2815,7 @@ function AttemptFoldTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "at
     >
       <Icon className="size-3.5 shrink-0 text-muted-foreground" />
       <span className="text-xs font-medium text-foreground/80">{row.label}</span>
-      <span className="text-2xs text-muted-foreground">Partial output retained</span>
+      <span className="text-xs text-muted-foreground">Partial output retained</span>
     </button>
   );
 }
@@ -2971,9 +2970,7 @@ function AssistantMessageMeta({
         <AssistantForkButton projectedItem={projectedItem} />
       ) : null}
       {projectedItem && projectedItem.item.status !== "completed" ? (
-        <span className="rounded-full border border-border/70 px-1.5 py-0.5 font-mono text-3xs text-muted-foreground">
-          {projectedItem.item.status}
-        </span>
+        <Badge variant="outline">{projectedItem.item.status}</Badge>
       ) : null}
       <AssistantCopyButton
         message={message}
@@ -2996,7 +2993,7 @@ function AssistantMessageMeta({
             render={
               <span
                 data-assistant-turn-model=""
-                className="max-w-56 truncate text-muted-foreground/75 text-xs"
+                className="max-w-56 truncate text-muted-foreground text-xs"
               />
             }
           >
@@ -3180,26 +3177,17 @@ function V2EventTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "event"
           />
           <span className="shrink-0 font-medium text-foreground/90">{presentation.label}</span>
           {item.status !== "completed" ? (
-            <span
-              className={cn(
-                "shrink-0 rounded-full border px-1.5 py-0.5 font-mono text-3xs",
-                item.status === "failed"
-                  ? "border-destructive/40 text-destructive"
-                  : "border-border/70 text-muted-foreground",
-              )}
-            >
-              {item.status}
-            </span>
+            <Badge variant={item.status === "failed" ? "error" : "outline"}>{item.status}</Badge>
           ) : null}
           {presentation.detail ? (
-            <span className="min-w-0 flex-1 truncate text-muted-foreground/65">
+            <span className="min-w-0 flex-1 truncate text-muted-foreground">
               {presentation.detail}
             </span>
           ) : null}
           {visibility !== "local" ? (
-            <span className="shrink-0 rounded-full bg-muted px-1.5 py-0.5 text-3xs text-muted-foreground">
+            <Badge variant="secondary">
               {visibility === "inherited" ? "Inherited" : "Synthetic"}
-            </span>
+            </Badge>
           ) : null}
           <ChevronDownIcon className="size-3 shrink-0 text-muted-foreground/60 transition-transform group-open:rotate-180" />
         </summary>
@@ -3216,9 +3204,7 @@ function V2EventTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "event"
             </div>
           ) : null}
           {visibility === "inherited" ? (
-            <p className="mt-1 font-mono text-3xs text-muted-foreground/65">
-              From {sourceThreadId}
-            </p>
+            <p className="mt-1 font-mono text-xs text-muted-foreground">From {sourceThreadId}</p>
           ) : null}
           <div className={presentation.detail ? "mt-2" : undefined}>
             <V2ItemInspector
@@ -3261,21 +3247,12 @@ function V2EventTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "event"
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
             <span className="text-xs font-medium text-foreground/90">{presentation.label}</span>
             {item.status !== "completed" ? (
-              <span
-                className={cn(
-                  "rounded-full border px-1.5 py-0.5 font-mono text-3xs",
-                  item.status === "failed"
-                    ? "border-destructive/40 text-destructive"
-                    : "border-border/70 text-muted-foreground",
-                )}
-              >
-                {item.status}
-              </span>
+              <Badge variant={item.status === "failed" ? "error" : "outline"}>{item.status}</Badge>
             ) : null}
             {visibility !== "local" ? (
-              <span className="rounded-full bg-muted px-1.5 py-0.5 text-3xs text-muted-foreground">
+              <Badge variant="secondary">
                 {visibility === "inherited" ? "Inherited" : "Synthetic"}
-              </span>
+              </Badge>
             ) : null}
           </div>
           {presentation.detail ? (
@@ -3290,9 +3267,7 @@ function V2EventTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "event"
             </div>
           ) : null}
           {visibility === "inherited" ? (
-            <p className="mt-1 font-mono text-3xs text-muted-foreground/65">
-              From {sourceThreadId}
-            </p>
+            <p className="mt-1 font-mono text-xs text-muted-foreground">From {sourceThreadId}</p>
           ) : null}
           <div className="mt-2">
             <V2ItemInspector
@@ -3410,7 +3385,7 @@ const V2SubagentGroup = memo(function V2SubagentGroup({
               />
             ))}
             {agents.length > 3 ? (
-              <span className="inline-flex size-6 items-center justify-center rounded-full bg-muted text-3xs font-medium text-muted-foreground ring-2 ring-background">
+              <span className="inline-flex size-6 items-center justify-center rounded-full bg-muted text-xs font-medium text-muted-foreground ring-2 ring-background">
                 +{agents.length - 3}
               </span>
             ) : null}
@@ -3419,14 +3394,14 @@ const V2SubagentGroup = memo(function V2SubagentGroup({
             <span className="block text-xs font-semibold">{label}</span>
             <span
               className={cn(
-                "block truncate text-3xs text-muted-foreground",
+                "block truncate text-xs text-muted-foreground",
                 summary.active ? "text-info" : summary.failed && "text-destructive",
               )}
             >
               {statusSummary}
             </span>
           </span>
-          <span className="shrink-0 font-mono text-3xs text-muted-foreground">
+          <span className="shrink-0 font-mono text-xs text-muted-foreground">
             <SubagentElapsed agent={subagentGroupTiming(agents)} />
           </span>
           <ChevronDownIcon
@@ -3757,7 +3732,9 @@ function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "workin
   ) : isCompacting ? (
     <CompactingLabel />
   ) : quietMinutes !== null ? (
-    "Progress unconfirmed"
+    <span role="status" className="font-medium text-foreground">
+      {formatQuietLabel(quietMinutes)}
+    </span>
   ) : row.createdAt ? (
     <>
       Working for <WorkingTimer createdAt={row.createdAt} />
@@ -3767,7 +3744,7 @@ function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "workin
   );
   return (
     <div className="border-b border-border/60 pb-2 pt-1">
-      <div className="flex h-6 min-w-0 items-baseline gap-2 px-1 text-sm leading-relaxed text-muted-foreground tabular-nums">
+      <div className="flex min-h-6 min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1 px-1 text-sm leading-relaxed text-muted-foreground tabular-nums">
         <span
           ref={shimmer ? observeVisibleAnimation : undefined}
           className="relative shrink-0 overflow-hidden whitespace-nowrap"
@@ -3778,9 +3755,6 @@ function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "workin
         {waitLabel ? <span className="min-w-0 truncate">{waitLabel}</span> : null}
         {quietMinutes !== null && runControls ? (
           <span className="flex shrink-0 items-center gap-1.5">
-            <span role="status" className="font-medium text-foreground">
-              {formatQuietLabel(quietMinutes).replace("Quiet for", "No activity for")}
-            </span>
             <Button size="compact" variant="outline" onClick={runControls.onStop}>
               Stop
             </Button>
@@ -4312,7 +4286,7 @@ function UserMessagePreviewAnnotationDetails(props: {
             {props.record.comment}
           </div>
         ) : null}
-        <div className="mt-1 flex items-center gap-2 text-secondary-label text-3xs">
+        <div className="mt-1 flex items-center gap-2 text-secondary-label text-xs">
           {props.record.targetSummary ? (
             <span className="truncate">{props.record.targetSummary}</span>
           ) : null}
@@ -4344,7 +4318,7 @@ function UserMessagePreviewAnnotationDetails(props: {
                     ) : null}
                   </div>
                   {element.htmlPreview?.trim() ? (
-                    <pre className="mt-1 max-h-24 overflow-auto whitespace-pre-wrap rounded bg-muted/60 px-2 py-1.5 text-3xs leading-relaxed">
+                    <pre className="mt-1 max-h-24 overflow-auto whitespace-pre-wrap rounded bg-muted/60 px-2 py-1.5 text-xs leading-relaxed">
                       {element.htmlPreview.trim()}
                     </pre>
                   ) : null}
@@ -4352,7 +4326,7 @@ function UserMessagePreviewAnnotationDetails(props: {
               );
             })}
             {(props.record.elements?.length ?? 0) > visibleElements.length ? (
-              <div className="text-secondary-label text-3xs">
+              <div className="text-secondary-label text-xs">
                 {(props.record.elements?.length ?? 0) - visibleElements.length} more selected
                 elements
               </div>
@@ -4378,7 +4352,7 @@ function UserMessageElementDetails({
         <div className="truncate text-message-foreground text-xs font-medium">
           {record.pageTitle?.trim() || record.pageUrl}
         </div>
-        <div className="mt-0.5 truncate text-secondary-label text-3xs">{record.pageUrl}</div>
+        <div className="mt-0.5 truncate text-secondary-label text-xs">{record.pageUrl}</div>
       </div>
       <div className="space-y-2 px-3 py-2.5">
         <div className="flex min-w-0 items-center gap-2 text-xs">
@@ -4824,7 +4798,7 @@ function UserMessageReviewCommentCard({ comment }: { comment: ReviewCommentConte
         <div className="text-xs font-medium text-foreground">
           {formatWorkspaceRelativePath(comment.filePath, ctx.workspaceRoot)}
         </div>
-        <div className="text-2xs text-muted-foreground">
+        <div className="text-xs text-muted-foreground">
           {comment.sectionTitle} · {comment.rangeLabel}
         </div>
       </div>
@@ -5406,7 +5380,10 @@ const SimpleWorkEntryRow = memo(function SimpleWorkEntryRow(props: {
         }
         label={
           <span
-            className={cn("text-sm font-medium", warning ? "text-warning" : "text-destructive")}
+            className={cn(
+              "text-sm font-medium",
+              warning ? "text-warning-foreground" : "text-destructive",
+            )}
           >
             {label}
           </span>
@@ -5516,7 +5493,7 @@ const SimpleWorkEntryRow = memo(function SimpleWorkEntryRow(props: {
             : iconConfig.className,
   );
   const headingClass = showWarningIndicator
-    ? "font-medium text-warning"
+    ? "font-medium text-warning-foreground"
     : showDestructiveRowStyle
       ? "font-medium text-destructive"
       : workLogEntryIsToolLike(workEntry)

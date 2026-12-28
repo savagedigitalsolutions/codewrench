@@ -703,4 +703,55 @@ describe("EnvironmentProviderSettings routing", () => {
       input: { instanceId, elicitationId: action.elicitationId },
     });
   });
+
+  it("shows Check again with releaseHolds for a ready managed Codex account", async () => {
+    const instanceId = ProviderInstanceId.make("codex");
+    settingsState.value = {
+      ...DEFAULT_UNIFIED_SETTINGS,
+      providerInstances: {
+        [instanceId]: {
+          driver: ProviderDriverKind.make("codex"),
+          enabled: true,
+          config: { setupMode: "managed" },
+        },
+      },
+    };
+    atoms.providers = [
+      {
+        ...provider(),
+        instanceId,
+        driver: ProviderDriverKind.make("codex"),
+        status: "ready",
+        enabled: true,
+        installed: true,
+        auth: { status: "authenticated", canLogout: true },
+      },
+    ];
+
+    const panel = renderPanel({ targetInstanceId: instanceId });
+    expect(
+      visitElements(
+        panel,
+        (element) =>
+          typeof element.type === "function" && element.type.name === "CodexSetupSection",
+      ),
+    ).not.toBeNull();
+    const checkAgainRow = visitElements(
+      panel,
+      (element) => element.props.title === "Signed in again or plan reset?",
+    );
+    expect(checkAgainRow).not.toBeNull();
+    const button = checkAgainRow?.props.control as ReactElement<{
+      onClick?: () => void;
+      children?: unknown;
+    }>;
+    expect(button.props.children).toBe("Check again");
+    button.props.onClick?.();
+    await flushPromises();
+
+    expect(commands.refresh).toHaveBeenCalledWith({
+      environmentId,
+      input: { instanceId, releaseHolds: true },
+    });
+  });
 });

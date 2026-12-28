@@ -2,17 +2,18 @@ import {
   CommandId,
   MessageId,
   ProjectId,
-  ProviderInstanceId,
   RunId,
   ThreadId,
   type DirectorEvidenceSpec,
   type DirectorItemId,
-  type DirectorItemModel,
   type DirectorItemRanOn,
   type ModelSelection,
   type OrchestrationV2ThreadShell,
+  type OrgModelGuide,
+  type ServerSettings,
   type WorkspaceAgent,
 } from "@t3tools/contracts";
+import { isOverRebalanceLine } from "@t3tools/shared/accountMeters";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -21,6 +22,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import * as AgentWorkspace from "../agents/AgentWorkspace.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
@@ -29,24 +31,67 @@ import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProviderRegistry from "../provider/Services/ProviderRegistry.ts";
 import * as RoutingService from "../routing/RoutingService.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
-import { CLAUDE_ACCOUNTS, isClaudeAccount, isClaudeOnlyLane } from "./ClaudeOnlyLanes.ts";
+import { accountPacing, explainChoice, rankByPace } from "./AccountPacing.ts";
+import { directorMeter, offersDirectorModel } from "./AccountPlacement.ts";
+import { isClaudeAccount, isClaudeOnlyLane } from "./ClaudeOnlyLanes.ts";
+import { directorLocalBusy } from "./DirectorDigest.ts";
 import type { KernelItem } from "./DirectorDecide.ts";
 import * as ModelGuide from "./ModelGuide.ts";
+import {
+  isSelectionInOpenProviders,
+  parseProviderCircuitKey,
+  selectionCircuitKey,
+  selectionKeyOrInstance,
+} from "./ProviderCircuitBreaker.ts";
 
 /** Planner turns' message ids start with this, which is how their spend is found. */
 export const DIRECTOR_PLANNER_MESSAGE_PREFIX = "director-planner:";
+
+const SCOUT_GOAL_MESSAGE_RE =
+  /^director-planner:scout-goal:(.+):(?:[0-9]+|[0-9]{4}-[0-9]{2}-[0-9]{2})$/;
+
+const decodeRanOnModelOption = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      selection: Schema.Struct({
+        model: Schema.String,
+      }),
+    }),
+  ),
+);
+
+const decodeDependsOnOption = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Array(Schema.Unknown)),
+);
+
+/**
+ * Extracts the goal id from a scout-generated planner message id (both legacy
+ * `YYYY-MM-DD` daily buckets and current numeric four-hour buckets), or null
+ * for non-goal planner turns and interactive messages.
+ */
+export const plannerScoutGoalId = (messageId: string | null | undefined): string | null => {
+  if (typeof messageId !== "string") return null;
+  const match = SCOUT_GOAL_MESSAGE_RE.exec(messageId);
+  return match?.[1] ?? null;
+};
 
 export class DirectorDispatchError extends Schema.TaggedError<DirectorDispatchError>()(
   "DirectorDispatchError",
   {
     reason: Schema.String,
     /**
-     * Set when nothing started because the only accounts the item may use are on a usage limit
-     * (a Claude-only lane with both Claude accounts full). The item then waits for the reset
-     * instead of counting a failed attempt.
+     * No eligible account can start this item. Wait for capacity without charging an attempt.
      */
     providerLimit: Schema.optional(Schema.Boolean),
+    /**
+     * True ONLY when a genuine provider usage/quota limit refused dispatch and should trip the
+     * per-`(instanceId, model)` circuit breaker. False for local-busy deferrals, account floors,
+     * retired/unoffered models, and circuit-open cooldown deferrals.
+     */
+    usageLimit: Schema.optional(Schema.Boolean),
     resetAt: Schema.optional(Schema.NullOr(Schema.String)),
+    /** Canonical `(instanceId:model)` provider circuit key that refused dispatch, when known. */
+    providerKey: Schema.optional(Schema.NullOr(Schema.String)),
   },
 ) {
   override get message() {
@@ -76,6 +121,7 @@ export class DirectorDispatch extends Context.Service<
       item: KernelItem,
       attempt: number,
       standingRules?: ReadonlyArray<string>,
+      options?: { readonly openProviders?: ReadonlySet<string> },
     ) => Effect.Effect<DispatchedRun, DirectorDispatchError>;
     /**
      * Queues a note into an item's worker conversation and returns the run it starts. Used when
@@ -104,12 +150,40 @@ export class DirectorDispatch extends Context.Service<
      * cannot be read, so an unknown never starts a run the gate would refuse.
      */
     readonly providerHeld: (item: KernelItem) => Effect.Effect<boolean>;
+    /**
+     * Whether a specific `(instanceId:model)` circuit key is still quota-held by the turn gate,
+     * independent of whether an individual item has a healthy fallback elsewhere.
+     */
+    readonly providerKeyHeld?: (providerKey: string) => Effect.Effect<boolean>;
+    /**
+     * Resolves the canonical `(instanceId:model)` circuit key this item would target right now,
+     * honoring private/Claude-only isolation, pinned models, and eligible fallbacks.
+     * When `openProviders` is provided, blocked `(instanceId:model)` circuits are bypassed
+     * whenever an eligible fallback provider is available.
+     */
+    readonly resolveProvider?: (
+      item: KernelItem,
+      options?: { readonly openProviders?: ReadonlySet<string> },
+    ) => Effect.Effect<string | null>;
     /** Queues a planner turn in the Director agent's own conversation; false if there is none. */
     readonly askPlanner: (input: {
       readonly directorAgentId: string;
+      readonly escalate?: boolean;
       readonly key: string;
       readonly text: string;
     }) => Effect.Effect<boolean, DirectorDispatchError>;
+    /**
+     * Cancels unheld queued `director-planner:scout-goal:*` runs that are
+     * either stranded on retired/non-active planner threads or superseded by a
+     * newer completed run for the same goal. Never touches live
+     * (`preparing`/`starting`/`running`/`waiting`) runs, admission-held queued
+     * runs, live un-superseded queued runs on the active planner lane, or
+     * interactive (non-`director-planner:scout-goal:`) messages.
+     */
+    readonly reconcileSupersededPlannerRuns?: (input: {
+      readonly directorAgentId: string;
+      readonly activePlannerThreadId?: ThreadId;
+    }) => Effect.Effect<number>;
   }
 >()("t3/director/DirectorDispatch") {}
 
@@ -229,6 +303,7 @@ const make = Effect.gen(function* () {
   const settings = yield* ServerSettingsService;
   const plannerLock = yield* Semaphore.make(1);
   const routing = yield* Effect.serviceOption(RoutingService.RoutingService);
+  const sql = yield* Effect.serviceOption(SqlClient.SqlClient);
   const registry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
   const guide = yield* Effect.serviceOption(ModelGuide.ModelGuide);
   const fail = (reason: string) => new DirectorDispatchError({ reason });
@@ -313,60 +388,225 @@ const make = Effect.gen(function* () {
     });
 
   /**
-   * The account an item in a Claude-only lane runs on: the same model on the Claude account with
-   * the most room, whoever chose the model, then its fallback only when that is also on Claude.
-   * A move the router offers to any other account is turned down, so the planned account is
-   * kept and the start gate holds the item until a Claude account has room.
+   * Use the router's quota comparison first. Its answer is advisory: a provider may have
+   * disappeared, changed billing or acquired a hold since that snapshot. Check each candidate
+   * once before starting, using the same path for parked items and the planner.
    */
-  const claudeOnlyAccount = (
-    planned: ModelSelection,
-    fallback: ModelSelection | null,
-    reason: string,
-    routerOn: boolean,
-  ) =>
+  const runAccount = (input: {
+    readonly planned: ModelSelection;
+    readonly fallbacks: ReadonlyArray<ModelSelection>;
+    readonly settings: ServerSettings;
+    readonly guide: OrgModelGuide | null;
+    readonly reason: string;
+    readonly what: "this item" | "the Director planner";
+    readonly balance: boolean;
+    /** Someone chose this account by name, so its agent floor does not apply. */
+    readonly pinned?: boolean;
+    /** Whose run it is. The system auditor keeps its own order, with no floor or pace. */
+    readonly laneAgentId: string;
+    readonly localOnly: boolean;
+    readonly deferLocal?: boolean;
+    readonly avoidFamilies?: ReadonlySet<ModelGuide.ModelFamily>;
+    /** Canonical `(instanceId:model)` keys whose circuit breaker is blocked (avoid when a fallback exists). */
+    readonly openProviders?: ReadonlySet<string>;
+  }) =>
     Effect.gen(function* () {
-      const kept = { selection: planned, reason };
-      if (Option.isNone(routing)) return kept;
-      const moved = yield* routing.value.scheduledRunAccount({
-        current: planned,
-        fallback: fallback !== null && isClaudeAccount(fallback.instanceId) ? fallback : null,
-        what: "this item",
-        ...(routerOn ? {} : { onlyWhenHeld: true }),
-      });
-      return moved === null || !isClaudeAccount(moved.selection.instanceId)
-        ? kept
-        : { selection: moved.selection, reason: `${reason} ${moved.reason}`.slice(0, 1000) };
-    });
-
-  /**
-   * The account an item runs on. A guided item, with Auto-Pilot routing on, takes the router's
-   * existing choice for fresh runs (the same model on the subscription with the most room this
-   * week, so both Claude accounts share the load), then the guide's fallback when no account of
-   * that kind has room. Otherwise the item keeps its account unless a usage hold there blocks its
-   * model: then, router on or off, it runs the same model on another account, else the fallback
-   * it names, and only when neither has room does it wait for the reset.
-   */
-  const runAccount = (
-    model: DirectorItemModel | null,
-    planned: ModelSelection,
-    routerOn: boolean,
-  ) =>
-    Effect.gen(function* () {
-      const kept = {
-        selection: planned,
-        reason: model?.reason ?? "The agent's own model.",
+      type RunAccountRefusalKind =
+        | "usage_limit"
+        | "circuit_open"
+        | "local_busy"
+        | "account_floor"
+        | "model_unavailable"
+        | "admit_refused";
+      type RunAccountRefusal = {
+        readonly kind: RunAccountRefusalKind;
+        readonly selection: ModelSelection;
+        readonly message: string;
+        readonly resetAt?: string | null;
       };
-      if (Option.isNone(routing)) return kept;
-      const balanced = model?.source === "guide" && routerOn;
-      const moved = yield* routing.value.scheduledRunAccount({
-        current: planned,
-        fallback: model?.fallback ?? null,
-        what: "this item",
-        ...(balanced ? {} : { onlyWhenHeld: true }),
-      });
-      return moved === null
-        ? kept
-        : { selection: moved.selection, reason: `${kept.reason} ${moved.reason}`.slice(0, 1000) };
+      const { planned, what, localOnly } = input;
+      const kept = { selection: planned, reason: input.reason };
+      const unavailable: RunAccountRefusal = {
+        kind: "model_unavailable",
+        selection: planned,
+        message: localOnly
+          ? "The local model is unavailable."
+          : "No eligible subscription or configured local model is available.",
+        resetAt: null,
+      };
+      if (ModelGuide.retiredModel(planned.model) || (localOnly && planned.instanceId !== "local"))
+        return { ...kept, refusal: unavailable };
+      if (Option.isNone(registry) || Option.isNone(routing))
+        return { ...kept, refusal: unavailable };
+      const fallbacks = localOnly
+        ? []
+        : input.fallbacks.filter((p) => !ModelGuide.retiredModel(p.model));
+      const moved = localOnly
+        ? null
+        : yield* routing.value.scheduledRunAccount({
+            current: planned,
+            fallback: fallbacks[0] ?? null,
+            what,
+            ...(input.balance ? { balanceSameDriver: true } : { onlyWhenHeld: true }),
+          });
+      const providers = yield* registry.value.getProviders.pipe(Effect.orElseSucceed(() => []));
+      const byId = new Map(providers.map((provider) => [provider.instanceId, provider]));
+      const key = (pick: ModelSelection) => `${pick.instanceId}\0${pick.model}`;
+      const explicit = new Set<string>();
+      const candidates = new Map<string, ModelSelection>();
+      // Each listed account, followed by its unlisted siblings. Only the listed one is ranked.
+      const groupOf = new Map<string, ModelSelection>();
+      const addGroup = (base: ModelSelection) => {
+        explicit.add(key(base));
+        candidates.set(key(base), base);
+        groupOf.set(key(base), base);
+        const driver = byId.get(base.instanceId)?.driver;
+        if (!driver || localOnly || base.instanceId === "local") return;
+        for (const provider of providers) {
+          if (provider.driver !== driver || provider.instanceId === "local") continue;
+          const sibling = { ...base, instanceId: provider.instanceId };
+          if (candidates.has(key(sibling))) continue;
+          candidates.set(key(sibling), sibling);
+          groupOf.set(key(sibling), base);
+        }
+      };
+      addGroup(planned);
+      for (const fallback of fallbacks) addGroup(fallback);
+      // A sibling may have its own effort configured. Use the router only for ordering.
+      const preferred = moved && candidates.get(key(moved.selection));
+      if (preferred) candidates.delete(key(preferred));
+      const now = DateTime.toEpochMillis(yield* DateTime.now);
+      const pacing =
+        input.laneAgentId === "org:system-auditor"
+          ? accountPacing(null, [], now)
+          : accountPacing(input.guide, providers, now);
+      const groups = [
+        ...(preferred ? [{ base: preferred, members: [preferred] }] : []),
+        ...[...new Set(groupOf.values())].map((base) => ({
+          base,
+          members: [...candidates.values()].filter((pick) => groupOf.get(key(pick)) === base),
+        })),
+      ];
+      const ordered = (
+        input.balance
+          ? rankByPace(
+              groups,
+              ({ base }) => (explicit.has(key(base)) ? pacing.headroom(base) : null),
+              groups.find(({ base }) => key(base) === key(planned)),
+            )
+          : groups
+      ).flatMap(({ members }) => members);
+      // Keep the router's order within each group. A scarce or held first choice
+      // should not hide a later subscription with room.
+      const ready: ModelSelection[] = [];
+      const scarce: ModelSelection[] = [];
+      // An account with an agent floor and no fresh reading only stands in for the others.
+      const unread: ModelSelection[] = [];
+      const atFloor: ModelSelection[] = [];
+      for (const selection of ordered) {
+        const provider = byId.get(selection.instanceId);
+        if (
+          !offersDirectorModel(provider, input.settings, selection.model, {
+            requireAutoPilotOptIn: !explicit.has(key(selection)),
+          })
+        )
+          continue;
+        const floor =
+          input.pinned && key(selection) === key(planned) ? "clear" : pacing.floor(selection);
+        if (floor !== "clear") {
+          (floor === "unread" && explicit.size > 1 ? unread : atFloor).push(selection);
+          continue;
+        }
+        const meter =
+          provider &&
+          (input.balance || what === "the Director planner") &&
+          directorMeter(provider, now, selection.model);
+        if (meter && isOverRebalanceLine(meter)) scarce.push(selection);
+        else ready.push(selection);
+      }
+      const isAvoided = (selection: ModelSelection) => {
+        if (!input.avoidFamilies || input.avoidFamilies.size === 0) return false;
+        const family = ModelGuide.modelFamily(selection.model);
+        return family !== null && input.avoidFamilies.has(family);
+      };
+      // A review tries every other family first, an unread account included, before the author's own.
+      const inOrder = [...ready, ...scarce, ...unread];
+      const attemptOrder = [
+        ...inOrder.filter((selection) => !isAvoided(selection)),
+        ...inOrder.filter(isAvoided),
+      ];
+      let usageLimitRefusal: RunAccountRefusal | null = null;
+      let otherRefusal: RunAccountRefusal | null = null;
+      const held = new Set<string>();
+      for (const selection of attemptOrder) {
+        if (isSelectionInOpenProviders(input.openProviders, selection)) {
+          otherRefusal ??= {
+            kind: "circuit_open",
+            selection,
+            message: `${ModelGuide.accountName(input.guide, selection.instanceId)} is cooling down after a provider limit.`,
+            resetAt: null,
+          };
+          held.add(key(selection));
+          continue;
+        }
+        if (selection.instanceId === "local" && input.deferLocal) {
+          otherRefusal ??= {
+            kind: "local_busy",
+            selection,
+            message: "Local inference is busy. Waiting for the next capacity check.",
+            resetAt: DateTime.formatIso(DateTime.makeUnsafe(now + 5 * 60_000)),
+          };
+          continue;
+        }
+        const denied = yield* routing.value.admitTurn({
+          instanceId: selection.instanceId,
+          model: selection.model,
+          startedByUser: false,
+        });
+        if (denied !== null) {
+          const entry: RunAccountRefusal = {
+            kind: denied.failureClass === "usage_limit" ? "usage_limit" : "admit_refused",
+            selection,
+            message: denied.message,
+            resetAt: denied.resetAt ?? null,
+          };
+          if (entry.kind === "usage_limit") {
+            usageLimitRefusal ??= entry;
+          } else {
+            otherRefusal ??= entry;
+          }
+          held.add(key(selection));
+          continue;
+        }
+        // The first choice could have run, but another account is further under its weekly pace.
+        const paced = !held.has(key(planned)) && ready.some((pick) => key(pick) === key(planned));
+        const reason =
+          moved && selection === preferred
+            ? moved.reason
+            : selection === planned
+              ? ""
+              : pacing.floor(planned) !== "clear" || paced
+                ? explainChoice([planned, ...fallbacks], selection, (pick) =>
+                    pacing.describe(pick, held.has(key(pick)) ? "held" : undefined),
+                  )
+                : `${ModelGuide.accountName(input.guide, planned.instanceId)} has limited capacity or is unavailable, so ${what} started on ${ModelGuide.accountName(input.guide, selection.instanceId)}.`;
+        return {
+          selection,
+          reason: `${input.reason} ${reason}`.trim().slice(0, 1000),
+          refusal: null,
+        };
+      }
+      const waiting: RunAccountRefusal | undefined = atFloor[0] && {
+        kind: "account_floor",
+        selection: atFloor[0],
+        message:
+          pacing.floor(atFloor[0]) === "unread"
+            ? pacing.readingWait(atFloor[0])
+            : `Waiting for an account with room: ${pacing.describe(atFloor[0])}.`,
+        resetAt: null,
+      };
+      const finalRefusal = usageLimitRefusal ?? otherRefusal ?? waiting ?? unavailable;
+      return { selection: finalRefusal.selection, reason: input.reason, refusal: finalRefusal };
     });
 
   /** The model and account names people read on the card. */
@@ -391,21 +631,124 @@ const make = Effect.gen(function* () {
       } satisfies DirectorItemRanOn;
     });
 
+  const dependencyAuthorModels = (dependsOn: ReadonlyArray<string>) =>
+    Effect.gen(function* () {
+      if (dependsOn.length === 0 || Option.isNone(sql)) return [];
+      const rows = yield* sql.value<{ readonly ran_on_json: string | null }>`
+        SELECT ran_on_json FROM director_items
+        WHERE id IN ${sql.value.in(dependsOn)} AND ran_on_json IS NOT NULL
+      `.pipe(Effect.orElseSucceed(() => []));
+      const models: string[] = [];
+      for (const row of rows) {
+        if (row.ran_on_json === null) continue;
+        const ranOn = decodeRanOnModelOption(row.ran_on_json);
+        if (Option.isSome(ranOn)) {
+          const model = ranOn.value.selection.model.trim();
+          if (model.length > 0) models.push(model);
+        }
+      }
+      return models;
+    });
+
+  const privateDependencyLane = (dependsOn: ReadonlyArray<string>) =>
+    Effect.gen(function* () {
+      if (dependsOn.length === 0 || Option.isNone(sql)) return null;
+      const seen = new Set<string>();
+      let frontier = [...new Set(dependsOn)];
+      while (frontier.length > 0) {
+        const batch = frontier.filter((id) => !seen.has(id));
+        if (batch.length === 0) return null;
+        for (const id of batch) seen.add(id);
+        const rows = yield* sql.value<{
+          readonly id: string;
+          readonly lane_agent_id: string | null;
+          readonly requested_by_agent_id: string | null;
+          readonly depends_on_json: string | null;
+        }>`
+          SELECT id, lane_agent_id, requested_by_agent_id, depends_on_json
+          FROM director_items
+          WHERE id IN ${sql.value.in(batch)}
+        `.pipe(
+          Effect.mapError(() =>
+            fail("Could not verify whether dependencies belong to a private lane."),
+          ),
+        );
+        const next: string[] = [];
+        for (const row of rows) {
+          if (isClaudeOnlyLane(row.lane_agent_id)) return row.lane_agent_id!;
+          if (isClaudeOnlyLane(row.requested_by_agent_id)) return row.requested_by_agent_id!;
+          if (row.depends_on_json === null) continue;
+          const deps = decodeDependsOnOption(row.depends_on_json);
+          if (Option.isNone(deps)) continue;
+          for (const dep of deps.value) {
+            if (typeof dep === "string" && dep.length > 0 && !seen.has(dep)) next.push(dep);
+          }
+        }
+        frontier = next;
+      }
+      return null;
+    });
+
   /** The agent, settings and the model and account the item runs on if it starts now. */
-  const runTarget = (item: KernelItem) =>
+  const runTarget = (
+    item: KernelItem,
+    options?: { readonly openProviders?: ReadonlySet<string> },
+  ) =>
     Effect.gen(function* () {
       if (item.laneAgentId === null) return yield* fail("No agent is assigned.");
       const agent = yield* readyAgent(item.laneAgentId);
       const current = yield* settings.getSettings.pipe(
         Effect.mapError(() => fail("Could not read settings.")),
       );
+      const privateLane = isClaudeOnlyLane(item.laneAgentId)
+        ? item.laneAgentId
+        : yield* privateDependencyLane(item.dependsOn);
+      const localOnly = privateLane !== null;
+      const effectiveLaneId = privateLane ?? item.laneAgentId;
+      const privateSeat =
+        localOnly && item.jobKind !== "sweep" && privateLane !== item.laneAgentId
+          ? yield* agents.read(privateLane).pipe(
+              Effect.map((owner) => owner.profile.modelSelection),
+              Effect.orElseSucceed(() => null),
+            )
+          : null;
       // The item's own model first (the guide's pick for its job kind, or a pin); else a
       // department may run its helpers on a cheaper model than the owner itself.
+      // In a private lane, non-sweep work prefers the lane's own local seat (thinking model)
+      // over helperModelSelection.
       const own =
-        agent.profile.helperModelSelection ??
-        agent.profile.modelSelection ??
-        current.defaultModelSelection;
-      const currentGuide = Option.isSome(guide) ? yield* guide.value.current : null;
+        localOnly && item.jobKind !== "sweep"
+          ? ([
+              agent.profile.modelSelection,
+              agent.profile.helperModelSelection,
+              privateSeat,
+              current.defaultModelSelection,
+            ].find(
+              (pick) =>
+                pick != null &&
+                isClaudeAccount(pick.instanceId) &&
+                !ModelGuide.retiredModel(pick.model),
+            ) ?? null)
+          : (agent.profile.helperModelSelection ??
+            agent.profile.modelSelection ??
+            current.defaultModelSelection);
+      const currentGuide = ModelGuide.boardGuide(
+        Option.isSome(guide) ? yield* guide.value.current : null,
+        effectiveLaneId,
+      );
+      const authorModels =
+        !localOnly &&
+        item.laneAgentId !== "org:system-auditor" &&
+        item.model?.source === "guide" &&
+        item.jobKind === "review" &&
+        currentGuide !== null
+          ? yield* dependencyAuthorModels(item.dependsOn)
+          : [];
+      const avoidFamilies = new Set(
+        authorModels
+          .map((model) => ModelGuide.modelFamily(model))
+          .filter((family): family is ModelGuide.ModelFamily => family !== null),
+      );
       // Guide-picked items re-read the live model guide on every dispatch so edits to
       // org/models.json take effect immediately instead of replaying a stale model stored when
       // the item was filed. Explicit pins (source !== "guide") stay verbatim.
@@ -415,147 +758,133 @@ const make = Effect.gen(function* () {
               guide: currentGuide,
               jobKind: item.jobKind,
               pinned: null,
-              laneAgentId: item.laneAgentId,
-            }) ?? item.model)
+              laneAgentId: effectiveLaneId,
+              ...(authorModels.length > 0 ? { authorModels } : {}),
+            }) ?? (localOnly ? null : item.model))
           : (item.model ?? null);
-      // A Claude-only lane is read again on every dispatch: whatever was stored or pinned, the
-      // run starts on a Claude account or not at all.
-      if (isClaudeOnlyLane(item.laneAgentId)) {
-        const target = ModelGuide.claudeOnlyRunModel({
-          guide: currentGuide,
-          laneAgentId: item.laneAgentId,
-          jobKind: item.jobKind ?? null,
-          model: effectiveModel,
-          own,
-        });
-        if (target === null)
-          return yield* fail(
-            `${item.laneAgentId} work runs only on on-prem Local or the Claude accounts, and neither the item, its agent nor the model guide names an allowed model.`,
-          );
-        const chosen = yield* claudeOnlyAccount(
-          target.selection,
-          target.fallback,
-          target.reason,
-          current.routingMode === "automatic",
-        );
-        return { agent, current, chosen };
-      }
-      const planned = effectiveModel?.selection ?? own;
-      if (planned === null)
+      const privatePick = localOnly
+        ? ModelGuide.claudeOnlyRunModel({
+            guide: currentGuide,
+            laneAgentId: privateLane,
+            jobKind: item.jobKind ?? null,
+            model: effectiveModel,
+            own,
+          })
+        : null;
+      const planned = localOnly ? privatePick?.selection : (effectiveModel?.selection ?? own);
+      if (!planned) {
+        if (localOnly)
+          return yield* new DirectorDispatchError({
+            reason:
+              privateLane === item.laneAgentId
+                ? "This lane requires a local model."
+                : "This item depends on private work and requires a local model.",
+            providerLimit: true,
+            usageLimit: false,
+            resetAt: null,
+          });
         return yield* fail(`Agent ${agent.profile.id} has no model and there is no default model.`);
-      const chosen = yield* runAccount(
-        effectiveModel,
+      }
+      const guided = effectiveModel?.source === "guide";
+      // Owner requests, commitments, urgent work and explicit model pins retain precedence.
+      // Keep the private lane local even when the gateway is full. Reuse the normal
+      // provider hold to release the slot without spending a worker attempt.
+      const background =
+        guided &&
+        (item.origin === "director" || item.origin === "worker" || item.origin === "schedule") &&
+        (item.priority === "normal" || item.priority === "low") &&
+        !item.ownerApprovedAt &&
+        !item.hardStopApprovedAt &&
+        item.attempts <= 1;
+      const now = DateTime.toEpochMillis(yield* DateTime.now);
+      const fallbacks = guided
+        ? (effectiveModel.fallbacks ?? (effectiveModel.fallback ? [effectiveModel.fallback] : []))
+        : effectiveModel === null
+          ? ModelGuide.fallbacksForSelection(currentGuide, planned, item.laneAgentId)
+          : [];
+      const deferLocal =
+        background &&
+        (planned.instanceId === "local" ||
+          fallbacks.some((candidate) => candidate.instanceId === "local")) &&
+        (yield* Effect.promise(() => directorLocalBusy(now)));
+      const chosen = yield* runAccount({
         planned,
-        current.routingMode === "automatic",
-      );
+        settings: current,
+        guide: currentGuide,
+        laneAgentId: agent.profile.id,
+        localOnly,
+        pinned: effectiveModel !== null && !guided,
+        deferLocal,
+        what: "this item",
+        balance: guided,
+        reason: privatePick?.reason ?? effectiveModel?.reason ?? "The agent's own model.",
+        fallbacks,
+        ...(avoidFamilies.size > 0 ? { avoidFamilies } : {}),
+        ...(options?.openProviders && options.openProviders.size > 0
+          ? { openProviders: options.openProviders }
+          : {}),
+      });
       return { agent, current, chosen };
     });
 
-  /**
-   * Where an item in a Claude-only lane may start: the account it landed on, else the same model
-   * on the other Claude account, checked before anything is sent; never an account outside
-   * Claude. A quota that cannot be read counts as on a limit. Null with the first refusal when
-   * every Claude account is held.
-   */
-  const claudeOnlyStart = (picked: {
-    readonly selection: ModelSelection;
-    readonly reason: string;
-  }) =>
-    Effect.gen(function* () {
-      if (Option.isNone(routing)) return { chosen: picked, refusal: null };
-      const providers = Option.isSome(registry) ? yield* registry.value.getProviders : [];
-      const others = CLAUDE_ACCOUNTS.filter(
-        (id) =>
-          id !== picked.selection.instanceId &&
-          providers.some(
-            (provider) =>
-              provider.instanceId === id &&
-              (provider.models.length === 0
-                ? id !== "local" && picked.selection.instanceId !== "local"
-                : provider.models.some((model) => model.slug === picked.selection.model)),
-          ),
-      ).map((id) => ({ ...picked.selection, instanceId: ProviderInstanceId.make(id) }));
-      let refusal: { readonly message: string; readonly resetAt?: string | null } | null = null;
-      for (const selection of [picked.selection, ...others]) {
-        const refused = yield* routing.value.admitTurn({
-          instanceId: selection.instanceId,
-          model: selection.model,
-          startedByUser: false,
-        });
-        if (refused === null)
-          return {
-            chosen:
-              selection === picked.selection
-                ? picked
-                : {
-                    selection,
-                    reason:
-                      `${picked.reason} ${ModelGuide.accountName(null, picked.selection.instanceId)} is on a usage limit, so this item started on ${ModelGuide.accountName(null, selection.instanceId)}.`.slice(
-                        0,
-                        1000,
-                      ),
-                  },
-            refusal: null,
-          };
-        refusal ??= refused;
-      }
-      return { chosen: null, refusal };
-    });
-
-  /**
-   * Whether a parked item would still be refused if it started now, read the way `start` picks
-   * its account (another account with the same model, the fallback it names, the other Claude
-   * account in a Claude-only lane). Any refusal, and a quota that cannot be read, counts as held.
-   */
   const providerHeld: DirectorDispatch["Service"]["providerHeld"] = (item) =>
     Option.isNone(routing)
       ? Effect.succeed(true)
       : runTarget(item).pipe(
-          Effect.flatMap(({ chosen }) =>
-            isClaudeOnlyLane(item.laneAgentId)
-              ? claudeOnlyStart(chosen).pipe(Effect.map((start) => start.chosen === null))
-              : routing.value
-                  .admitTurn({
-                    instanceId: chosen.selection.instanceId,
-                    model: chosen.selection.model,
-                    startedByUser: false,
-                  })
-                  .pipe(Effect.map((refusal) => refusal !== null)),
-          ),
+          Effect.map(({ chosen }) => chosen.refusal !== null),
           Effect.catchCause(() => Effect.succeed(true)),
         );
 
-  const start = (item: KernelItem, attempt: number, standingRules?: ReadonlyArray<string>) =>
+  const providerKeyHeld: NonNullable<DirectorDispatch["Service"]["providerKeyHeld"]> = (
+    providerKey,
+  ) =>
     Effect.gen(function* () {
-      const { agent, current, chosen: picked } = yield* runTarget(item);
-      // Check the chosen account before launching a worker thread or sending a turn. A
-      // Claude-only lane tries the other Claude account (same model) when its pick is held;
-      // every other lane checks the selected account directly after `scheduledRunAccount` has
-      // already had its chance to fail over. When refused, nothing is sent and the item parks
-      // cleanly on `provider_limit`.
-      let chosen = picked;
-      if (isClaudeOnlyLane(item.laneAgentId)) {
-        const admitted = yield* claudeOnlyStart(picked);
-        if (admitted.chosen === null)
-          return yield* new DirectorDispatchError({
-            reason: admitted.refusal?.message ?? "Every Claude account is on a usage limit.",
-            providerLimit: true,
-            resetAt: admitted.refusal?.resetAt ?? null,
-          });
-        chosen = admitted.chosen;
-      } else if (Option.isSome(routing)) {
-        const refused = yield* routing.value.admitTurn({
-          instanceId: picked.selection.instanceId,
-          model: picked.selection.model,
+      if (Option.isNone(routing)) return true;
+      const parsed = parseProviderCircuitKey(providerKey);
+      if (parsed === null) return true;
+      const denied = yield* routing.value
+        .admitTurn({
+          instanceId: parsed.instanceId,
+          model: parsed.model,
           startedByUser: false,
+        })
+        .pipe(Effect.orElseSucceed(() => ({ message: "Unable to verify provider hold." })));
+      return denied !== null;
+    });
+
+  const resolveProvider: NonNullable<DirectorDispatch["Service"]["resolveProvider"]> = (
+    item,
+    options,
+  ) =>
+    runTarget(item, options).pipe(
+      Effect.map(({ chosen }) =>
+        selectionCircuitKey(chosen.refusal !== null ? chosen.refusal.selection : chosen.selection),
+      ),
+      Effect.catchCause(() =>
+        Effect.succeed(
+          selectionKeyOrInstance(item.ranOn?.selection) ??
+            selectionKeyOrInstance(item.model?.selection) ??
+            null,
+        ),
+      ),
+    );
+
+  const start = (
+    item: KernelItem,
+    attempt: number,
+    standingRules?: ReadonlyArray<string>,
+    options?: { readonly openProviders?: ReadonlySet<string> },
+  ) =>
+    Effect.gen(function* () {
+      const { agent, current, chosen } = yield* runTarget(item, options);
+      if (chosen.refusal !== null)
+        return yield* new DirectorDispatchError({
+          reason: chosen.refusal.message,
+          providerLimit: true,
+          usageLimit: chosen.refusal.kind === "usage_limit",
+          resetAt: chosen.refusal.resetAt ?? null,
+          providerKey: selectionCircuitKey(chosen.refusal.selection),
         });
-        if (refused !== null)
-          return yield* new DirectorDispatchError({
-            reason: refused.message,
-            providerLimit: true,
-            resetAt: refused.resetAt ?? null,
-          });
-      }
       const key = agent.profile.projectKey
         ? decodeProjectKey(agent.profile.projectKey)
         : Option.none();
@@ -599,7 +928,11 @@ const make = Effect.gen(function* () {
       // Owned by the lane agent, so its tool switches and identity apply to the worker.
       const evictedWorkers = yield* agents
         .attachWorker(agent.profile.id, threadId)
-        .pipe(Effect.mapError(() => fail("Could not attach the worker to its agent.")));
+        .pipe(
+          Effect.mapError((error) =>
+            fail(`Could not attach the worker to its agent. ${error.message}`),
+          ),
+        );
       yield* AgentWorkspace.archiveEvictedWorkers(threads, evictedWorkers);
       // A quota refusal refunds the attempt number. The board revision still advances, so the
       // next dispatch gets fresh ids even when it uses the same account and attempt number.
@@ -633,6 +966,44 @@ const make = Effect.gen(function* () {
       const shell = yield* readShell(input.threadId);
       if (shell === null) return yield* fail("The worker conversation is gone.");
       if (shell.archivedAt !== null) return yield* fail("The worker conversation was archived.");
+      // This continuation stays on its worker. Never resume a legacy cloud
+      // thread for private work, even when the original item predated the rule.
+      const owner = yield* agents
+        .threadAgent(input.threadId)
+        .pipe(Effect.mapError(() => fail("Could not verify the worker's owner.")));
+      if (!owner || owner.archived) return yield* fail("The worker has no active owner.");
+      const selection = shell.modelSelection;
+      if (
+        (isClaudeOnlyLane(owner.agentId) && selection.instanceId !== "local") ||
+        Option.isNone(registry) ||
+        Option.isNone(routing)
+      )
+        return yield* fail("The worker's account is not eligible.");
+      const providers = yield* registry.value.getProviders.pipe(Effect.orElseSucceed(() => []));
+      const current = yield* settings.getSettings.pipe(
+        Effect.mapError(() => fail("Could not read settings.")),
+      );
+      if (
+        !offersDirectorModel(
+          providers.find((p) => p.instanceId === selection.instanceId),
+          current,
+          selection.model,
+        )
+      )
+        return yield* fail("The worker's model is unavailable.");
+      const refused = yield* routing.value.admitTurn({
+        instanceId: selection.instanceId,
+        model: selection.model,
+        startedByUser: false,
+      });
+      if (refused)
+        return yield* new DirectorDispatchError({
+          reason: refused.message,
+          providerLimit: true,
+          usageLimit: refused.failureClass === "usage_limit",
+          resetAt: refused.resetAt ?? null,
+          providerKey: selectionCircuitKey(selection),
+        });
       const sent = yield* threads
         .sendToThread({
           projectId: input.projectId ?? shell.projectId,
@@ -640,6 +1011,7 @@ const make = Effect.gen(function* () {
           threadId: input.threadId,
           messageId: MessageId.make(`director-item:${input.key}`),
           text: input.text,
+          modelSelection: selection,
           attachments: [],
           mode: "queue",
           createdBy: "agent",
@@ -667,35 +1039,51 @@ const make = Effect.gen(function* () {
    * separate from `agent.primaryThreadId` so the owner's interactive Director chat stays clean, fast,
    * and never queues behind automated kernel/scout planning turns.
    */
+  const resolvePlannerDestination = (
+    agent: WorkspaceAgent,
+    primaryThreadId: string,
+    shell: OrchestrationV2ThreadShell | null,
+  ) =>
+    Effect.gen(function* () {
+      const baseModel = agent.profile.modelSelection ?? shell?.modelSelection ?? null;
+      if (baseModel === null) return null;
+      const currentGuide = ModelGuide.boardGuide(
+        Option.isSome(guide) ? yield* guide.value.current : null,
+        agent.profile.id,
+      );
+      const current = yield* settings.getSettings.pipe(
+        Effect.mapError(() => fail("Could not read the server settings.")),
+      );
+      const chosen = yield* runAccount({
+        planned: baseModel,
+        fallbacks: ModelGuide.fallbacksForSelection(currentGuide, baseModel, agent.profile.id),
+        laneAgentId: agent.profile.id,
+        localOnly: isClaudeOnlyLane(agent.profile.id),
+        settings: current,
+        guide: currentGuide,
+        balance: false,
+        what: "the Director planner",
+        reason: "The Director's model.",
+      });
+      if (chosen.refusal !== null) return null;
+      const model = chosen.selection;
+      // A former planner may now be the interactive primary. Give the alternate
+      // destination its own launch command so replay cannot return the old thread.
+      const defaultId = `director-planner:${agent.profile.id}:${model.instanceId}`;
+      const suffix = defaultId === primaryThreadId ? ":background" : "";
+      const threadId = ThreadId.make(defaultId + suffix);
+      return { model, suffix, threadId };
+    });
+
   const plannerThread = (agent: WorkspaceAgent, primaryThreadId: string) =>
     Effect.gen(function* () {
       const shell = yield* threads
         .getThreadShell(ThreadId.make(primaryThreadId))
         .pipe(Effect.mapError(() => fail("Could not read the Director's conversation.")));
       if (shell === null) return null;
-      const baseModel = agent.profile.modelSelection ?? shell.modelSelection;
-      const currentGuide = Option.isSome(guide) ? yield* guide.value.current : null;
-      const plannerFallback = ModelGuide.fallbackForSelection(
-        currentGuide,
-        baseModel,
-        agent.profile.id,
-      );
-      const moved = Option.isSome(routing)
-        ? yield* routing.value
-            .scheduledRunAccount({
-              current: baseModel,
-              ...(plannerFallback !== null ? { fallback: plannerFallback } : {}),
-              what: "the Director planner",
-              onlyWhenHeld: true,
-            })
-            .pipe(Effect.orElseSucceed(() => null))
-        : null;
-      const model =
-        moved !== null &&
-        (!isClaudeOnlyLane(agent.profile.id) || isClaudeAccount(moved.selection.instanceId))
-          ? moved.selection
-          : baseModel;
-      const threadId = ThreadId.make(`director-planner:${agent.profile.id}:${model.instanceId}`);
+      const resolved = yield* resolvePlannerDestination(agent, primaryThreadId, shell);
+      if (resolved === null) return null;
+      const { model, suffix, threadId } = resolved;
       if (
         (yield* threads.getThreadShell(threadId).pipe(Effect.orElseSucceed(() => null))) === null
       ) {
@@ -705,7 +1093,7 @@ const make = Effect.gen(function* () {
         yield* launcher
           .launch({
             commandId: CommandId.make(
-              `director:planner-thread:${agent.profile.id}:${model.instanceId}`,
+              `director:planner-thread:${agent.profile.id}:${model.instanceId}${suffix}`,
             ),
             threadId,
             prepareOnly: true,
@@ -745,6 +1133,106 @@ const make = Effect.gen(function* () {
       return fresh === null ? null : { shell: fresh, model };
     });
 
+  const reconcileSupersededPlannerRuns: NonNullable<
+    DirectorDispatch["Service"]["reconcileSupersededPlannerRuns"]
+  > = (input) =>
+    Effect.gen(function* () {
+      if (Option.isNone(sql)) return 0;
+      let activePlannerThreadId = input.activePlannerThreadId ?? null;
+      if (activePlannerThreadId === null) {
+        const agent = yield* agents
+          .read(input.directorAgentId)
+          .pipe(Effect.orElseSucceed(() => null));
+        if (agent === null || !agent.primaryThreadId) return 0;
+        const primaryShell =
+          agent.profile.modelSelection !== null && agent.profile.modelSelection !== undefined
+            ? null
+            : yield* threads
+                .getThreadShell(ThreadId.make(agent.primaryThreadId))
+                .pipe(Effect.orElseSucceed(() => null));
+        const resolved = yield* resolvePlannerDestination(
+          agent,
+          agent.primaryThreadId,
+          primaryShell,
+        ).pipe(Effect.orElseSucceed(() => null));
+        if (resolved === null) return 0;
+        activePlannerThreadId = resolved.threadId;
+      }
+
+      const prefix = `director-planner:${input.directorAgentId}:`;
+      const rows = yield* sql.value<{
+        run_id: string;
+        thread_id: string;
+        status: string;
+        user_message_id: string | null;
+        admission_hold_reason: string | null;
+        requested_at: string | null;
+        completed_at: string | null;
+      }>`
+        SELECT
+          run_id,
+          thread_id,
+          status,
+          json_extract(payload_json, '$.userMessageId') AS user_message_id,
+          json_extract(payload_json, '$.admissionHoldReason') AS admission_hold_reason,
+          requested_at,
+          completed_at
+        FROM orchestration_v2_projection_runs
+        WHERE thread_id GLOB 'director-planner:*'
+          AND substr(thread_id, 1, length(${prefix})) = ${prefix}
+          AND status IN ('queued', 'completed')
+          AND json_extract(payload_json, '$.userMessageId') GLOB 'director-planner:*'
+        ORDER BY requested_at ASC, ordinal ASC
+      `.pipe(Effect.orElseSucceed(() => []));
+
+      const latestCompletedRequestedMs = new Map<string, number>();
+      for (const row of rows) {
+        if (row.status !== "completed" || row.completed_at === null || row.requested_at === null) {
+          continue;
+        }
+        const goalId = plannerScoutGoalId(row.user_message_id);
+        if (goalId === null) continue;
+        const requestedMs = Date.parse(row.requested_at);
+        const completedMs = Date.parse(row.completed_at);
+        if (!Number.isFinite(requestedMs) || !Number.isFinite(completedMs)) continue;
+        if (requestedMs > completedMs) continue;
+        const current = latestCompletedRequestedMs.get(goalId);
+        if (current === undefined || requestedMs > current) {
+          latestCompletedRequestedMs.set(goalId, requestedMs);
+        }
+      }
+
+      let cancelled = 0;
+      for (const row of rows) {
+        if (row.status !== "queued") continue;
+        if (row.admission_hold_reason !== null) continue;
+        const goalId = plannerScoutGoalId(row.user_message_id);
+        if (goalId === null) continue;
+        const requestedMs = row.requested_at === null ? Number.NaN : Date.parse(row.requested_at);
+        const latestForGoal = latestCompletedRequestedMs.get(goalId);
+        const supersededByCompletion =
+          Number.isFinite(requestedMs) &&
+          latestForGoal !== undefined &&
+          latestForGoal > requestedMs;
+        const strandedOnRetiredPlannerThread = row.thread_id !== activePlannerThreadId;
+        if (!supersededByCompletion && !strandedOnRetiredPlannerThread) continue;
+
+        const ok = yield* threads
+          .dispatch({
+            type: "queued-run.cancel",
+            commandId: CommandId.make(`director:reconcile-planner-queued:${row.run_id}`),
+            threadId: ThreadId.make(row.thread_id),
+            runId: RunId.make(row.run_id),
+          })
+          .pipe(
+            Effect.as(true),
+            Effect.catchCause(() => Effect.succeed(false)),
+          );
+        if (ok) cancelled += 1;
+      }
+      return cancelled;
+    });
+
   // One planner ask at a time: the first may move the Director to a new conversation, and asks
   // made at the same moment (several new outcomes at once) must read the agent after that move,
   // or their saves conflict and the asks are lost.
@@ -754,15 +1242,42 @@ const make = Effect.gen(function* () {
       if (!agent.primaryThreadId) return false;
       const target = yield* plannerThread(agent, agent.primaryThreadId);
       if (target === null) return false;
+      const incomingMessageId = `${DIRECTOR_PLANNER_MESSAGE_PREFIX}${input.key}`;
+      yield* reconcileSupersededPlannerRuns({
+        directorAgentId: input.directorAgentId,
+        activePlannerThreadId: target.shell.id,
+      }).pipe(Effect.ignore);
+      // Apply to this queued turn only, after failover. Preserve the agent profile,
+      // thread defaults, and any other model or explicit effort choice.
+      let modelSelection = target.model;
+      const options = target.model.options;
+      if (
+        input.escalate &&
+        target.model.model === "gpt-6.3-astra" &&
+        options?.find((option) => option.id === "reasoningEffort")?.value === "medium" &&
+        Option.isSome(registry)
+      ) {
+        const providers = yield* registry.value.getProviders.pipe(Effect.orElseSucceed(() => []));
+        if (
+          providers.some((p) => p.instanceId === target.model.instanceId && p.driver === "codex")
+        ) {
+          modelSelection = {
+            ...target.model,
+            options: options.map((option) =>
+              option.id === "reasoningEffort" ? { ...option, value: "high" } : option,
+            ),
+          };
+        }
+      }
       yield* threads
         .sendToThread({
           projectId: target.shell.projectId,
           commandId: CommandId.make(`director:planner:${input.key}`),
           threadId: target.shell.id,
-          messageId: MessageId.make(`${DIRECTOR_PLANNER_MESSAGE_PREFIX}${input.key}`),
+          messageId: MessageId.make(incomingMessageId),
           text: input.text,
           attachments: [],
-          modelSelection: target.model,
+          modelSelection,
           // Background work never steers a conversation Owner may be in.
           mode: "queue",
           createdBy: "agent",
@@ -772,7 +1287,16 @@ const make = Effect.gen(function* () {
       return true;
     }).pipe(plannerLock.withPermits(1));
 
-  return DirectorDispatch.of({ start, note, interrupt, providerHeld, askPlanner });
+  return DirectorDispatch.of({
+    start,
+    note,
+    interrupt,
+    providerHeld,
+    providerKeyHeld,
+    resolveProvider,
+    askPlanner,
+    reconcileSupersededPlannerRuns,
+  });
 });
 
 export const layer = Layer.effect(DirectorDispatch, make);

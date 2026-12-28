@@ -170,13 +170,13 @@ describe("calmInbox Decide list", () => {
     checkInId: id,
     ...fields,
   });
-  const renewal = question("item_741d524f-1111-2222-3333-444455556666", {
+  const renewal = question("item_5945912a-1111-2222-3333-444455556666", {
     title: "Renew the Claude 2 Sign-In",
     question:
       "Can you renew the Claude 2 sign-in in CodeWrench before December 5 at 18:01 UTC so scheduled runs can keep using that account?",
     questionKind: "confirm_done",
   });
-  const runners = question("item_44a65f29-1111-2222-3333-444455556666", {
+  const runners = question("item_60cadf97-1111-2222-3333-444455556666", {
     title: "Self-Hosted Runners",
     question: "Can you provision and register self-hosted macOS and Windows runners?",
   });
@@ -207,8 +207,8 @@ describe("calmInbox Decide list", () => {
   it("folds an ask that only points at one waiting item into that item's card", () => {
     const pointer = pointing(
       "c-renew",
-      "Please renew the Claude 2 sign-in in CodeWrench before December 5 at 18:01 UTC. Board item item_741d524f tracks the renewal.",
-      ["item_741d524f"],
+      "Please renew the Claude 2 sign-in in CodeWrench before December 5 at 18:01 UTC. Board item item_5945912a tracks the renewal.",
+      ["item_5945912a"],
     );
     expect(checkInFoldsInto(pointer, renewal)).toBe(true);
     const { decisions } = inbox([renewal], [pointer]);
@@ -220,7 +220,7 @@ describe("calmInbox Decide list", () => {
     const pointer = pointing(
       "c-renew",
       "Please renew the Claude 2 sign-in in CodeWrench before December 5 at 18:01 UTC.",
-      ["item_741d524f"],
+      ["item_5945912a"],
     );
     const keys = inbox([renewal], [pointer], { fold: false }).decisions.map((d) => d.key);
     expect(keys).toEqual(expect.arrayContaining([renewal.id, "task:check-in:c-renew"]));
@@ -229,8 +229,8 @@ describe("calmInbox Decide list", () => {
   it("keeps an ask that names two items as its own card", () => {
     const both = pointing(
       "c-two",
-      "Two questions wait: the runners (item_44a65f29) and the renewal (item_741d524f).",
-      ["item_44a65f29", "item_741d524f"],
+      "Two questions wait: the runners (item_60cadf97) and the renewal (item_5945912a).",
+      ["item_60cadf97", "item_5945912a"],
     );
     expect(checkInFoldsInto(both, renewal)).toBe(false);
     const keys = inbox([renewal, runners], [both]).decisions.map((decision) => decision.key);
@@ -241,22 +241,22 @@ describe("calmInbox Decide list", () => {
     // The card's one-sentence detail would pass on its own; the second sentence keeps it a card.
     const more = pointing(
       "c-more",
-      "Board item item_741d524f tracks the Claude 2 renewal. Six schedules also need switching back on.",
-      ["item_741d524f"],
+      "Board item item_5945912a tracks the Claude 2 renewal. Six schedules also need switching back on.",
+      ["item_5945912a"],
     );
     expect(checkInFoldsInto(more, renewal)).toBe(false);
     expect(inbox([renewal], [more]).decisions.map((d) => d.key)).toContain("task:check-in:c-more");
     // Naming the item does not excuse a sentence that asks for something else.
     const extra = pointing(
       "c-extra",
-      "For item_741d524f, also send me the Stripe login and confirm the $500 spend.",
-      ["item_741d524f"],
+      "For item_5945912a, also send me the Stripe login and confirm the $500 spend.",
+      ["item_5945912a"],
     );
     expect(checkInFoldsInto(extra, renewal)).toBe(false);
     // Too long to send whole: the server leaves out `askText`, so it never folds.
     const cut = checkIn("c-cut", {
-      detail: "Please renew the Claude 2 sign-in (item_741d524f) before…",
-      itemRefs: ["item_741d524f"],
+      detail: "Please renew the Claude 2 sign-in (item_5945912a) before…",
+      itemRefs: ["item_5945912a"],
     });
     expect(checkInFoldsInto(cut, renewal)).toBe(false);
     // Pointing at an item that is not waiting on you is not a fold either.
@@ -268,8 +268,8 @@ describe("calmInbox Decide list", () => {
   it("hands a folded card's earlier asks to the next one, still pending", () => {
     const pointer = pointing(
       "c-renew",
-      "Board item item_741d524f tracks the Claude 2 sign-in renewal.",
-      ["item_741d524f"],
+      "Board item item_5945912a tracks the Claude 2 sign-in renewal.",
+      ["item_5945912a"],
       {
         earlierAsks: [
           {
@@ -303,6 +303,21 @@ describe("calmInbox Decide list", () => {
       key: "task:check-in:c-older",
       task: { earlierAsks: [{ checkInId: "c-oldest" }], earlierAsksTotal: 12 },
     });
+  });
+
+  it("ages questions from the first ask and keeps the filing date for older records", () => {
+    const recent = question("recent", {
+      createdAt: daysAgo(9),
+      questionFirstAskedAt: daysAgo(1),
+      questionTimesAsked: 2,
+      updatedAt: daysAgo(0.1),
+    });
+    const older = question("older", { createdAt: daysAgo(2), questionFirstAskedAt: null });
+    const { decisions } = inbox([recent, older], []);
+    expect(decisions).toMatchObject([
+      { key: "older", at: daysAgo(2), stale: false },
+      { key: "recent", at: daysAgo(1), stale: false },
+    ]);
   });
 
   it("groups decisions, most pressing first, then fresh before stale", () => {
@@ -445,7 +460,7 @@ describe("calmInbox Decide list", () => {
 
   it("folds check-ins with status-pointer sentences and earlierAsks, but keeps extra asks", () => {
     const waiting = makeItem({
-      id: "item_d48f507f" as DirectorItemId,
+      id: "item_d9996419" as DirectorItemId,
       state: "needs_owner",
       title: "Renew Claude 2 sign-in",
       question: "Please renew Claude 2 sign-in before Dec 5.",
@@ -453,9 +468,9 @@ describe("calmInbox Decide list", () => {
     expect(
       checkInFoldsInto(
         {
-          itemRefs: ["item_d48f507f"],
+          itemRefs: ["item_d9996419"],
           askText:
-            "Renew Claude 2 sign-in on item_d48f507f. This was already asked on Dec 2 and is unchanged.",
+            "Renew Claude 2 sign-in on item_d9996419. This was already asked on Dec 2 and is unchanged.",
         },
         waiting,
       ),
@@ -463,8 +478,8 @@ describe("calmInbox Decide list", () => {
     expect(
       checkInFoldsInto(
         {
-          itemRefs: ["item_d48f507f"],
-          askText: "Renew Claude 2 sign-in on item_d48f507f. Also approve the birthday quote?",
+          itemRefs: ["item_d9996419"],
+          askText: "Renew Claude 2 sign-in on item_d9996419. Also approve the birthday quote?",
         },
         waiting,
       ),
@@ -472,39 +487,39 @@ describe("calmInbox Decide list", () => {
 
     const task = pointing(
       "c-pointer",
-      "Renew Claude 2 sign-in on item_d48f507f. This was already asked on Dec 2 and is unchanged.",
-      ["item_d48f507f"],
+      "Renew Claude 2 sign-in on item_d9996419. This was already asked on Dec 2 and is unchanged.",
+      ["item_d9996419"],
       {
         earlierAsks: [
           {
             checkInId: "c-earlier",
             createdAt: daysAgo(1),
-            detail: "Renew Claude 2 sign-in on item_d48f507f.",
-            itemRefs: ["item_d48f507f"],
-            askText: "Renew Claude 2 sign-in on item_d48f507f.",
+            detail: "Renew Claude 2 sign-in on item_d9996419.",
+            itemRefs: ["item_d9996419"],
+            askText: "Renew Claude 2 sign-in on item_d9996419.",
           },
         ],
       },
     );
     const { decisions } = inbox([waiting], [task]);
-    expect(decisions.map((d) => d.key)).toEqual(["item_d48f507f"]);
+    expect(decisions.map((d) => d.key)).toEqual(["item_d9996419"]);
   });
 
   it("identifies check-ins that only refer to a set of done board items", () => {
-    const done = new Set(["item_7e403fa3", "item_0607aabc"]);
+    const done = new Set(["item_3b312261", "item_e8eb92bd"]);
     expect(
       checkInOnlyRefersToItems(
-        "Waiting on item_7e403fa3 and item_0607aabc. This was already asked on Dec 2 and is unchanged.",
+        "Waiting on item_3b312261 and item_e8eb92bd. This was already asked on Dec 2 and is unchanged.",
         done,
       ),
     ).toBe(true);
     expect(
       checkInOnlyRefersToItems(
-        "Waiting on item_7e403fa3. Also please review the birthday slideshow quote.",
+        "Waiting on item_3b312261. Also please review the birthday slideshow quote.",
         done,
       ),
     ).toBe(false);
-    expect(checkInOnlyRefersToItems("Waiting on item_7e403fa3 and item_still_open.", done)).toBe(
+    expect(checkInOnlyRefersToItems("Waiting on item_3b312261 and item_still_open.", done)).toBe(
       false,
     );
   });

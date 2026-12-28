@@ -11,13 +11,14 @@ use ::windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, VIRTUAL_KEY, VK_RETURN, VkKeyScanW,
 };
 use ::windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN,
+    GetCursorPos, GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
+use crate::decide::outcome_unknown;
 use crate::protocol::{
-    self, ButtonAction, ErrorCode, HelperError, InputEvent, KeySpec, MouseButton, TextStroke,
-    VirtualKey,
+    self, ButtonAction, CharKey, ErrorCode, HelperError, InputEvent, KeySpec, MouseButton,
+    TextStroke, VirtualKey,
 };
 
 /// "CWHOST" in ASCII: marks the helper's own input.
@@ -107,13 +108,17 @@ fn button_flags(button: MouseButton) -> (MOUSE_EVENT_FLAGS, MOUSE_EVENT_FLAGS) {
     }
 }
 
-/// The keys for one key event. A character the layout cannot type as a key goes as Unicode.
+/// The keys for one key event. A character the layout cannot type as a key goes as Unicode, unless
+/// a modifier is held with it: then it would be typed as text instead.
 fn key_inputs(
     key: &str,
     modifiers: &[protocol::Modifier],
     action: protocol::KeyAction,
-) -> Option<Vec<INPUT>> {
-    let (key, layout) = match protocol::key_spec(key)? {
+) -> Result<Vec<INPUT>, HelperError> {
+    let spec = protocol::key_spec(key).ok_or_else(|| {
+        HelperError::new(ErrorCode::InvalidRequest, format!("Unknown key {key}."))
+    })?;
+    let (key, layout) = match spec {
         KeySpec::Named(key) => (key, Vec::new()),
         KeySpec::Char(ch) => {
             let mut units = [0u16; 2];
@@ -123,38 +128,54 @@ fn key_inputs(
             } else {
                 -1
             };
-            if scanned == -1 {
-                // Not on this keyboard layout: type the character itself.
-                let mut inputs = Vec::new();
-                if action != protocol::KeyAction::Up {
-                    inputs.extend(units.iter().map(|unit| unicode(*unit, false)));
+            match protocol::char_key(ch, !modifiers.is_empty(), scanned) {
+                Some(CharKey::Key(key, layout)) => (key, layout),
+                Some(CharKey::Unicode) => {
+                    let mut inputs = Vec::new();
+                    if action != protocol::KeyAction::Up {
+                        inputs.extend(units.iter().map(|unit| unicode(*unit, false)));
+                    }
+                    if action != protocol::KeyAction::Down {
+                        inputs.extend(units.iter().map(|unit| unicode(*unit, true)));
+                    }
+                    return Ok(inputs);
                 }
-                if action != protocol::KeyAction::Down {
-                    inputs.extend(units.iter().map(|unit| unicode(*unit, true)));
+                None => {
+                    return Err(HelperError::new(
+                        ErrorCode::Unsupported,
+                        "The keyboard layout has no key for that character, so it cannot be part of a shortcut.",
+                    ));
                 }
-                return Some(inputs);
             }
-            let vk = (scanned as u16) & 0xff;
-            let shift_state = ((scanned as u16) >> 8) as u8;
-            (
-                VirtualKey {
-                    vk,
-                    extended: false,
-                },
-                protocol::layout_modifiers(shift_state),
-            )
         }
     };
     let held: Vec<VirtualKey> = protocol::merge_modifiers(modifiers, &layout)
         .into_iter()
         .map(protocol::modifier_key)
         .collect();
-    Some(
-        protocol::key_strokes(action, &held, key)
-            .into_iter()
-            .map(|(key, up)| virtual_key(key, up))
-            .collect(),
-    )
+    Ok(protocol::key_strokes(action, &held, key)
+        .into_iter()
+        .map(|(key, up)| virtual_key(key, up))
+        .collect())
+}
+
+/// Lets go of a button whose press the owner has stopped. Letting go over what was pressed would
+/// complete the click, so the pointer is elsewhere for that moment. Something that was being
+/// dragged is dropped there.
+pub fn release_away(event: &InputEvent) -> Result<(), HelperError> {
+    let InputEvent::Button { button, .. } = event else {
+        return perform(event);
+    };
+    let before = cursor();
+    let (width, height) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    let away = protocol::away_from(before.1, width, height);
+    let (_, up) = button_flags(*button);
+    send(&[move_to(away.0, away.1), mouse(up, 0, 0, 0)])?;
+    // Read again, as the owner may be moving the mouse: that is often what stopped the press.
+    let (x, y) = protocol::back_from(away, before, cursor());
+    // The button is up by now, whatever becomes of this.
+    let _ = send(&[move_to(x, y)]);
+    Ok(())
 }
 
 fn inputs_for(event: &InputEvent) -> Result<Vec<INPUT>, HelperError> {
@@ -209,32 +230,49 @@ fn inputs_for(event: &InputEvent) -> Result<Vec<INPUT>, HelperError> {
             key,
             modifiers,
             action,
-        } => key_inputs(key, modifiers, *action).ok_or_else(|| {
-            HelperError::new(ErrorCode::InvalidRequest, format!("Unknown key {key}."))
-        })?,
-        InputEvent::Text { text } => protocol::text_strokes(text)
-            .into_iter()
-            .map(|stroke| match stroke {
-                TextStroke::Unicode { unit, up } => unicode(unit, up),
-                TextStroke::Return { up } => virtual_key(
-                    VirtualKey {
-                        vk: VK_RETURN.0,
-                        extended: false,
-                    },
-                    up,
-                ),
-            })
-            .collect(),
+        } => key_inputs(key, modifiers, *action)?,
+        InputEvent::Text { text } => text_inputs(&protocol::text_strokes(text)),
     })
 }
 
+pub fn text_inputs(strokes: &[TextStroke]) -> Vec<INPUT> {
+    strokes
+        .iter()
+        .map(|stroke| match *stroke {
+            TextStroke::Unicode { unit, up } => unicode(unit, up),
+            TextStroke::Return { up } => virtual_key(
+                VirtualKey {
+                    vk: VK_RETURN.0,
+                    extended: false,
+                },
+                up,
+            ),
+        })
+        .collect()
+}
+
+/// An input that moves and presses nothing.
+pub fn nothing() {
+    let inputs = [mouse(MOUSEEVENTF_MOVE, 0, 0, 0)];
+    unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+}
+
+/// Does what the event says. Text goes through `typing`, which looks at the keyboard in between.
 pub fn perform(event: &InputEvent) -> Result<(), HelperError> {
-    let inputs = inputs_for(event)?;
+    send(&inputs_for(event)?)
+}
+
+pub fn send(inputs: &[INPUT]) -> Result<(), HelperError> {
     if inputs.is_empty() {
         return Ok(());
     }
-    let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
-    if (sent as usize) < inputs.len() {
+    let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) } as usize;
+    if sent > 0 && sent < inputs.len() {
+        return Err(outcome_unknown(
+            "Windows delivered only a part of that input. Look before doing anything else.",
+        ));
+    }
+    if sent == 0 {
         // Windows drops input aimed at a window running as administrator (UIPI).
         return Err(HelperError::new(
             ErrorCode::ElevatedTarget,

@@ -6,6 +6,7 @@ describe("modelGeneration", () => {
   it("knows the current generation by catalog slug", () => {
     expect(isCurrentGenerationModel("claude-opus-5-5")).toBe(true);
     expect(isCurrentGenerationModel("gpt-6.2-astra")).toBe(true);
+    expect(isCurrentGenerationModel("gpt-6.3-astra")).toBe(true);
     expect(isCurrentGenerationModel("claude-opus-4-8")).toBe(false);
   });
 

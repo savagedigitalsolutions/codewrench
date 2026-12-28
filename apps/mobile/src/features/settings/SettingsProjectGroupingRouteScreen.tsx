@@ -10,6 +10,10 @@ import {
   resolveMobileProjectGroupingSettings,
 } from "../../state/project-grouping";
 import { mobilePreferencesAtom, updateMobilePreferencesAtom } from "../../state/preferences";
+import {
+  sharedSidebarProjectGroupingModeAtom,
+  useUpdateSharedSidebarProjectGroupingMode,
+} from "../../state/server";
 import { SettingsChoiceRow } from "./components/SettingsChoiceRow";
 import { SettingsSection } from "./components/SettingsSection";
 
@@ -39,10 +43,13 @@ export function SettingsProjectGroupingRouteScreen() {
   const insets = useSafeAreaInsets();
   const preferencesResult = useAtomValue(mobilePreferencesAtom);
   const savePreferences = useAtomSet(updateMobilePreferencesAtom);
+  const sharedMode = useAtomValue(sharedSidebarProjectGroupingModeAtom);
+  const updateSharedProjectGroupingMode = useUpdateSharedSidebarProjectGroupingMode();
   const preferencesReady = AsyncResult.isSuccess(preferencesResult) && !preferencesResult.waiting;
   const selectedMode = AsyncResult.isSuccess(preferencesResult)
-    ? resolveMobileProjectGroupingSettings(preferencesResult.value).sidebarProjectGroupingMode
-    : null;
+    ? resolveMobileProjectGroupingSettings(preferencesResult.value, sharedMode)
+        .sidebarProjectGroupingMode
+    : (sharedMode ?? null);
 
   return (
     <SettingsScreen title="Organization">
@@ -62,7 +69,10 @@ export function SettingsProjectGroupingRouteScreen() {
               selected={selectedMode === option.mode}
               separated={index > 0}
               disabled={!preferencesReady}
-              onPress={() => savePreferences(mobileProjectGroupingModePatch(option.mode))}
+              onPress={() => {
+                savePreferences(mobileProjectGroupingModePatch(option.mode));
+                updateSharedProjectGroupingMode?.(option.mode);
+              }}
             />
           ))}
         </SettingsSection>

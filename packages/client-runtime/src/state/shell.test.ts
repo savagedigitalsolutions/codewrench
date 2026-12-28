@@ -1,5 +1,9 @@
 import type { ServerConfig } from "@t3tools/contracts";
-import { EnvironmentId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  type OrchestrationV2SettledCountsByProject,
+  ProjectId,
+} from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Option from "effect/Option";
 import * as DateTime from "effect/DateTime";
@@ -7,7 +11,11 @@ import { Atom, AtomRegistry } from "effect/unstable/reactivity";
 
 import { PrimaryConnectionTarget } from "../connection/model.ts";
 import type { EnvironmentShellState } from "./shell.ts";
-import { createEnvironmentServerConfigsAtom, createEnvironmentShellSummaryAtom } from "./shell.ts";
+import {
+  createEnvironmentServerConfigsAtom,
+  createEnvironmentSettledCountsAtom,
+  createEnvironmentShellSummaryAtom,
+} from "./shell.ts";
 import { v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
 
 const ENVIRONMENT_ID = EnvironmentId.make("environment-1");
@@ -31,6 +39,8 @@ function shellState(input: {
   readonly updatedAt?: string;
   readonly error?: string;
   readonly snapshotSequence?: number;
+  readonly settledCountsByProject?: OrchestrationV2SettledCountsByProject;
+  readonly snapshotHasSettled?: boolean;
 }): EnvironmentShellState {
   return {
     snapshot:
@@ -47,9 +57,15 @@ function shellState(input: {
               },
             ],
             archivedThreads: [],
+            ...(input.settledCountsByProject !== undefined
+              ? { settledCountsByProject: input.settledCountsByProject }
+              : {}),
           }),
     status: input.status,
     error: input.error === undefined ? Option.none() : Option.some(input.error),
+    ...(input.snapshotHasSettled !== undefined
+      ? { snapshotHasSettled: input.snapshotHasSettled }
+      : {}),
   };
 }
 
@@ -86,6 +102,10 @@ function makeHarness() {
     catalogValueAtom,
     serverConfigValueAtom: configAtoms,
   });
+  const settledCountsAtom = createEnvironmentSettledCountsAtom({
+    catalogValueAtom,
+    shellStateValueAtom: shellStateAtoms,
+  });
 
   return {
     catalogValueAtom,
@@ -93,6 +113,7 @@ function makeHarness() {
     shellStateAtom: shellStateAtoms,
     configAtom: configAtoms,
     summaryAtom,
+    settledCountsAtom,
     serverConfigsAtom,
   };
 }
@@ -230,5 +251,58 @@ describe("environment shell projections", () => {
 
     harness.registry.set(harness.configAtom(ENVIRONMENT_ID), config);
     expect(harness.registry.get(harness.serverConfigsAtom)).toBe(withConfig);
+  });
+
+  it("tracks per-environment omitted settled counts and preserves map identity across equal updates", () => {
+    const harness = makeHarness();
+    const projectId = ProjectId.make("project-1");
+
+    // Older server snapshots without settledCountsByProject report null until full settled snapshot loads.
+    const initial = harness.registry.get(harness.settledCountsAtom);
+    expect(initial.get(ENVIRONMENT_ID)).toBeNull();
+    expect(initial.get(OTHER_ENVIRONMENT_ID)).toBeNull();
+
+    // Reporting settledCountsByProject updates map and keeps identity on equal count updates.
+    harness.registry.set(
+      harness.shellStateAtom(ENVIRONMENT_ID),
+      shellState({
+        status: "live",
+        updatedAt: "2026-06-03T00:00:00.000Z",
+        settledCountsByProject: { [projectId]: { total: 5, automation: 2 } },
+      }),
+    );
+    const withCounts = harness.registry.get(harness.settledCountsAtom);
+    expect(withCounts.get(ENVIRONMENT_ID)).toEqual({
+      [projectId]: { total: 5, automation: 2 },
+    });
+
+    harness.registry.set(
+      harness.shellStateAtom(ENVIRONMENT_ID),
+      shellState({
+        status: "live",
+        updatedAt: "2026-06-04T00:00:00.000Z",
+        settledCountsByProject: { [projectId]: { total: 5, automation: 2 } },
+      }),
+    );
+    expect(harness.registry.get(harness.settledCountsAtom)).toBe(withCounts);
+
+    // Once full settled snapshot has loaded, omitted count resolves to empty record {}.
+    harness.registry.set(
+      harness.shellStateAtom(OTHER_ENVIRONMENT_ID),
+      shellState({
+        status: "live",
+        updatedAt: "2026-06-04T00:00:00.000Z",
+        snapshotHasSettled: true,
+      }),
+    );
+    expect(harness.registry.get(harness.settledCountsAtom).get(OTHER_ENVIRONMENT_ID)).toEqual({});
+
+    // Environments without a loaded snapshot are omitted from the map.
+    harness.registry.set(
+      harness.shellStateAtom(OTHER_ENVIRONMENT_ID),
+      shellState({ status: "empty" }),
+    );
+    expect(harness.registry.get(harness.settledCountsAtom).has(OTHER_ENVIRONMENT_ID)).toBe(false);
+    harness.registry.dispose();
   });
 });

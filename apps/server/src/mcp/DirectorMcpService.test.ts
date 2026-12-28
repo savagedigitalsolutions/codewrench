@@ -1,8 +1,18 @@
+import * as NodeOS from "node:os";
+import * as NodePath from "@effect/platform-node/NodePath";
+import * as FileSystem from "effect/FileSystem";
+import { HttpClient } from "effect/unstable/http";
+import * as Evidence from "../director/Evidence.ts";
+import { ProcessRunner } from "../processRunner.ts";
+import { ProjectService } from "../project/ProjectService.ts";
+import { PullRequestService } from "../pullRequest/PullRequestService.ts";
 import * as DirectorSessions from "../director/DirectorSessions.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, describe, it } from "@effect/vitest";
 import {
   EnvironmentId,
+  ProjectId,
+  type OrchestrationProjectShell,
   ProviderInstanceId,
   ThreadId,
   type DirectorItemId,
@@ -81,7 +91,35 @@ const setup = Effect.gen(function* () {
 const harness = Effect.gen(function* () {
   const wakes = yield* Ref.make<Array<DirectorWake>>([]);
   const request = yield* Ref.make<DirectorChatRequest.OwnerRequest | null>(null);
+  const files = new Set<string>();
+  const probes: string[] = [];
+  const evidenceLayer = Evidence.layer.pipe(
+    Layer.provide(NodePath.layerPosix),
+    Layer.provide(
+      FileSystem.layerNoop({
+        exists: (path) =>
+          Effect.sync(() => {
+            probes.push(path);
+            return files.has(path);
+          }),
+      }),
+    ),
+    Layer.provide(
+      Layer.mock(ProjectService)({
+        getShell: () =>
+          Effect.succeedSome({ workspaceRoot: "/project" } as OrchestrationProjectShell),
+      }),
+    ),
+    Layer.provide(Layer.mock(ProcessRunner)({})),
+    Layer.provide(
+      Layer.succeed(HttpClient.HttpClient)(
+        HttpClient.make(() => Effect.die("unexpected HTTP request")),
+      ),
+    ),
+    Layer.provide(Layer.mock(PullRequestService)({})),
+  );
   const layer = DirectorMcpService.layer.pipe(
+    Layer.provideMerge(evidenceLayer),
     Layer.provide(
       Layer.mock(DirectorSessions.DirectorSessions)({ sweep: () => Effect.succeed([]) }),
     ),
@@ -103,7 +141,7 @@ const harness = Effect.gen(function* () {
     Layer.provideMerge(NodeCrypto.layer),
     Layer.provideMerge(SqlitePersistenceMemory),
   );
-  return { wakes, request, layer };
+  return { wakes, request, layer, files, probes };
 });
 
 const isJson = Schema.is(Schema.Json);
@@ -249,13 +287,93 @@ describe("DirectorMcpService", () => {
     }),
   );
 
+  it.effect("a worker can correct missing files without a report or a new attempt", () =>
+    Effect.gen(function* () {
+      const { layer, files, probes } = yield* harness;
+      yield* Effect.gen(function* () {
+        const { store, service } = yield* setup;
+        const projectId = ProjectId.make("project-1");
+        const acceptance = [
+          { kind: "command", target: "exit 1", cwd: "/tmp" },
+          { kind: "file", target: "review.md" },
+          { kind: "file", target: "~/receipt.json" },
+        ] as const;
+        const { itemId } = yield* store.command(
+          {
+            _tag: "item.create",
+            title: "Review",
+            spec: "Review it.",
+            laneAgentId: "writer",
+            projectId,
+            acceptance,
+          },
+          "owner",
+        );
+        const id = itemId!;
+        const worker = scopeOf(`director-worker:item:${id}`);
+        yield* store.applyActions(
+          yield* store.kernelState({ hostMemoryUsedPercent: null }),
+          [
+            {
+              type: "dispatch",
+              itemId: id,
+              laneAgentId: "writer",
+              attempt: 1,
+              leaseExpiresAt: "2026-10-30T09:15:00.000Z",
+            },
+          ],
+          Date.parse(time),
+        );
+        const input = { summary: "Done" };
+        const denied = yield* service
+          .evidenceSubmit({ ...worker, capabilities: new Set() }, input)
+          .pipe(Effect.flip);
+        assert.equal(denied.code, "capability_denied");
+        assert.deepEqual(probes, []);
+        const before = (yield* store.inspectItem(id)).item;
+        const missing = yield* service.evidenceSubmit(worker, input).pipe(Effect.flip);
+        assert.equal(missing.code, "invalid_request");
+        assert.include(missing.message, "review.md");
+        assert.include(missing.message, "~/receipt.json");
+        assert.include(missing.message, "retry evidence_submit");
+        assert.deepEqual((yield* store.inspectItem(id)).item, before);
+        const reports = store.eventsPage({ itemId: id, kindPrefix: "item.reported" });
+        assert.equal((yield* reports).events.length, 0);
+        files.add("/project/review.md");
+        files.add(NodeOS.homedir() + "/receipt.json");
+        assert.equal((yield* service.evidenceSubmit(worker, input)).state, "running");
+        assert.equal((yield* reports).events.length, 1);
+        const after = (yield* store.inspectItem(id)).item;
+        assert.equal(after.attempts, 1);
+        assert.deepEqual(after.acceptance, acceptance);
+        // Verification still observes a file disappearing after the report.
+        files.clear();
+        const verifier = yield* Evidence.Evidence;
+        assert.equal(
+          (yield* verifier.check({ acceptance: acceptance.slice(1), projectId })).verdict,
+          "fail",
+        );
+        probes.length = 0;
+        yield* service.evidenceSubmit(worker, { ...input, needsOwner: "Approve this review?" });
+        assert.deepEqual(probes, []);
+        assert.equal((yield* reports).events.length, 2);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
   it.effect("a worker reports only its own running item without releasing its run", () =>
     Effect.gen(function* () {
       const { layer, wakes } = yield* harness;
       yield* Effect.gen(function* () {
         const { store, service } = yield* setup;
         const { itemId } = yield* store.command(
-          { _tag: "item.create", title: "Draft", spec: "Draft it.", laneAgentId: "writer" },
+          {
+            _tag: "item.create",
+            title: "Draft",
+            spec: "Draft it.",
+            laneAgentId: "writer",
+            acceptance: [{ kind: "command", target: "test -f missing.md", cwd: "/tmp" }],
+          },
           "owner",
         );
         const id = itemId!;
@@ -336,6 +454,104 @@ describe("DirectorMcpService", () => {
       return base;
     });
 
+    it.effect("keeps private board records and transcripts inside the local owner lane", () =>
+      Effect.gen(function* () {
+        const { layer } = yield* harness;
+        yield* Effect.gen(function* () {
+          const { store, service } = yield* ownerSetup;
+          const id = "org:finance-admin";
+          const director = scopeOf("agent:director");
+          const agents = yield* AgentWorkspace.AgentWorkspace;
+          yield* agents.save({ agent: owner(id, "agent:private", "Private"), expectedRevision: 0 });
+          const privateScope = {
+            ...scopeOf("agent:private"),
+            providerInstanceId: ProviderInstanceId.make("local"),
+          };
+          const created = yield* store.command(
+            {
+              _tag: "item.create",
+              title: "Private fixture",
+              spec: "Local fixture only",
+              laneAgentId: id,
+            },
+            "owner",
+          );
+          const itemId = created.itemId as DirectorItemId;
+          assert.equal(
+            (yield* service.itemInspect(privateScope, itemId)).item.title,
+            "Private fixture",
+          );
+          assert.equal((yield* service.boardStatus(privateScope)).items.length, 1);
+          const rule = {
+            _tag: "rule.create",
+            scope: "lane",
+            laneAgentId: id,
+            ruleText: "Private fixture",
+          } as const;
+          const createdRule = yield* store.command(rule, "owner");
+          for (const command of [
+            rule,
+            { _tag: "rule.update", ruleId: createdRule.ruleId! as never, ruleText: "Changed" },
+            { _tag: "rule.delete", ruleId: createdRule.ruleId! as never },
+          ] as const) {
+            assert.equal(
+              (yield* Effect.flip(service.command(director, command))).code,
+              "capability_denied",
+            );
+          }
+          for (const thread of [
+            "agent:org:finance-admin",
+            "director-planner:org:finance-admin:001",
+            "director-worker:wake:agent-goal:org:finance-admin:123:scheduled",
+          ]) {
+            assert.equal(
+              (yield* Effect.flip(service.sessionAction(director, ThreadId.make(thread), "resume")))
+                .code,
+              "capability_denied",
+            );
+          }
+          assert.deepEqual((yield* service.boardStatus(director)).items, []);
+          assert.equal(
+            (yield* service
+              .sessionAction(director, ThreadId.make("agent:private"), "resume")
+              .pipe(Effect.flip)).code,
+            "capability_denied",
+          );
+          assert.equal(
+            (yield* service.itemInspect(director, itemId).pipe(Effect.flip)).code,
+            "capability_denied",
+          );
+          assert.equal(
+            (yield* service.boardStatus(scopeOf("agent:private")).pipe(Effect.flip)).code,
+            "capability_denied",
+          );
+          assert.equal(
+            (yield* service
+              .command(director, { _tag: "item.update", itemId, title: "Retitle" })
+              .pipe(Effect.flip)).code,
+            "capability_denied",
+          );
+          assert.equal(
+            (yield* service
+              .command(privateScope, {
+                _tag: "item.create",
+                title: "Private request",
+                spec: "No forwarding",
+                laneAgentId: "sales",
+              })
+              .pipe(Effect.flip)).code,
+            "capability_denied",
+          );
+          assert.equal(
+            (yield* service
+              .escalate(director, { itemId, question: "Read?", kind: "run_again" })
+              .pipe(Effect.flip)).code,
+            "capability_denied",
+          );
+        }).pipe(Effect.provide(layer));
+      }),
+    );
+
     it.effect("an owner files in its own lane and chains a review after a draft", () =>
       Effect.gen(function* () {
         const { layer } = yield* harness;
@@ -384,6 +600,77 @@ describe("DirectorMcpService", () => {
           const fourth = yield* create("agent:sales", 4).pipe(Effect.flip);
           assert.equal(fourth.code, "invalid_request");
           assert.include(fourth.message, "already filed 3 items");
+        }).pipe(Effect.provide(layer));
+      }),
+    );
+
+    it.effect("a wake may file three sweep lookups on top of its three other items", () =>
+      Effect.gen(function* () {
+        const { layer } = yield* harness;
+        yield* Effect.gen(function* () {
+          const { store, service } = yield* ownerSetup;
+          const create = (n: number, jobKind?: "sweep" | "build") =>
+            service.command(scopeOf("agent:sales"), {
+              _tag: "item.create",
+              title: `Step ${n}`,
+              spec: "Do the step.",
+              ...(jobKind === undefined ? {} : { jobKind }),
+            });
+          for (const n of [1, 2, 3]) yield* create(n, "sweep");
+          const fourthLookup = yield* create(4, "sweep").pipe(Effect.flip);
+          assert.equal(fourthLookup.code, "invalid_request");
+          assert.include(fourthLookup.message, "already filed 3 sweep lookups");
+          // Lookups leave the other allowance whole: items with no job kind count there too.
+          yield* create(5, "build");
+          yield* create(6);
+          yield* create(7, "build");
+          const fourthItem = yield* create(8, "build").pipe(Effect.flip);
+          assert.include(fourthItem.message, "already filed 3 items");
+          const board = yield* store.board;
+          const filed = board.items.filter((item) => item.laneAgentId === "sales");
+          assert.equal(filed.length, 6);
+          assert.equal(filed.filter((item) => item.jobKind === "sweep").length, 3);
+        }).pipe(Effect.provide(layer));
+      }),
+    );
+
+    it.effect("a filed item cannot switch between a sweep lookup and other work", () =>
+      Effect.gen(function* () {
+        const { layer } = yield* harness;
+        yield* Effect.gen(function* () {
+          const { store, service } = yield* ownerSetup;
+          const sales = scopeOf("agent:sales");
+          const lookup = yield* service.command(sales, {
+            _tag: "item.create",
+            title: "Count the quiet leads",
+            spec: "Count the leads with no reply this week.",
+            jobKind: "sweep",
+          });
+          const build = yield* service.command(sales, {
+            _tag: "item.create",
+            title: "Build the follow-up list",
+            spec: "List the leads that went quiet this week.",
+            jobKind: "build",
+          });
+          const update = (itemId: string, jobKind: "sweep" | "build" | null) =>
+            service.command(sales, {
+              _tag: "item.update",
+              itemId: itemId as DirectorItemId,
+              jobKind,
+            });
+          for (const [itemId, jobKind] of [
+            [lookup.itemId!, "build"],
+            [lookup.itemId!, null],
+            [build.itemId!, "sweep"],
+          ] as const) {
+            const refused = yield* update(itemId, jobKind).pipe(Effect.flip);
+            assert.include(refused.message, "the two are counted apart");
+          }
+          // A change that keeps the item on its side of the count is allowed.
+          yield* update(build.itemId!, null);
+          const board = yield* store.board;
+          assert.equal(board.items.find((item) => item.id === lookup.itemId)?.jobKind, "sweep");
+          assert.equal(board.items.find((item) => item.id === build.itemId)?.jobKind, null);
         }).pipe(Effect.provide(layer));
       }),
     );
@@ -584,6 +871,52 @@ describe("DirectorMcpService", () => {
             acceptance: [{ kind: "owner_approval", target: "Owner" }],
           });
           assert.isNotNull(hardStop.itemId);
+
+          // Structured itemStopCheck({ title, spec }) parity (R11-F3): benign chained or
+          // unpunctuated VCS cleanup items must not qualify for owner_approval just because
+          // title+spec concatenation forces Mode B.
+          for (const benignVcs of [
+            {
+              title: "Merge PR #428",
+              spec: "git status && git branch --delete feat/y and update files",
+            },
+            {
+              title: "Branch cleanup",
+              spec: "git branch --delete feat/x and update files",
+            },
+          ]) {
+            const deniedCreate = yield* service
+              .command(sales, {
+                _tag: "item.create",
+                ...benignVcs,
+                acceptance: [{ kind: "owner_approval", target: "Owner" }],
+              })
+              .pipe(Effect.flip);
+            assert.equal(deniedCreate.code, "capability_denied", benignVcs.title);
+          }
+
+          const cleanupItem = yield* service.command(sales, {
+            _tag: "item.create",
+            title: "Branch cleanup",
+            spec: "git branch --delete feat/x and update files",
+          });
+          const deniedUpdate = yield* service
+            .command(sales, {
+              _tag: "item.update",
+              itemId: cleanupItem.itemId as DirectorItemId,
+              acceptance: [{ kind: "owner_approval", target: "Owner" }],
+            })
+            .pipe(Effect.flip);
+          assert.equal(deniedUpdate.code, "capability_denied");
+
+          // Deleting a protected integration branch IS a real delete_data hard stop.
+          const protectedDelete = yield* service.command(sales, {
+            _tag: "item.create",
+            title: "Branch cleanup",
+            spec: "git push origin --delete integrate/director2-20261030 and files",
+            acceptance: [{ kind: "owner_approval", target: "Owner" }],
+          });
+          assert.isNotNull(protectedDelete.itemId);
         }).pipe(Effect.provide(layer));
       }),
     );

@@ -146,3 +146,48 @@ describe("desktop account session", () => {
     expect(body.get("refresh_token")).toBe("refresh-1");
   });
 });
+
+it("revokes local control on sign-out and rejects expired offline identities", async () => {
+  const expired = setup({ stored: tokens({ expiresAtEpochMs: NOW - 10 }) });
+  expect(await expired.core.activeLocalOwner()).toBeNull();
+  expect(expired.postForm).not.toHaveBeenCalled();
+  const { core } = setup({ stored: tokens() });
+  expect(await core.activeLocalOwner()).toBe("user-1");
+  const revoked = vi.fn();
+  const unsubscribe = core.onIdentityChange(revoked);
+  await core.signOut();
+  expect(revoked).toHaveBeenCalledTimes(1);
+  expect(await core.activeLocalOwner()).toBeNull();
+  unsubscribe();
+});
+
+it("tells an expired sign-in apart from signing out", async () => {
+  const { core } = setup({
+    stored: tokens({ expiresAtEpochMs: NOW - 10 }),
+    postForm: async () => rejected,
+  });
+  const changes: unknown[] = [];
+  core.onIdentityChange((change) => changes.push(change));
+
+  expect(await core.getAccessToken()).toBeNull();
+  expect(changes).toEqual([{ userId: null, reason: "refresh_rejected" }]);
+
+  // Nobody is signed in any more, and signing out still says so.
+  await core.signOut();
+  expect(changes.at(-1)).toEqual({ userId: null, reason: "signed_out" });
+});
+
+it("names the account that signed in", async () => {
+  const { core } = setup({
+    postForm: async () => tokenResponse(jwt({ sub: "user-2" })),
+    receiveCallback: async () => ({
+      status: "code",
+      code: "c",
+      redirectUri: "http://127.0.0.1:1/callback",
+    }),
+  });
+  const changes: unknown[] = [];
+  core.onIdentityChange((change) => changes.push(change));
+  await core.signIn("sign_in");
+  expect(changes).toEqual([{ userId: "user-2", reason: "signed_in" }]);
+});

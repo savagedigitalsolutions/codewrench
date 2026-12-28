@@ -148,6 +148,28 @@ export function resumableRun(runs: ReadonlyArray<OrchestrationV2Run>): Orchestra
   return run !== null && canContinueRun(run) ? run : null;
 }
 
+/** Marks a first run that failed because the worktree it asked for could not be created. */
+export const WORKTREE_NOT_CREATED_CODE = "worktree_not_created";
+
+/**
+ * Whether the thread asked for its own worktree and never got one. Nothing may start here by
+ * itself, through Continue or from the queue: it would run in the project's main checkout, which
+ * the person chose to keep out of it.
+ */
+export function worktreeWasNotCreated(projection: {
+  readonly thread: { readonly worktreePath: string | null };
+  readonly runs: ReadonlyArray<OrchestrationV2Run>;
+  readonly turnItems: ReadonlyArray<OrchestrationV2TurnItem>;
+}): boolean {
+  return (
+    projection.thread.worktreePath === null &&
+    latestRootProviderFailure(latestExecutedRun(projection.runs), projection.turnItems)?.code ===
+      WORKTREE_NOT_CREATED_CODE
+  );
+}
+
+export const WORKTREE_NOT_CREATED_TITLE = "The worktree was not created";
+
 const SIGNED_OUT_PATTERN =
   /\b(?:not (?:logged|signed) in|log ?in again|sign ?in again|please (?:log|sign) ?in|unauthori[sz]ed|unauthenticated|401|invalid (?:api key|credentials|token)|(?:token|credentials?|session) (?:has )?expired|authentication (?:failed|required))\b/i;
 

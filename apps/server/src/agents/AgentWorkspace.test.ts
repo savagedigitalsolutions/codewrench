@@ -1,11 +1,13 @@
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import {
   ProjectId,
   ProviderInstanceId,
   RunId,
   ThreadId,
+  WorkspaceAgent,
   type OrchestrationV2ThreadShell,
   type WorkbenchAgentGoal,
   type WorkbenchAgentProfile,
@@ -15,7 +17,10 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as SqlitePersistence from "../persistence/Layers/Sqlite.ts";
 import * as AgentWorkspace from "./AgentWorkspace.ts";
 import { prepareAgentContinuation } from "./continuation.ts";
-const layer = AgentWorkspace.layer.pipe(Layer.provide(SqlitePersistence.SqlitePersistenceMemory));
+const layer = AgentWorkspace.layer.pipe(
+  Layer.provideMerge(SqlitePersistence.SqlitePersistenceMemory),
+);
+const encodeAgent = Schema.encodeEffect(Schema.fromJsonString(WorkspaceAgent));
 const profile: WorkbenchAgentProfile = {
   id: "grok-bot:1",
   name: "Operations",
@@ -586,6 +591,62 @@ it.effect("keeps the stored tool groups when a client that predates them saves t
     expect(yield* service.blockedToolGroups("t1")).toEqual([]);
   }).pipe(Effect.provide(layer)),
 );
+it.effect("repairs a recovered agent on attachment and rejects stale writers", () =>
+  Effect.gen(function* () {
+    const service = yield* AgentWorkspace.AgentWorkspace;
+    const sql = yield* SqlClient.SqlClient;
+    const workers = Array.from({ length: 200 }, (_, i) => `director-worker:item:w${i}`);
+    const recovered = {
+      ...plainAgent("lane", ["primary", ...workers], "primary"),
+      revision: 294,
+      goals: [goal("retained")],
+      routineOwnershipVerified: true,
+    };
+    const document = yield* encodeAgent(recovered);
+    yield* sql`INSERT INTO workbench_agents (id, revision, document)
+      VALUES ('lane', 318, ${document})`;
+    yield* service.list;
+    const snapshot = yield* service.read("lane");
+    const newest = "director-worker:item:newest";
+    const [evicted, stale] = yield* Effect.all(
+      [
+        service.attachWorker("lane", newest),
+        Effect.flip(service.save({ agent: recovered, expectedRevision: 294 })),
+      ],
+      { concurrency: 2 },
+    );
+    expect(evicted).toEqual([workers[0]]);
+    expect(stale.reason).toBe("conflict");
+    expect(yield* service.attachWorker("lane", newest)).toEqual([]);
+    expect(snapshot.revision).toBe(318);
+    expect(
+      (yield* Effect.flip(service.save({ agent: snapshot, expectedRevision: snapshot.revision })))
+        .reason,
+    ).toBe("conflict");
+    const saved = yield* service.read("lane");
+    expect(saved).toEqual({
+      ...recovered,
+      revision: 319,
+      threadIds: ["primary", ...workers.slice(1), newest],
+      updatedAt: expect.any(String),
+    });
+    const rows = yield* sql`SELECT revision, json_extract(document, '$.revision') AS embedded
+      FROM workbench_agents WHERE id='lane'`;
+    expect(rows).toEqual([{ revision: 319, embedded: 319 }]);
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("advances the stored revision when enriching a recovered agent", () =>
+  Effect.gen(function* () {
+    const service = yield* AgentWorkspace.AgentWorkspace;
+    const sql = yield* SqlClient.SqlClient;
+    yield* service.importAgents(incoming);
+    yield* sql`UPDATE workbench_agents SET revision=318 WHERE id=${profile.id}`;
+    yield* service.importAgents({ ...incoming, receiptId: "enrich" });
+    expect((yield* service.read(profile.id)).revision).toBe(319);
+  }).pipe(Effect.provide(layer)),
+);
+
 it.effect("keeps only the newest worker threads listed on an agent", () =>
   Effect.gen(function* () {
     const service = yield* AgentWorkspace.AgentWorkspace;
@@ -796,9 +857,5 @@ it.effect(
         scheduled: true,
       });
       expect(scheduledTurn).not.toContain("Interactive Chief-of-Staff Chat Mode:");
-    }).pipe(
-      Effect.provide(
-        AgentWorkspace.layer.pipe(Layer.provideMerge(SqlitePersistence.SqlitePersistenceMemory)),
-      ),
-    ),
+    }).pipe(Effect.provide(layer)),
 );

@@ -483,7 +483,7 @@ const make = Effect.gen(function* () {
           `Your own computer's browser cannot run ${request.operation}. Use the computer tool to look at the screen.`,
         );
       }
-      if (request.operation !== "status" && computers.humanInControl(request.agentId)) {
+      if (request.operation !== "status" && !computers.agentMayAct(request.agentId)) {
         return yield* hostError(
           "PreviewAutomationUnavailableError",
           "The owner has taken control of your computer in the live view. Wait until they hand it back.",

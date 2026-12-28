@@ -1,13 +1,19 @@
+import { taskPrompt, quietCandidate, taskHealth, lostStart } from "./DelegationHealth.ts";
 import type {
   OrchestratorMcpThreadPublishInput,
   OrchestratorMcpThreadPublishResult,
 } from "@t3tools/contracts";
 import { delegatedTaskIdentity } from "../orchestration-v2/IdAllocator.ts";
-import { isDirectorWorkerThread } from "@t3tools/contracts";
 import {
+  agentGoalTaskId,
   agentToolGroupSwitchedOffMessage,
+  type AutoPilotAccount,
   CommandId,
+  type DirectorJobKind,
   type RunId,
+  goalIdFromTaskId,
+  isDirectorWakeThread,
+  isDirectorWorkerThread,
   isProviderAvailable,
   MessageId,
   type ModelSelection,
@@ -18,6 +24,7 @@ import {
   type OrchestrationV2ThreadShell,
   type OrchestrationV2TurnItem,
   OrchestratorMcpFailure,
+  type OrgModelGuide,
   type OrchestratorMcpCapabilitiesInput,
   type OrchestratorMcpCapabilitiesResult,
   type OrchestratorMcpCreateThreadsInput,
@@ -56,6 +63,7 @@ import {
   type OrchestratorMcpThreadTimelineItem,
   type OrchestratorMcpThreadWaitInput,
   type OrchestratorMcpThreadWaitResult,
+  type ProviderInstanceConfig,
   type ProviderInteractionMode,
   type ProviderOptionDescriptor,
   type ProviderOptionSelection,
@@ -76,6 +84,8 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import * as AgentWorkspace from "../agents/AgentWorkspace.ts";
+import { isClaudeAccount, isClaudeOnlyLane } from "../director/ClaudeOnlyLanes.ts";
 import * as DelegatedWorkspace from "../orchestration-v2/DelegatedWorkspaceService.ts";
 import {
   buildExecutorStepPrompt,
@@ -92,6 +102,7 @@ import {
 } from "../orchestration-v2/SubagentProjection.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProviderRegistry from "../provider/Services/ProviderRegistry.ts";
+import { findDuplicateScheduledTask } from "../scheduledTasks/scheduledTaskDedup.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import {
   capabilityDeniedMessage,
@@ -101,6 +112,8 @@ import {
 } from "./McpInvocationContext.ts";
 import { expectCoordinatorReport } from "../project/CoordinatorReports.ts";
 import * as AgentThreadReach from "./agentThreadReach.ts";
+import * as ModelGuide from "../director/ModelGuide.ts";
+import { accountSettings } from "../routing/autoPilot.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as RoutingService from "../routing/RoutingService.ts";
 
@@ -289,33 +302,69 @@ function providerConstraints(
  */
 const SCHEDULED_TASK_DEFAULT_MODEL = "claude-sonnet-5-5";
 const SCHEDULED_TASK_DEFAULT_EFFORT = "medium";
+const SCHEDULED_TASK_DEFAULT_JOB_KIND: DirectorJobKind = "sweep";
 
-/**
- * The model a new scheduled task runs on when the caller names none: Claude Sonnet 5.5 at medium
- * effort, on the caller's Claude account when it has one (2026-11-12, Owner: "do it"). Copying
- * the caller used to put every recurring job on Fable or Opus. Falls back to the caller's model
- * only when no usable Claude instance offers Sonnet.
- */
-export function defaultScheduledTaskSelection(input: {
-  readonly parentSelection: ModelSelection;
+function isUsableScheduledProvider(
+  provider: ServerProvider | undefined,
+  capableInstanceIds: ReadonlySet<string>,
+  providerInstances?: Readonly<Record<string, ProviderInstanceConfig>> | undefined,
+): provider is ServerProvider {
+  if (provider === undefined) return false;
+  const instance = providerInstances?.[provider.instanceId];
+  if (instance?.removed === true || instance?.enabled === false) return false;
+  return providerConstraints(provider, capableInstanceIds.has(provider.instanceId)).length === 0;
+}
+
+function isAutoPilotScheduledProvider(
+  provider: ServerProvider,
+  providerInstances?: Readonly<Record<string, ProviderInstanceConfig>> | undefined,
+  autoPilotAccounts?: Readonly<Record<string, AutoPilotAccount>> | undefined,
+): boolean {
+  return accountSettings(
+    provider,
+    providerInstances?.[provider.instanceId],
+    autoPilotAccounts?.[provider.instanceId],
+  ).use;
+}
+
+function resolveGuideScheduledSelection(input: {
+  readonly modelGuide: OrgModelGuide | null | undefined;
+  readonly jobKind: DirectorJobKind | null | undefined;
   readonly providers: ReadonlyArray<ServerProvider>;
   readonly capableInstanceIds: ReadonlySet<string>;
-}): ModelSelection {
-  const usable = input.providers.filter(
-    (provider) =>
-      provider.driver === "claudeAgent" &&
-      providerConstraints(provider, input.capableInstanceIds.has(provider.instanceId)).length === 0,
-  );
-  const sonnetOf = (provider: ServerProvider) =>
-    provider.models.find((model) => model.slug === SCHEDULED_TASK_DEFAULT_MODEL);
-  const provider =
-    usable.find(
-      (candidate) =>
-        candidate.instanceId === input.parentSelection.instanceId &&
-        sonnetOf(candidate) !== undefined,
-    ) ?? usable.find((candidate) => sonnetOf(candidate) !== undefined);
-  const model = provider === undefined ? undefined : sonnetOf(provider);
-  if (provider === undefined || model === undefined) return input.parentSelection;
+  readonly providerInstances?: Readonly<Record<string, ProviderInstanceConfig>> | undefined;
+}): ModelSelection | null {
+  if (input.modelGuide == null || input.jobKind == null) return null;
+  const pick = ModelGuide.resolveItemModel({
+    guide: input.modelGuide,
+    jobKind: input.jobKind,
+    pinned: null,
+  });
+  if (pick === null) return null;
+  const candidates = [
+    ModelGuide.withGuideEffort(input.modelGuide, pick.selection),
+    ...(pick.fallback === null
+      ? []
+      : [ModelGuide.withGuideEffort(input.modelGuide, pick.fallback)]),
+  ];
+  for (const candidate of candidates) {
+    const provider = input.providers.find((entry) => entry.instanceId === candidate.instanceId);
+    if (!isUsableScheduledProvider(provider, input.capableInstanceIds, input.providerInstances)) {
+      continue;
+    }
+    if (
+      provider.models.length === 0 ||
+      provider.models.some((model) => model.slug === candidate.model)
+    ) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function claudeSonnetSelection(provider: ServerProvider): ModelSelection | null {
+  const model = provider.models.find((entry) => entry.slug === SCHEDULED_TASK_DEFAULT_MODEL);
+  if (model === undefined) return null;
   const effort: ProviderOptionSelection = { id: "effort", value: SCHEDULED_TASK_DEFAULT_EFFORT };
   const descriptors = model.capabilities?.optionDescriptors;
   // Only an advertised effort with a medium choice is set; without descriptors nothing is.
@@ -323,6 +372,99 @@ export function defaultScheduledTaskSelection(input: {
     invalidOptionSelections([effort], descriptors).length === 0
     ? { instanceId: provider.instanceId, model: model.slug, options: [effort] }
     : { instanceId: provider.instanceId, model: model.slug };
+}
+
+function fallbackProviderSelection(
+  provider: ServerProvider,
+  modelGuide?: OrgModelGuide | null | undefined,
+): ModelSelection | null {
+  const model =
+    provider.models.find((entry) => entry.isDefault === true && entry.isLegacy !== true) ??
+    provider.models.find((entry) => entry.isLegacy !== true) ??
+    provider.models[0];
+  if (model === undefined) return null;
+  return ModelGuide.withGuideEffort(modelGuide ?? null, {
+    instanceId: provider.instanceId,
+    model: model.slug,
+  });
+}
+
+/**
+ * The model a new scheduled task runs on when the caller names no `target`:
+ * 1. When an org Model Guide and `jobKind` are available, use the guide's usable pick (or fallback)
+ *    so fresh schedules align with the live Model Guide from creation.
+ * 2. Respect Auto-Pilot account enablement (`autoPilotAccounts`) and provider availability so
+ *    retired or disabled accounts (such as retired `claudeAgent`) are never selected by default.
+ * 3. When the caller is on an active Auto-Pilot-enabled `claudeAgent` account, downgrade Fable/Opus
+ *    to Claude Sonnet 5.5 at medium effort; when the caller is on another active provider, keep the
+ *    caller's selection rather than cross-provider pinning to `claudeAgent`.
+ * 4. When the caller's own provider is retired, disabled, or excluded from Auto-Pilot, fall back to
+ *    the Model Guide's default routine pick, another active `claudeAgent` account (for Claude
+ *    callers), or the first active Auto-Pilot-enabled provider.
+ */
+export function defaultScheduledTaskSelection(input: {
+  readonly parentSelection: ModelSelection;
+  readonly providers: ReadonlyArray<ServerProvider>;
+  readonly capableInstanceIds: ReadonlySet<string>;
+  readonly autoPilotAccounts?: Readonly<Record<string, AutoPilotAccount>> | undefined;
+  readonly providerInstances?: Readonly<Record<string, ProviderInstanceConfig>> | undefined;
+  readonly modelGuide?: OrgModelGuide | null | undefined;
+  readonly jobKind?: DirectorJobKind | null | undefined;
+}): ModelSelection {
+  const guideSelection = resolveGuideScheduledSelection({
+    modelGuide: input.modelGuide,
+    jobKind: input.jobKind,
+    providers: input.providers,
+    capableInstanceIds: input.capableInstanceIds,
+    providerInstances: input.providerInstances,
+  });
+  if (guideSelection !== null) return guideSelection;
+
+  const activeProviders = input.providers.filter(
+    (provider) =>
+      isUsableScheduledProvider(provider, input.capableInstanceIds, input.providerInstances) &&
+      isAutoPilotScheduledProvider(provider, input.providerInstances, input.autoPilotAccounts),
+  );
+  const parentProvider = input.providers.find(
+    (provider) => provider.instanceId === input.parentSelection.instanceId,
+  );
+  const activeParent = activeProviders.find(
+    (provider) => provider.instanceId === input.parentSelection.instanceId,
+  );
+
+  if (activeParent !== undefined) {
+    if (activeParent.driver === "claudeAgent") {
+      return claudeSonnetSelection(activeParent) ?? input.parentSelection;
+    }
+    return input.parentSelection;
+  }
+
+  // Caller's provider is retired, disabled, or excluded from Auto-Pilot.
+  if (input.modelGuide != null) {
+    const defaultGuideSelection = resolveGuideScheduledSelection({
+      modelGuide: input.modelGuide,
+      jobKind: SCHEDULED_TASK_DEFAULT_JOB_KIND,
+      providers: input.providers,
+      capableInstanceIds: input.capableInstanceIds,
+      providerInstances: input.providerInstances,
+    });
+    if (defaultGuideSelection !== null) return defaultGuideSelection;
+  }
+
+  if (parentProvider?.driver === "claudeAgent") {
+    for (const candidate of activeProviders) {
+      if (candidate.driver !== "claudeAgent") continue;
+      const sonnet = claudeSonnetSelection(candidate);
+      if (sonnet !== null) return sonnet;
+    }
+  }
+
+  for (const candidate of activeProviders) {
+    const fallback = fallbackProviderSelection(candidate, input.modelGuide);
+    if (fallback !== null) return fallback;
+  }
+
+  return input.parentSelection;
 }
 
 type CapabilityModel = OrchestratorMcpCapabilitiesResult["providers"][number]["models"][number];
@@ -700,12 +842,6 @@ function threadTitle(input: {
   return detail.length > 80 ? `${detail.slice(0, 77)}...` : detail;
 }
 
-function taskPrompt(input: OrchestratorMcpDelegateTaskInput): string {
-  return input.role === undefined || input.role === "general"
-    ? input.task
-    : `Act as the ${input.role} sub-agent for this task.\n\n${input.task}`;
-}
-
 function threadSettlement(
   thread: Pick<OrchestrationV2ThreadShell, "settledOverride" | "settledAt">,
 ): Pick<OrchestratorMcpThreadListItem, "settled" | "settledAt"> {
@@ -914,6 +1050,8 @@ const make = Effect.gen(function* () {
   const delegatedWorkspaces = yield* Effect.serviceOption(
     DelegatedWorkspace.DelegatedWorkspaceService,
   );
+  // Org Model Guide resolves default models and jobKinds for fresh scheduled runs when loaded.
+  const modelGuide = yield* Effect.serviceOption(ModelGuide.ModelGuide);
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const withSettings = Effect.provideService(ServerSettings.ServerSettingsService, serverSettings);
   const crossProjectReach = AgentThreadReach.crossProjectReach.pipe(withSettings);
@@ -926,6 +1064,8 @@ const make = Effect.gen(function* () {
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
   const providerAdapters = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
   const scheduledTasks = yield* ScheduledTaskService.ScheduledTaskService;
+  // Some standalone orchestration layers omit the workspace. Scheduling requires it.
+  const agents = yield* Effect.serviceOption(AgentWorkspace.AgentWorkspace);
 
   const notGranted = "This MCP credential does not grant orchestration capabilities.";
   /** For everything that leaves the calling thread; refused when the owner switched it off. */
@@ -1241,7 +1381,15 @@ const make = Effect.gen(function* () {
       const childControls = yield* threadManagement
         .getThreadRecords(
           task.childThreadId,
-          ["runs", "messages", "contextTransfers", "subagents", "providerThreads", "turnItems"],
+          [
+            "runs",
+            "messages",
+            "contextTransfers",
+            "subagents",
+            "providerThreads",
+            "turnItems",
+            "runtimeRequests",
+          ],
           { messageRoles: ["user"], turnItemTypes: ["subagent"] },
         )
         .pipe(Effect.mapError(threadManagementFailure));
@@ -1267,6 +1415,34 @@ const make = Effect.gen(function* () {
         turnItems: resultRecords.turnItems,
       };
       const workState = task.result !== null ? "result_available" : progress.state;
+      const current =
+        childControls.runs
+          .filter(ThreadManagementService.isActiveRun)
+          .toSorted((a, b) => b.ordinal - a.ordinal)[0] ?? childRun;
+      const now = DateTime.toEpochMillis(yield* DateTime.now);
+      const waiting =
+        childControls.runtimeRequests?.some(
+          (r) =>
+            r.status === "pending" && r.kind !== "dynamic_tool_call" && r.kind !== "auth_refresh",
+        ) ?? false;
+      const details =
+        current && (quietCandidate(current, now) || current.status === "failed")
+          ? yield* threadManagement
+              .getThreadRecords(
+                task.childThreadId,
+                ["turnItems", "runs", "runtimeRequests", "providerTurns", "subagents"],
+                { turnItemRunId: current.id },
+              )
+              .pipe(Effect.mapError(threadManagementFailure))
+          : undefined;
+      const activity =
+        workState === "result_available"
+          ? details && lostStart(task.id, details)
+            ? { phase: "lost_start" as const }
+            : undefined
+          : taskHealth(current, waiting, workState === "waiting_for_children", now, [
+              ...(details?.turnItems ?? []),
+            ]);
       const status =
         task.result !== null
           ? taskStatusForRun(
@@ -1279,9 +1455,11 @@ const make = Effect.gen(function* () {
             )
           : workState === "result_available"
             ? taskStatusForRun(progress.resultRun ?? childRun)
-            : taskStatusForRun(childRun) === "queued"
-              ? "queued"
-              : "running";
+            : activity?.phase === "waiting"
+              ? "waiting"
+              : activity?.phase === "held" || activity?.phase === "queued"
+                ? "queued"
+                : "running";
       const derivedResult =
         task.result !== null
           ? task.result
@@ -1310,6 +1488,7 @@ const make = Effect.gen(function* () {
         childRunId: childRun?.id ?? null,
         childNodeId: task.id,
         status,
+        ...(activity ? { activity } : {}),
         workState,
         hasPendingChildRuns: hasPendingChildRuns(childProjection, childRun),
         providerInstanceId: task.providerInstanceId,
@@ -1371,28 +1550,113 @@ const make = Effect.gen(function* () {
       }
     }).pipe(Effect.timeoutOption(Duration.millis(timeoutMs)));
 
-  // Load a single scheduled task and enforce that it belongs to the calling
-  // thread's project, so agents can only read/mutate tasks in their own scope.
-  const loadScopedScheduledTask = (
-    projectId: ScheduledTask["projectId"],
-    scheduledTaskId: ScheduledTask["id"],
-  ): Effect.Effect<ScheduledTask, OrchestratorMcpFailure> =>
+  const privateDenied = () =>
+    failure("capability_denied", "Private schedules must stay bound to their local owner.");
+
+  const scheduleAccess = (scope: McpInvocationScope, projectId: ProjectId) =>
     Effect.gen(function* () {
+      const unreadable = () =>
+        failure("orchestration_error", "Could not verify schedule ownership.");
+      if (Option.isNone(agents)) return yield* unreadable();
+      const caller = yield* agents.value
+        .threadAgent(scope.threadId)
+        .pipe(Effect.mapError(unreadable));
+      const all = yield* agents.value.list.pipe(Effect.mapError(unreadable));
+      // Include secondary threads and paused goals. An id can restrict access, but only
+      // the credential's actual workspace owner can grant it.
+      const privateThreads = new Map<string, string>();
+      const goalOwners = new Map<ScheduledTask["id"], string>();
+      for (const agent of all) {
+        const id = agent.profile.id;
+        if (isClaudeOnlyLane(id)) {
+          for (const thread of [agent.primaryThreadId, ...(agent.threadIds ?? [])])
+            if (thread) privateThreads.set(thread, id);
+        }
+        for (const goal of agent.goals ?? []) {
+          for (const taskId of [agentGoalTaskId(goal.id), goal.scheduledTaskId]) {
+            if (!taskId) continue;
+            const previous = goalOwners.get(taskId);
+            if (previous !== undefined && previous !== id) return yield* unreadable();
+            goalOwners.set(taskId, id);
+          }
+        }
+      }
+      const privateThreadOwner = (threadId: ThreadId | null) => {
+        if (threadId === null) return null;
+        const lane = threadId.startsWith("agent:") ? threadId.slice("agent:".length) : null;
+        return isClaudeOnlyLane(lane) ? lane : (privateThreads.get(threadId) ?? null);
+      };
+      const privateOwner = caller && isClaudeOnlyLane(caller.agentId) ? caller.agentId : null;
+      if (
+        privateThreadOwner(scope.threadId) !== privateOwner ||
+        (privateOwner &&
+          (caller?.archived ||
+            !isClaudeAccount(scope.providerInstanceId) ||
+            (isDirectorWorkerThread(scope.threadId) && !isDirectorWakeThread(scope.threadId))))
+      )
+        return yield* privateDenied();
+
       const { tasks } = yield* scheduledTasks
         .list()
         .pipe(
-          Effect.mapError((error) =>
-            failure("orchestration_error", `Could not load scheduled task: ${error.message}`),
-          ),
+          Effect.mapError(() => failure("orchestration_error", "Could not load scheduled tasks.")),
         );
-      const task = tasks.find((candidate) => candidate.id === scheduledTaskId);
-      if (task === undefined || task.projectId !== projectId) {
-        return yield* failure(
-          "task_not_found",
-          `Scheduled task ${scheduledTaskId} was not found in the calling project.`,
-        );
-      }
-      return task;
+      const managedPrivate = yield* scheduledTasks.privateResponsibilities.pipe(
+        Effect.mapError(unreadable),
+      );
+      const canAccess = (task: ScheduledTask) => {
+        if (managedPrivate.has(task.id) && !privateOwner) return false;
+        if (task.projectId !== projectId) return false;
+        const goalId = goalIdFromTaskId(task.id);
+        const goalOwner = goalOwners.get(task.id);
+        if (goalId !== null && goalOwner === undefined) return false;
+        return [
+          privateThreadOwner(task.threadId),
+          privateThreadOwner(task.runThreadId ?? null),
+          goalOwner,
+          goalId,
+        ].every((id) => !isClaudeOnlyLane(id) || id === privateOwner);
+      };
+      const load = (id: ScheduledTask["id"]) => {
+        const task = tasks.find((candidate) => candidate.id === id);
+        return task && canAccess(task)
+          ? Effect.succeed(task)
+          : Effect.fail(
+              failure(
+                "task_not_found",
+                `Scheduled task ${id} was not found in the calling project.`,
+              ),
+            );
+      };
+      const save = (input: ScheduledTaskUpsertInput) =>
+        Effect.gen(function* () {
+          // A create can update a row through command replay or schedule deduplication.
+          const id = input.id ?? (input.commandId && `scheduled-task:${input.commandId}`);
+          const existing =
+            (id ? tasks.find((task) => task.id === id) : undefined) ??
+            (input.id === undefined ? findDuplicateScheduledTask(tasks, input) : null);
+          if (existing && !canAccess(existing)) return yield* privateDenied();
+          // Goal wakes use the goal's agent even if the caller changes the binding.
+          const goalOwner = existing && goalOwners.get(existing.id);
+          if (
+            privateOwner &&
+            (!input.threadId ||
+              privateThreads.get(input.threadId) !== privateOwner ||
+              !isClaudeAccount(input.modelSelection.instanceId) ||
+              (goalOwner && goalOwner !== privateOwner))
+          )
+            return yield* privateDenied();
+          const { task } = yield* scheduledTasks
+            .upsert(input)
+            .pipe(
+              Effect.mapError((error) =>
+                failure("orchestration_error", `Could not save scheduled task: ${error.message}`),
+              ),
+            );
+          if (!canAccess(task)) return yield* privateDenied();
+          return scheduledTaskSummary(task);
+        });
+      return { tasks, privateOwner, canAccess, load, save };
     });
 
   return OrchestratorMcpService.of({
@@ -1407,21 +1671,40 @@ const make = Effect.gen(function* () {
         const bindToCurrentThread = input.bindToCurrentThread ?? false;
         yield* requireWorktreeRuns(scope, bindToCurrentThread);
         const parent = yield* loadProjection(scope.threadId);
+        const access = yield* scheduleAccess(scope, parent.thread.projectId);
+        if (access.privateOwner && !bindToCurrentThread) return yield* privateDenied();
         const providers = yield* loadProviders;
+        const settings = yield* serverSettings.getSettings.pipe(Effect.orElseSucceed(() => null));
+        const guide = Option.isNone(modelGuide) ? null : yield* modelGuide.value.current;
+        // Fresh-thread schedules omitting both target and jobKind bind the default routine
+        // jobKind when an org Model Guide is loaded so ScheduledTaskService resolves live on
+        // each run instead of freezing a provider pin.
+        const resolvedJobKind =
+          input.jobKind !== undefined
+            ? input.jobKind
+            : input.target === undefined && !bindToCurrentThread && guide !== null
+              ? SCHEDULED_TASK_DEFAULT_JOB_KIND
+              : undefined;
         const modelSelection =
-          input.target === undefined
-            ? defaultScheduledTaskSelection({
-                parentSelection: parent.thread.modelSelection,
-                providers,
-                capableInstanceIds: yield* loadOrchestrationCapableInstanceIds(),
-              })
-            : (yield* resolveTarget({ parent, target: input.target, providers })).modelSelection;
+          access.privateOwner && input.target === undefined
+            ? parent.thread.modelSelection
+            : input.target === undefined
+              ? defaultScheduledTaskSelection({
+                  parentSelection: parent.thread.modelSelection,
+                  providers,
+                  capableInstanceIds: yield* loadOrchestrationCapableInstanceIds(),
+                  autoPilotAccounts: settings?.autoPilotAccounts,
+                  providerInstances: settings?.providerInstances,
+                  modelGuide: guide,
+                  jobKind: resolvedJobKind ?? null,
+                })
+              : (yield* resolveTarget({ parent, target: input.target, providers })).modelSelection;
         const derivedTitle = input.prompt.split("\n")[0]?.trim() ?? "";
         const title =
           input.title ?? (derivedTitle.length > 0 ? derivedTitle.slice(0, 80) : "Scheduled task");
         const upsertInput: ScheduledTaskUpsertInput = {
           ...(input.precheck === undefined ? {} : { precheck: input.precheck }),
-          ...(input.jobKind === undefined ? {} : { jobKind: input.jobKind }),
+          ...(resolvedJobKind === undefined ? {} : { jobKind: resolvedJobKind }),
           title,
           prompt: input.prompt,
           enabled: input.enabled ?? true,
@@ -1446,42 +1729,22 @@ const make = Effect.gen(function* () {
                 }),
               }),
         };
-        const { task } = yield* scheduledTasks
-          .upsert(upsertInput)
-          .pipe(
-            Effect.mapError((error) =>
-              failure("orchestration_error", `Could not schedule task: ${error.message}`),
-            ),
-          );
-        return scheduledTaskSummary(task);
+        return yield* access.save(upsertInput);
       }),
     listScheduledTasks: (scope) =>
       Effect.gen(function* () {
         yield* requireCapability(scope);
         const parent = yield* loadProjection(scope.threadId);
-        const { tasks } = yield* scheduledTasks
-          .list()
-          .pipe(
-            Effect.mapError((error) =>
-              failure("orchestration_error", `Could not list scheduled tasks: ${error.message}`),
-            ),
-          );
-        // Only expose tasks belonging to the calling thread's project.
-        return {
-          tasks: tasks
-            .filter((task) => task.projectId === parent.thread.projectId)
-            .map(scheduledTaskSummary),
-        };
+        const access = yield* scheduleAccess(scope, parent.thread.projectId);
+        return { tasks: access.tasks.filter(access.canAccess).map(scheduledTaskSummary) };
       }),
     updateScheduledTask: (scope, input) =>
       Effect.gen(function* () {
         yield* requireCapability(scope);
         yield* requireWorktreeRuns(scope, input.bindToCurrentThread ?? true);
         const parent = yield* loadProjection(scope.threadId);
-        const existing = yield* loadScopedScheduledTask(
-          parent.thread.projectId,
-          input.scheduledTaskId,
-        );
+        const access = yield* scheduleAccess(scope, parent.thread.projectId);
+        const existing = yield* access.load(input.scheduledTaskId);
         const threadId =
           input.bindToCurrentThread === undefined
             ? existing.threadId
@@ -1527,23 +1790,14 @@ const make = Effect.gen(function* () {
           createdBy: existing.createdBy,
           creationSource: existing.creationSource,
         };
-        const { task } = yield* scheduledTasks
-          .upsert(upsertInput)
-          .pipe(
-            Effect.mapError((error) =>
-              failure("orchestration_error", `Could not update scheduled task: ${error.message}`),
-            ),
-          );
-        return scheduledTaskSummary(task);
+        return yield* access.save(upsertInput);
       }),
     deleteScheduledTask: (scope, input) =>
       Effect.gen(function* () {
         yield* requireCapability(scope);
         const parent = yield* loadProjection(scope.threadId);
-        const existing = yield* loadScopedScheduledTask(
-          parent.thread.projectId,
-          input.scheduledTaskId,
-        );
+        const access = yield* scheduleAccess(scope, parent.thread.projectId);
+        const existing = yield* access.load(input.scheduledTaskId);
         yield* scheduledTasks
           .delete({ id: existing.id })
           .pipe(
@@ -1630,6 +1884,50 @@ const make = Effect.gen(function* () {
             "Delegated tasks require an active run owned by this MCP provider session.",
           );
         }
+        let recoveryId: CommandId | undefined;
+        if (input.recoverTaskId !== undefined) {
+          const original = parent.subagents.find(
+            (t) =>
+              t.id === input.recoverTaskId &&
+              t.origin === "app_owned" &&
+              t.threadId === scope.threadId,
+          );
+          if (
+            !original?.childThreadId ||
+            original.prompt !== taskPrompt(input) ||
+            input.workspaceStrategy ||
+            input.runtimeMode ||
+            input.interactionMode
+          )
+            return yield* failure(
+              "invalid_request",
+              "Recovery requires the original task and role without workspace or permission overrides.",
+            );
+          const records = yield* threadManagement
+            .getThreadRecords(original.childThreadId, [
+              "runs",
+              "runtimeRequests",
+              "providerTurns",
+              "subagents",
+              "turnItems",
+            ])
+            .pipe(Effect.mapError(threadManagementFailure));
+          if (
+            !lostStart(original.id, records) ||
+            records.thread.worktreePath !== parent.thread.worktreePath ||
+            records.thread.branch !== parent.thread.branch
+          )
+            return yield* failure(
+              "invalid_request",
+              "Only a confirmed lost start in the same workspace can be reassigned.",
+            );
+          input = {
+            ...input,
+            runtimeMode: records.thread.runtimeMode,
+            interactionMode: records.thread.interactionMode,
+          };
+          recoveryId = CommandId.make("command:recover-lost-start:" + stablePart(original.id));
+        }
         const providers = yield* loadProviders;
         const target = yield* resolveTarget({
           parent,
@@ -1642,11 +1940,13 @@ const make = Effect.gen(function* () {
           input.interactionMode,
         );
         const key = yield* requestKey(input.clientRequestId);
-        const commandId = stableCommandId({
-          scope,
-          requestKey: key,
-          operation: "delegate-task",
-        });
+        const commandId =
+          recoveryId ??
+          stableCommandId({
+            scope,
+            requestKey: key,
+            operation: "delegate-task",
+          });
         // A task that names no provider, driver or model is routed like a new thread: searching and
         // reading often suit a cheaper model. A named one is the agent's choice and is kept. The
         // parent's model is the ceiling, and Fable is never inherited (Opus at most).

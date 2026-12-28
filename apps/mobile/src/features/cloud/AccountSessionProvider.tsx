@@ -1,3 +1,4 @@
+import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import {
   accountEndpoints,
   buildAccountAuthorizeUrl,
@@ -7,23 +8,32 @@ import {
   type AccountTokens,
 } from "@t3tools/shared/accountAuth";
 import * as Linking from "expo-linking";
-import * as SecureStore from "expo-secure-store";
+import { AppState } from "react-native";
+import {
+  deleteChunkedSecureItem,
+  getChunkedSecureItem,
+  setChunkedSecureItem,
+} from "../../persistence/chunked-secure-store";
 import * as WebBrowser from "expo-web-browser";
 import {
   createContext,
   type ReactNode,
   useContext,
+  useEffect,
   useMemo,
   useState,
   useSyncExternalStore,
 } from "react";
 
+import { appAtomRegistry } from "../../state/atom-registry";
 import { createAccountAuthRequest } from "./accountPkce";
 import {
   AccountSignInError,
   createAccountSessionController,
+  type AccountTokenOptions,
   type AccountTokenStorage,
 } from "./accountSessionController";
+import { leaveCloudRings } from "./cloud-drafts";
 
 const ACCOUNT_TOKENS_KEY = "t3code.cloud.account-tokens";
 const ACCOUNT_CALLBACK_PATH = "account-callback";
@@ -38,7 +48,7 @@ export interface AccountSession {
   readonly isSignedIn: boolean;
   readonly identity: AccountIdentity | null;
   /** The Keycloak access token the relay accepts, refreshed when needed. Null when signed out. */
-  readonly getToken: () => Promise<string | null>;
+  readonly getToken: (options?: AccountTokenOptions) => Promise<string | null>;
   /** Opens the hosted sign-in form. */
   readonly signIn: () => Promise<AccountSignInResult>;
   /** Opens the hosted registration form. */
@@ -68,7 +78,7 @@ export function useAccountSession(): AccountSession {
 
 const secureStorage: AccountTokenStorage = {
   read: async () => {
-    const raw = await SecureStore.getItemAsync(ACCOUNT_TOKENS_KEY);
+    const raw = await getChunkedSecureItem(ACCOUNT_TOKENS_KEY);
     if (!raw) return null;
     try {
       const value = JSON.parse(raw) as Partial<AccountTokens>;
@@ -84,8 +94,8 @@ const secureStorage: AccountTokenStorage = {
       return null;
     }
   },
-  write: (tokens) => SecureStore.setItemAsync(ACCOUNT_TOKENS_KEY, JSON.stringify(tokens)),
-  clear: () => SecureStore.deleteItemAsync(ACCOUNT_TOKENS_KEY),
+  write: (tokens) => setChunkedSecureItem(ACCOUNT_TOKENS_KEY, JSON.stringify(tokens)),
+  clear: () => deleteChunkedSecureItem(ACCOUNT_TOKENS_KEY),
 };
 
 export function AccountSessionProvider(props: {
@@ -101,6 +111,17 @@ export function AccountSessionProvider(props: {
     }),
   );
   const snapshot = useSyncExternalStore(controller.subscribe, controller.getSnapshot);
+
+  // If the app launched before first unlock and the initial keychain read failed,
+  // re-read stored tokens once the app becomes active instead of leaving the user logged out.
+  useEffect(() => {
+    const subscription = AppState.addEventListener("change", (state) => {
+      if (state === "active") {
+        void controller.retryLoadIfNeeded();
+      }
+    });
+    return () => subscription.remove();
+  }, [controller]);
 
   const session = useMemo<AccountSession>(() => {
     const authenticate = async (mode: "sign_in" | "sign_up"): Promise<AccountSignInResult> => {
@@ -147,7 +168,18 @@ export function AccountSessionProvider(props: {
       getToken: controller.getToken,
       signIn: () => authenticate("sign_in"),
       signUp: () => authenticate("sign_up"),
-      signOut: controller.signOut,
+      signOut: async () => {
+        // Signed out, the account's servers refuse this phone, and could go on ringing it.
+        const left = await runAtomCommand(appAtomRegistry, leaveCloudRings, undefined, {
+          reportFailure: false,
+          reportDefect: false,
+        });
+        try {
+          await controller.signOut();
+        } finally {
+          if (left._tag === "Success") left.value();
+        }
+      },
       openAccount: async () => {
         await WebBrowser.openBrowserAsync(accountEndpoints(issuer).account);
       },

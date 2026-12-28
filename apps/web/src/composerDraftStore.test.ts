@@ -1,3 +1,4 @@
+import { buildMessageContext } from "./lib/composerContextRecords";
 import {
   scopedProjectKey,
   scopedThreadKey,
@@ -3208,6 +3209,28 @@ describe("composerDraftStore inline context references", () => {
 
   beforeEach(() => {
     resetComposerDraftStore();
+  });
+
+  it("edits a joint review without moving links, changing evidence or restoring removed notes", () => {
+    const store = useComposerDraftStore.getState();
+    store.addReviewComment(threadRef, reviewComment);
+    store.addPreviewAnnotation(threadRef, annotation);
+    store.setPrompt(
+      threadRef,
+      `Compare ${annotationLink} with ${reviewLink}. See ${annotationLink}.`,
+    );
+    store.editReviewNote(threadRef, "preview", annotation.id, "Align");
+    store.editReviewNote(threadRef, "code", reviewComment.id, "Check this");
+    const draft = draftFor(threadId, TEST_ENVIRONMENT_ID)!;
+    const updated = annotationLink.replace("Bigger", "Align");
+    expect(draft.prompt).toBe(`Compare ${updated} with ${reviewLink}. See ${updated}.`);
+    expect(buildMessageContext(draft)?.records).toMatchObject([
+      { kind: "review-comment", text: "Check this", diff: reviewComment.diff },
+      { kind: "preview-annotation", comment: "Align", pageUrl: annotation.pageUrl },
+    ]);
+    store.removeReviewComment(threadRef, reviewComment.id);
+    store.editReviewNote(threadRef, "code", reviewComment.id, "Late edit");
+    expect(draftFor(threadId, TEST_ENVIRONMENT_ID)?.reviewComments).toEqual([]);
   });
 
   it("appends a link when a review comment is added and strips it on removal", () => {

@@ -6,6 +6,7 @@ import {
   buildBrowseGroups,
   buildCommandPaletteProjectMetadata,
   buildProjectActionItems,
+  buildRootGroups,
   buildThreadActionItems,
   buildLinkedThreadActionItems,
   enumerateCommandPaletteItems,
@@ -613,6 +614,7 @@ describe("buildThreadActionItems", () => {
       projectTitleById: new Map([[PROJECT_ID, "CodeWrench"]]),
       sortOrder: "updated_at",
       icon: null,
+      getAgentName: () => "Preview Reviewer",
       getContentMatch: () => ({
         source: "assistant",
         snippet: "The relay reconnect is now bounded.",
@@ -621,7 +623,14 @@ describe("buildThreadActionItems", () => {
       runThread: async (_thread) => undefined,
     });
 
-    expect(item?.searchTerms).toContain("The relay reconnect is now bounded.");
+    expect(item?.searchTerms).toEqual(
+      expect.arrayContaining([
+        "CodeWrench",
+        "feat/search",
+        "Preview Reviewer",
+        "The relay reconnect is now bounded.",
+      ]),
+    );
     expect(item?.threadContentMatch).toEqual({
       source: "assistant",
       snippet: "The relay reconnect is now bounded.",
@@ -913,5 +922,46 @@ describe("filterCommandPaletteGroups", () => {
       "thread:thread-cross",
       "thread:thread-id-only",
     ]);
+  });
+});
+
+describe("waiting sessions and open tabs", () => {
+  const item = (value: string, title: string): CommandPaletteActionItem => ({
+    kind: "action",
+    value,
+    searchTerms: [title],
+    title,
+    icon: null,
+    run: async () => {},
+  });
+  const checkout = item("thread:checkout", "Choose the Checkout Layout");
+  const images = item("thread:images", "Update the Image Library");
+  const groups = buildRootGroups({
+    waitingThreadItems: [checkout],
+    openTabItems: [item("open-tab:diff", "Diff")],
+    actionItems: [item("action:new-thread", "New thread")],
+    recentThreadItems: [checkout, images],
+  });
+
+  it("puts them first and lists a waiting session once", () => {
+    expect(groups.map(({ value, items }) => [value, items.map((entry) => entry.value)])).toEqual([
+      ["waiting-threads", ["thread:checkout"]],
+      ["open-tabs", ["open-tab:diff"]],
+      ["actions", ["action:new-thread"]],
+      ["recent-threads", ["thread:images"]],
+    ]);
+  });
+
+  it("finds tabs by name and leaves sessions to the thread search", () => {
+    const search = (query: string) =>
+      filterCommandPaletteGroups({
+        activeGroups: groups,
+        query,
+        isInSubmenu: false,
+        projectSearchItems: [],
+        threadSearchItems: [checkout, images],
+      }).map(({ value, items }) => [value, items.length]);
+    expect(search("diff")).toEqual([["open-tabs", 1]]);
+    expect(search("checkout")).toEqual([["threads-search", 1]]);
   });
 });

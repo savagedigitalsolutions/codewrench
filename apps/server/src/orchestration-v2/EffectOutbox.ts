@@ -237,6 +237,12 @@ export class EffectOutboxV2 extends Context.Service<EffectOutboxV2, EffectOutbox
   "t3/orchestration-v2/EffectOutbox/EffectOutboxV2",
 ) {}
 
+// The daemon supplies its actual worker count to both the claim and deadline queries.
+export class DispatchConcurrency extends Context.Reference<number>(
+  "t3/orchestration-v2/EffectOutbox/DispatchConcurrency",
+  { defaultValue: () => 4 },
+) {}
+
 type EffectRow = {
   readonly effect_id: string;
   readonly command_id: string;
@@ -292,16 +298,48 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         available,
         Array.from({ length: Math.min(64, Math.max(0, Math.floor(count))) }, () => undefined),
       ).pipe(Effect.asVoid);
+    // With mostly completed history, ANALYZE can make SQLite scan every row
+    // even for a status equality on the claim index. A closed range on the
+    // same value bounds the lookup to live rows. Lead ORDER BY with this
+    // constant status so the index still provides availability order.
+    const runningStarts = sql`
+      SELECT COUNT(*) FROM orchestration_v2_effect_outbox INDEXED BY orchestration_v2_effect_outbox_claim_idx
+      WHERE status BETWEEN 'running' AND 'running' AND effect_type = 'provider-turn.start'
+    `;
     // Title generation is correlated metadata work, so it has its own
     // per-thread lane and cannot delay provider lifecycle effects.
-    const claimableCandidatePredicate = (availableBefore?: string) =>
+    // A child burst leaves room for ordinary starts. Pools of three or more
+    // also reserve one worker for controls and cleanup. Count only outstanding
+    // start acknowledgements. A later same-thread effect cannot pass a held start.
+    const claimableCandidatePredicate = (concurrency: number, availableBefore?: string) =>
       sql`
         ${
           availableBefore === undefined
             ? sql`1 = 1`
             : sql`candidate.available_at <= ${availableBefore}`
         }
-        AND candidate.status = 'pending'
+        AND candidate.status BETWEEN 'pending' AND 'pending'
+        AND (
+          candidate.effect_type != 'provider-turn.start'
+          OR (
+            (${runningStarts}) < ${concurrency > 2 ? concurrency - 1 : concurrency}
+            AND (
+              candidate.thread_id NOT GLOB 'thread:delegated-task:*'
+              OR (${runningStarts} AND thread_id GLOB 'thread:delegated-task:*')
+                < ${Math.max(1, concurrency - 2)}
+            )
+          )
+        )
+        AND (
+          candidate.effect_type IN ('thread-title.generate', 'provider-turn.start')
+          OR NOT EXISTS (
+            SELECT 1 FROM orchestration_v2_effect_outbox AS earlier INDEXED BY orchestration_v2_effect_outbox_thread_status_idx
+            WHERE earlier.thread_id = candidate.thread_id AND earlier.status = 'pending'
+              AND earlier.effect_type = 'provider-turn.start'
+              AND (earlier.available_at, earlier.created_at, earlier.effect_id)
+                < (candidate.available_at, candidate.created_at, candidate.effect_id)
+          )
+        )
         AND NOT EXISTS (
           SELECT 1
           FROM orchestration_v2_effect_outbox AS active
@@ -500,6 +538,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           // Empty safety claims are expected while the daemon is idle. Tracing
           // this query records the full SQL text on every poll and can dominate
           // the local trace without adding actionable information.
+          const concurrency = yield* DispatchConcurrency;
           const claimStatement = sql<EffectRow>`
             UPDATE orchestration_v2_effect_outbox
             SET
@@ -512,9 +551,9 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             WHERE effect_id = (
               SELECT candidate.effect_id
               FROM orchestration_v2_effect_outbox AS candidate
-              WHERE ${claimableCandidatePredicate(nowIso)}
+              WHERE ${claimableCandidatePredicate(concurrency, nowIso)}
                 AND ${excludeRestartContinuations ? sql`candidate.effect_type != 'provider-runtime.continue'` : sql`1 = 1`}
-              ORDER BY candidate.available_at ASC, candidate.created_at ASC, candidate.effect_id ASC
+              ORDER BY candidate.status, candidate.available_at, candidate.created_at, candidate.effect_id
               LIMIT 1
             )
             RETURNING *
@@ -526,10 +565,13 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           return Option.some(yield* rowToEffect(row));
         }).pipe(Effect.mapError((cause) => new EffectOutboxError({ operation: "claim", cause }))),
       nextClaimableAt: Effect.gen(function* () {
+        const concurrency = yield* DispatchConcurrency;
         const rows = yield* sql<{ readonly available_at: string | null }>`
-          SELECT MIN(candidate.available_at) AS available_at
+          SELECT candidate.available_at
           FROM orchestration_v2_effect_outbox AS candidate
-          WHERE ${claimableCandidatePredicate()}
+          WHERE ${claimableCandidatePredicate(concurrency)}
+          ORDER BY candidate.status, candidate.available_at
+          LIMIT 1
         `.pipe(Effect.withTracerEnabled(false));
         const availableAt = rows[0]?.available_at;
         if (availableAt === undefined || availableAt === null) return Option.none();

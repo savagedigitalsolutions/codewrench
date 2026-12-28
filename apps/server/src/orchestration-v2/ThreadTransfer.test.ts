@@ -389,7 +389,7 @@ describe("ThreadTransfer", () => {
           yield* sendMessage(threadId, "please list the files", { wait: true });
 
           // A pushed branch: a bare remote that the checkout tracks.
-          const remote = yield* fs.makeTempDirectory({ prefix: "t3-transfer-remote-" });
+          const remote = yield* fs.makeTempDirectoryScoped({ prefix: "t3-transfer-remote-" });
           yield* git(remote, "init", "--bare");
           yield* git(workspace, "remote", "add", "origin", remote);
           // Off the default branch, and past any global push hook on the machine running the tests.

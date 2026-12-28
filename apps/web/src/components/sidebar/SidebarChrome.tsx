@@ -1,6 +1,6 @@
 import { ArrowLeftIcon, ChartNoAxesColumnIcon, SettingsIcon } from "lucide-react";
 import type { ReactNode } from "react";
-import { lazy, memo, Suspense, useCallback } from "react";
+import { memo, useCallback } from "react";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 
 import { useEnvironmentIdentificationMode } from "../../hooks/useSettings";
@@ -24,17 +24,13 @@ import {
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { readPullRequestListPreferences } from "../pullRequest/pullRequestListPreferences";
 import { isSidebarUtilityPage, useNavigateToMainApp } from "./mainAppLocation";
+import { AccountSidebarEntry } from "../account/AccountSidebarControls";
 import { SidebarThreadUndoNotice } from "./SidebarThreadUndoNotice";
 import { SidebarProviderUpdatePill } from "./SidebarProviderUpdatePill";
 import { SidebarUpdateArchitectureWarning, SidebarUpdatePill } from "./SidebarUpdatePill";
 import { SidebarBuildBehindNotice } from "./SidebarBuildBehindNotice";
 import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
-
-const AccountSidebarEntry = lazy(() =>
-  import("../account/AccountSidebarControls").then((module) => ({
-    default: module.AccountSidebarEntry,
-  })),
-);
+import { showRoutedPage } from "../workbench/workspaceNavigation";
 
 export const SidebarChromeHeader = memo(function SidebarChromeHeader({
   isElectron,
@@ -121,6 +117,7 @@ export const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
   }, [isMobile, setOpenMobile]);
   const handlePullRequestsClick = useCallback(() => {
     closeMobileSidebar();
+    showRoutedPage();
     void navigate({
       to: "/pull-requests",
       search: readPullRequestListPreferences(),
@@ -189,9 +186,7 @@ export const SidebarChromeFooter = memo(function SidebarChromeFooter() {
         <div className="min-w-0 flex-1">
           <SidebarUtilityMenu />
         </div>
-        <Suspense fallback={null}>
-          <AccountSidebarEntry />
-        </Suspense>
+        <AccountSidebarEntry />
       </div>
     </SidebarFooter>
   );

@@ -61,6 +61,10 @@ export function createNativeDictation(options: NativeDictationOptions) {
   // New helpers identify request segments; older helpers use audio ranges and pause boundaries.
   const transcript = createTranscriptAccumulator();
   const segments = createSegmentAccumulator();
+  // The helper samples the microphone every 100 ms. Apple can restart a
+  // hypothesis after a breath, before its two-second auto-stop signal.
+  let heardSpeech = false;
+  let quietSamples = 0;
   let segmented = false;
   let text = "";
   let finished: string | null = null;
@@ -86,7 +90,16 @@ export function createNativeDictation(options: NativeDictationOptions) {
   const handle = (event: NativeSpeechEvent) => {
     switch (event.type) {
       case "level":
-        if (phase === "listening") options.emit(event);
+        if (phase !== "listening") return;
+        if (event.rms >= 0.02) {
+          heardSpeech = true;
+          quietSamples = 0;
+        } else if (heardSpeech && ++quietSamples === 6 && text) {
+          // Freeze what is visible, but never stop a recording on a short pause.
+          segments.pause();
+          transcript.pause();
+        }
+        options.emit(event);
         return;
       case "ready":
         if (phase === "starting") {
@@ -200,6 +213,8 @@ export function createNativeDictation(options: NativeDictationOptions) {
     phase = "starting";
     transcript.reset();
     segments.reset();
+    heardSpeech = false;
+    quietSamples = 0;
     segmented = false;
     text = "";
     finished = null;
@@ -292,6 +307,8 @@ export function createNativeDictation(options: NativeDictationOptions) {
     failure = null;
     transcript.reset();
     segments.reset();
+    heardSpeech = false;
+    quietSamples = 0;
     segmented = false;
     text = "";
     finished = null;

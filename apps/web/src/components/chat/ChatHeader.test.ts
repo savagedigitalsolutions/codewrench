@@ -1,5 +1,24 @@
 import { describe, expect, it } from "vite-plus/test";
-import { resolveRenameCommit } from "./ChatHeader";
+import { resolveSessionStatus } from "@t3tools/client-runtime/state/session-status";
+import { headerStatusLabel, resolveRenameCommit } from "./ChatHeader";
+
+describe("headerStatusLabel", () => {
+  const start = "2026-11-05T08:00:00Z";
+  const at = (minutes: number) =>
+    resolveSessionStatus({
+      connectionConfirmed: true,
+      runtime: { status: "running", updatedAt: start },
+      nowMs: Date.parse(start) + minutes * 60_000,
+    });
+
+  it("leaves the quiet time to the timeline", () => {
+    expect(headerStatusLabel(at(48))).toBe("No recent activity");
+  });
+
+  it("keeps the working label while the run is active", () => {
+    expect(headerStatusLabel(at(1))).toBe("Working");
+  });
+});
 
 describe("resolveRenameCommit", () => {
   it("commits a trimmed changed title", () => {

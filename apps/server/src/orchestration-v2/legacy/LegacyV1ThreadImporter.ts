@@ -440,6 +440,11 @@ const make = Effect.gen(function* () {
       );
     });
 
+  // Startup already scans all pending imports. Only shell reconciliation can
+  // add one, so an empty scan lets native threads bypass the database entirely.
+  let shellRevision = 0;
+  let emptyScanRevision: number | undefined;
+
   const reconcileShellsBase = Effect.gen(function* () {
     const now = DateTime.formatIso(yield* DateTime.now);
     const repairRows = yield* sql<LegacyRepairRow>`
@@ -628,6 +633,9 @@ const make = Effect.gen(function* () {
             { discard: true },
           );
           yield* eventSink.write({ events });
+          // Invalidate inside the transaction, before the new row becomes visible.
+          // A scan started before this write cannot revalidate an old result.
+          shellRevision++;
           yield* sql`
             INSERT INTO orchestration_v2_legacy_imports (
               thread_id,
@@ -761,26 +769,30 @@ const make = Effect.gen(function* () {
     );
 
   const ensureTranscript = (threadId: ThreadId) =>
-    confirmedTranscriptThreadIds.has(threadId)
-      ? Effect.succeed({ importedThreadCount: 0, importedMessageCount: 0 })
-      : ensureTranscriptBase(threadId).pipe(
-          Effect.mapError(
-            (cause) =>
-              new LegacyV1ThreadImportError({
-                operation: "hydrate transcript for",
-                threadId,
-                cause,
-              }),
+    Effect.suspend(() =>
+      emptyScanRevision === shellRevision || confirmedTranscriptThreadIds.has(threadId)
+        ? Effect.succeed({ importedThreadCount: 0, importedMessageCount: 0 })
+        : ensureTranscriptBase(threadId).pipe(
+            Effect.mapError(
+              (cause) =>
+                new LegacyV1ThreadImportError({
+                  operation: "hydrate transcript for",
+                  threadId,
+                  cause,
+                }),
+            ),
           ),
-        );
+    );
 
   const importPendingTranscripts = Effect.gen(function* () {
+    const revision = shellRevision;
     const rows = yield* sql<LegacyImportRow>`
       SELECT thread_id, transcript_imported_at
       FROM orchestration_v2_legacy_imports
       WHERE transcript_imported_at IS NULL
       ORDER BY shell_imported_at ASC, thread_id ASC
     `;
+    emptyScanRevision = rows.length === 0 ? revision : undefined;
     let importedThreadCount = 0;
     let importedMessageCount = 0;
     for (const row of rows) {

@@ -1,4 +1,12 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { randomUUID } from "../../lib/utils";
+import {
+  planTeam,
+  plannedFolder,
+  type TeamBase,
+  type TeamResult,
+  type TeamSlot,
+} from "./codeTeamLaunch";
 import {
   type CustomCodeTool,
   MAX_CUSTOM_TOOLS,
@@ -15,17 +23,20 @@ import {
   type TeamMember,
 } from "./codeTeams";
 import { VoiceDictation } from "./VoiceDictation";
-import type { CodePane } from "./workbenchStore";
+import { type CodePane, useWorkbenchStore } from "./workbenchStore";
 import type { PaneActivity } from "./workspaceLayout";
 
+const newIds = () => Array.from({ length: MAX_TEAM_MEMBERS }, () => `code-${randomUUID()}`);
 const newMember = (): TeamMember => ({ kind: "claude", role: "", task: "" });
-const newTeam = (): CodeTeam => ({ task: "", isolate: false, members: [newMember(), newMember()] });
+const newTeam = (): CodeTeam => ({ task: "", isolate: true, members: [newMember(), newMember()] });
 
 /**
  * Starts several agents at once, each with a role and an opening task. The form
  * keeps its contents after a launch so the same team can be sent again or saved.
  */
 export function CodeTeamLauncher({
+  root,
+  checkBase,
   saved,
   capacity,
   disabled,
@@ -37,11 +48,46 @@ export function CodeTeamLauncher({
   /** How many more terminals the workspace can hold. */
   capacity: number;
   disabled: boolean;
-  onLaunch: (team: CodeTeam) => void;
+  root: string;
+  checkBase: () => Promise<TeamBase>;
+  onLaunch: (slots: TeamSlot[], base: string | null) => Promise<TeamResult>;
   onSave: (team: SavedCodeTeam) => void;
   onDelete: (name: string) => void;
 }) {
   const [team, setTeam] = useState(newTeam);
+  const [ids, setIds] = useState(newIds);
+  const [base, setBase] = useState<TeamBase | null>(null);
+  const [partial, setPartial] = useState<TeamResult | null>(null);
+  const [running, setRunning] = useState(false);
+  const lock = useRef(false);
+  const generation = useRef(0);
+  const refresh = async () => {
+    const token = ++generation.current;
+    setBase(null);
+    const result = await checkBase();
+    if (token === generation.current) setBase(result);
+  };
+  const slots = partial?.slots ?? planTeam(team, ids);
+  const pending = slots.filter((slot) => slot.status === "pending");
+  const launch = async (menu: HTMLDetailsElement) => {
+    if (lock.current) return;
+    lock.current = true;
+    setRunning(true);
+    try {
+      const result = await onLaunch(slots, base && "branch" in base ? base.branch : null);
+      if (result.error) {
+        setPartial(result);
+        menu.open = true;
+      } else {
+        menu.open = false;
+        setPartial(null);
+        setIds(newIds());
+      }
+    } finally {
+      lock.current = false;
+      setRunning(false);
+    }
+  };
   const [name, setName] = useState("");
   const [sentence, setSentence] = useState("");
   const [understood, setUnderstood] = useState(true);
@@ -49,7 +95,8 @@ export function CodeTeamLauncher({
   const describe = (text: string) => {
     const described = describeTeam(text);
     setUnderstood(described !== null);
-    if (described) setTeam(described);
+    if (described)
+      setTeam((current) => ({ ...described, isolate: described.isolate || current.isolate }));
   };
   const setMember = (index: number, change: Partial<TeamMember>) =>
     setTeam((current) => ({
@@ -58,171 +105,307 @@ export function CodeTeamLauncher({
         at === index ? { ...member, ...change } : member,
       ),
     }));
+  const closeMenu = (menu: HTMLDetailsElement) => {
+    menu.open = false;
+    menu.querySelector("summary")?.focus();
+  };
   const count = team.members.length;
   const replacing = saved.some((item) => item.name === name.trim());
+  const menuRef = useRef<HTMLDetailsElement>(null);
+  const requested = useWorkbenchStore((state) => state.codeTeamRequested);
+  const clearRequest = useWorkbenchStore((state) => state.clearCodeTeamRequest);
+  // Launch Team in the sidebar opens this form. It waits for the project, which remounts the form.
+  useEffect(() => {
+    const menu = menuRef.current;
+    if (!requested || disabled || !menu) return;
+    menu.open = true;
+    menu.querySelector("summary")?.focus();
+    clearRequest();
+  }, [clearRequest, disabled, requested]);
   return (
-    <details data-wb-code-menu="" data-wb-code-team="">
+    <details
+      ref={menuRef}
+      data-wb-code-menu=""
+      data-wb-code-team=""
+      onKeyDown={(event) => {
+        if (event.key !== "Escape" || !event.currentTarget.open) return;
+        event.stopPropagation();
+        closeMenu(event.currentTarget);
+      }}
+      onToggle={(event) => {
+        if (event.currentTarget.open && !lock.current) void refresh();
+      }}
+    >
       <summary>Launch Team</summary>
-      <div>
-        {saved.map((item) => (
-          <div key={item.name} data-wb-code-menu-row="">
-            <span>
-              <strong>{item.name}</strong> {item.members.length} agents
-            </span>
-            <button
-              type="button"
-              onClick={() => {
-                const { name: savedName, ...rest } = item;
-                setTeam(rest);
-                setName(savedName);
+      {/* Clicking blank space keeps focus in here, so Escape still closes the form. */}
+      <div tabIndex={-1}>
+        <button
+          data-wb-code-team-close=""
+          type="button"
+          onClick={(event) => closeMenu(event.currentTarget.closest("details")!)}
+        >
+          Close Team Setup
+        </button>
+        {!partial && !running && (
+          <>
+            {saved.map((item) => (
+              <div key={item.name} data-wb-code-menu-row="">
+                <span>
+                  <strong>{item.name}</strong> {item.members.length} agents
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const { name: savedName, ...rest } = item;
+                    setTeam(rest);
+                    setName(savedName);
+                  }}
+                >
+                  Load
+                </button>
+                <button type="button" onClick={() => onDelete(item.name)}>
+                  Delete
+                </button>
+              </div>
+            ))}
+            <form
+              onSubmit={(event) => {
+                event.preventDefault();
+                describe(sentence);
               }}
             >
-              Load
-            </button>
-            <button type="button" onClick={() => onDelete(item.name)}>
-              Delete
-            </button>
-          </div>
-        ))}
-        <form
-          onSubmit={(event) => {
-            event.preventDefault();
-            describe(sentence);
-          }}
-        >
-          <input
-            aria-label="Describe The Team"
-            placeholder="Say or type: a builder and a reviewer on the login bug"
-            maxLength={600}
-            value={sentence}
-            onChange={(event) => setSentence(event.target.value)}
-          />
-          <VoiceDictation
-            onTranscript={(text) => {
-              setSentence(text);
-              describe(text);
-            }}
-          />
-          <button type="submit" disabled={!sentence.trim()}>
-            Fill In
-          </button>
-        </form>
-        {!understood && (
-          <p role="alert">
-            Could not find a team in that. Try "two builders and a reviewer on the login bug".
-          </p>
-        )}
-        <textarea
-          aria-label="Task For Everyone"
-          placeholder="Task for everyone. An agent's own task replaces it."
-          rows={3}
-          maxLength={4000}
-          value={team.task}
-          onChange={(event) => setTeam((current) => ({ ...current, task: event.target.value }))}
-        />
-        {team.members.map((member, index) => (
-          // Members have no identity beyond their position in the form.
-          // oxlint-disable-next-line react/no-array-index-key
-          <fieldset key={index} data-wb-code-team-member="">
-            <select
-              aria-label={`CLI For Agent ${index + 1}`}
-              value={member.kind}
-              onChange={(event) =>
-                setMember(index, { kind: event.target.value === "codex" ? "codex" : "claude" })
-              }
-            >
-              <option value="claude">Claude Code</option>
-              <option value="codex">Codex</option>
-            </select>
-            <input
-              aria-label={`Role For Agent ${index + 1}`}
-              placeholder="Role, e.g. Reviewer"
-              maxLength={40}
-              value={member.role}
-              onChange={(event) => setMember(index, { role: event.target.value })}
+              <input
+                aria-label="Describe the Team"
+                placeholder="Say or type: a builder and a reviewer on the login bug"
+                maxLength={600}
+                value={sentence}
+                onChange={(event) => setSentence(event.target.value)}
+              />
+              <VoiceDictation
+                onTranscript={(text) => {
+                  setSentence(text);
+                  describe(text);
+                }}
+              />
+              <button type="submit" disabled={!sentence.trim()}>
+                Fill In
+              </button>
+            </form>
+            {!understood && (
+              <p role="alert">
+                Could not find a team in that. Try "two builders and a reviewer on the login bug".
+              </p>
+            )}
+            <textarea
+              aria-label="Task for Everyone"
+              placeholder="Task for everyone. An agent's own task replaces it."
+              rows={3}
+              maxLength={4000}
+              value={team.task}
+              onChange={(event) => setTeam((current) => ({ ...current, task: event.target.value }))}
             />
+            {team.members.map((member, index) => (
+              // Members have no identity beyond their position in the form.
+              // oxlint-disable-next-line react/no-array-index-key
+              <fieldset key={index} data-wb-code-team-member="">
+                <select
+                  aria-label={`CLI for Agent ${index + 1}`}
+                  value={member.kind}
+                  onChange={(event) =>
+                    setMember(index, { kind: event.target.value === "codex" ? "codex" : "claude" })
+                  }
+                >
+                  <option value="claude">Claude Code</option>
+                  <option value="codex">Codex</option>
+                </select>
+                <input
+                  aria-label={`Role for Agent ${index + 1}`}
+                  placeholder="Role, e.g. Reviewer"
+                  maxLength={40}
+                  value={member.role}
+                  onChange={(event) => setMember(index, { role: event.target.value })}
+                />
+                <button
+                  type="button"
+                  aria-label={`Remove Agent ${index + 1}`}
+                  disabled={count === 1}
+                  onClick={() =>
+                    setTeam((current) => ({
+                      ...current,
+                      members: current.members.filter((_, at) => at !== index),
+                    }))
+                  }
+                >
+                  Remove
+                </button>
+                <input
+                  aria-label={`Own Task for Agent ${index + 1}`}
+                  placeholder="Own task (optional)"
+                  maxLength={4000}
+                  value={member.task}
+                  onChange={(event) => setMember(index, { task: event.target.value })}
+                />
+              </fieldset>
+            ))}
             <button
               type="button"
-              aria-label={`Remove Agent ${index + 1}`}
-              disabled={count === 1}
+              disabled={count >= MAX_TEAM_MEMBERS}
               onClick={() =>
-                setTeam((current) => ({
-                  ...current,
-                  members: current.members.filter((_, at) => at !== index),
-                }))
+                setTeam((current) => ({ ...current, members: [...current.members, newMember()] }))
               }
             >
-              Remove
+              Add Agent
             </button>
-            <input
-              aria-label={`Own Task For Agent ${index + 1}`}
-              placeholder="Own task (optional)"
-              maxLength={4000}
-              value={member.task}
-              onChange={(event) => setMember(index, { task: event.target.value })}
-            />
-          </fieldset>
-        ))}
-        <button
-          type="button"
-          disabled={count >= MAX_TEAM_MEMBERS}
-          onClick={() =>
-            setTeam((current) => ({ ...current, members: [...current.members, newMember()] }))
-          }
-        >
-          Add Agent
-        </button>
-        <label>
-          <input
-            type="checkbox"
-            checked={team.isolate}
-            onChange={(event) =>
-              setTeam((current) => ({ ...current, isolate: event.target.checked }))
-            }
-          />
-          Separate Worktree And Branch Per Agent
-        </label>
-        {!team.isolate && count > 1 && (
-          <p>These agents share one folder and can overwrite each other's edits.</p>
+            <fieldset data-wb-team-mode="">
+              <legend>Working Folders</legend>
+              <label>
+                <input
+                  type="radio"
+                  name="team-folder"
+                  checked={team.isolate}
+                  onChange={() => setTeam({ ...team, isolate: true })}
+                />
+                Separate Worktrees{base && "branch" in base && count > 1 ? " (Recommended)" : ""}
+              </label>
+              <label>
+                <input
+                  type="radio"
+                  name="team-folder"
+                  checked={!team.isolate}
+                  onChange={() => setTeam({ ...team, isolate: false })}
+                />
+                Shared Folder
+              </label>
+            </fieldset>
+          </>
         )}
-        {count > capacity && (
+        {partial && <p role="alert">{partial.error}</p>}
+        {team.isolate ? (
+          <>
+            <p role="status">
+              {!base ? (
+                "Checking Git…"
+              ) : "error" in base ? (
+                base.error
+              ) : (
+                <>
+                  Each branch starts from the latest commit on <code>{base.branch}</code>.
+                  Uncommitted edits stay here. Planned folders are under the server’s worktrees
+                  directory.
+                </>
+              )}
+            </p>
+            {base && "error" in base && (
+              <button type="button" disabled={running} onClick={() => void refresh()}>
+                Check Again
+              </button>
+            )}
+          </>
+        ) : (
+          <p>
+            Shared folder: <code>{root}</code>. Agents can overwrite each other’s edits.
+          </p>
+        )}
+        {(team.isolate || partial || running) &&
+          slots.map(({ pane, branch, status }, index) => (
+            <div key={pane.id} data-wb-team-plan="">
+              <strong>
+                {index + 1}. {pane.label}
+              </strong>
+              {partial && (
+                <>
+                  {" "}
+                  ·{" "}
+                  {status === "sent"
+                    ? "Command Sent"
+                    : status === "uncertain"
+                      ? "Check Terminal"
+                      : "Not Started"}
+                </>
+              )}
+              {branch && (
+                <>
+                  <code>Branch · {branch}</code>
+                  <code>Folder · {pane.worktree?.path ?? plannedFolder(root, branch)}</code>
+                </>
+              )}
+            </div>
+          ))}
+        {pending.length > capacity && !running && (
           <p>
             This workspace has room for {capacity} more {capacity === 1 ? "terminal" : "terminals"}.
             Close some or remove agents.
           </p>
         )}
-        <button
-          type="button"
-          data-wb-code-team-launch=""
-          disabled={disabled || count > capacity}
-          onClick={(event) => {
-            event.currentTarget.closest("details")!.open = false;
-            onLaunch(team);
-          }}
-        >
-          Launch {count} {count === 1 ? "Agent" : "Agents"}
-        </button>
-        <form
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (!name.trim()) return;
-            onSave({ ...team, name: name.trim() });
-          }}
-        >
-          <input
-            aria-label="Team Name"
-            placeholder="Name this team"
-            maxLength={40}
-            value={name}
-            onChange={(event) => setName(event.target.value)}
-          />
+        {pending.length > 0 && (
           <button
-            type="submit"
-            disabled={!name.trim() || (!replacing && saved.length >= MAX_SAVED_TEAMS)}
+            type="button"
+            data-wb-code-team-launch=""
+            disabled={
+              running ||
+              disabled ||
+              pending.length > capacity ||
+              (team.isolate && (!base || "error" in base))
+            }
+            onClick={(event) => void launch(event.currentTarget.closest("details")!)}
           >
-            {replacing ? "Replace" : "Save Team"}
+            {running
+              ? "Launching…"
+              : `${partial ? "Retry" : "Launch"} ${pending.length} ${pending.length === 1 ? "Agent" : "Agents"}`}
           </button>
-        </form>
+        )}
+        {partial && !running && (
+          <>
+            {pending.some((slot) => slot.pane.worktree) && (
+              <p>
+                Retry reuses the existing worktree. Editing the plan leaves that folder and branch
+                in place.
+              </p>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setTeam(
+                  pending.length
+                    ? {
+                        ...team,
+                        members: team.members.filter((_, i) => slots[i]?.status === "pending"),
+                      }
+                    : newTeam(),
+                );
+                setName("");
+                setIds(newIds());
+                setPartial(null);
+                void refresh();
+              }}
+            >
+              {pending.length ? "Edit Remaining Agents" : "New Team"}
+            </button>
+          </>
+        )}
+        {!partial && !running && (
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              if (!name.trim()) return;
+              onSave({ ...team, name: name.trim() });
+            }}
+          >
+            <input
+              aria-label="Team Name"
+              placeholder="Name this team"
+              maxLength={40}
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+            />
+            <button
+              type="submit"
+              disabled={!name.trim() || (!replacing && saved.length >= MAX_SAVED_TEAMS)}
+            >
+              {replacing ? "Replace" : "Save Team"}
+            </button>
+          </form>
+        )}
       </div>
     </details>
   );

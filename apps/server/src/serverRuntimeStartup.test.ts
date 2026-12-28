@@ -185,3 +185,59 @@ it.effect("automatic pull only updates enabled, behind, clean default-branch che
     assert.deepStrictEqual(pulled, ["/inherited"]);
   }),
 );
+
+it.effect(
+  "startRestartResumeInBackground does not block command readiness and opens gates only after resume finishes",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const commandGate = yield* ServerRuntimeStartup.makeCommandGate;
+        const resumeFiberRef = yield* Ref.make<Fiber.Fiber<void, never> | null>(null);
+        const resumeRelease = yield* Deferred.make<void>();
+        const events = yield* Ref.make<ReadonlyArray<string>>([]);
+
+        const resumeFiber = yield* ServerRuntimeStartup.startRestartResumeInBackground({
+          resumeFiberRef,
+          resume: Ref.update(events, (all) => [...all, "resume:start"]).pipe(
+            Effect.andThen(Deferred.await(resumeRelease)),
+            Effect.andThen(Ref.update(events, (all) => [...all, "resume:done"])),
+          ),
+          openGates: Ref.update(events, (all) => [...all, "gates:open"]),
+        });
+
+        // Startup can open command readiness immediately while resume is still draining.
+        yield* commandGate.signalCommandReady;
+        const commandResult = yield* commandGate.enqueueCommand(Effect.succeed("ready-now"));
+        assert.equal(commandResult, "ready-now");
+
+        yield* Effect.yieldNow;
+        assert.deepEqual(yield* Ref.get(events), ["resume:start"]);
+
+        yield* Deferred.succeed(resumeRelease, undefined);
+        yield* Fiber.join(resumeFiber);
+        assert.deepEqual(yield* Ref.get(events), ["resume:start", "resume:done", "gates:open"]);
+      }),
+    ),
+);
+
+it.effect("interrupting the background restart resume fiber on shutdown skips opening gates", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const resumeFiberRef = yield* Ref.make<Fiber.Fiber<void, never> | null>(null);
+      const started = yield* Deferred.make<void>();
+      const gatesOpened = yield* Ref.make(false);
+
+      yield* ServerRuntimeStartup.startRestartResumeInBackground({
+        resumeFiberRef,
+        resume: Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never)),
+        openGates: Ref.set(gatesOpened, true),
+      });
+
+      yield* Deferred.await(started);
+      const fiber = yield* Ref.getAndSet(resumeFiberRef, null);
+      assert.isNotNull(fiber);
+      yield* Fiber.interrupt(fiber);
+      assert.isFalse(yield* Ref.get(gatesOpened));
+    }),
+  ),
+);

@@ -179,6 +179,21 @@ describe("AgentActivity widget layout", () => {
     expect(JSON.stringify(layout.minimal)).toContain("#a5b4fc");
   });
 
+  it("counts simultaneous decisions in the compact island", () => {
+    const layout = AgentActivity(
+      {
+        ...props,
+        activeCount: 2,
+        activities: [
+          makeRow({ phase: "waiting_for_input" }),
+          makeRow({ threadId: "other", phase: "waiting_for_approval" }),
+        ],
+      },
+      environment as never,
+    );
+    expect(JSON.stringify(layout.compactTrailing)).toContain("2 Waiting");
+  });
+
   it("deep links the banner to the row that needs attention", () => {
     const layout = AgentActivity(
       {
@@ -199,6 +214,21 @@ describe("AgentActivity widget layout", () => {
     expect(JSON.stringify(layout.banner)).toContain(
       '"widgetURL":"t3code://threads/env-1/thread-2"',
     );
+  });
+
+  it("counts simultaneous decisions in the compact island", () => {
+    const layout = AgentActivity(
+      {
+        ...props,
+        activeCount: 2,
+        activities: [
+          makeRow({ phase: "waiting_for_input" }),
+          makeRow({ threadId: "other", phase: "waiting_for_approval" }),
+        ],
+      },
+      environment as never,
+    );
+    expect(JSON.stringify(layout.compactTrailing)).toContain("2 Waiting");
   });
 
   it("deep links the banner to the first row when nothing needs attention", () => {

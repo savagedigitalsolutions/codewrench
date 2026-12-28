@@ -27,11 +27,11 @@ export function ThreadContinueCard({
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const runs = projection?.projection.runs ?? [];
-  const target = continueRunTarget(runs, thread);
+  const target = continueRunTarget(runs, thread, projection?.projection.turnItems ?? []);
   if (target === null) return null;
   const projectionThread = projection?.projection.thread;
   async function continueRun() {
-    if (target === null || projectionThread === undefined) return;
+    if (!target?.run || projectionThread === undefined) return;
     setPending(true);
     setError(null);
     const metadata = makeTurnCommandMetadata();
@@ -69,15 +69,17 @@ export function ThreadContinueCard({
   return (
     <View className="mx-3 mb-2 gap-2 rounded-xl border border-warning-foreground/25 bg-background p-3">
       <Text className="text-sm text-warning-foreground">{target.reason}</Text>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={`Continue: ${target.reason}`}
-        disabled={pending || projectionThread === undefined}
-        onPress={() => void continueRun()}
-        className="self-start rounded-lg bg-subtle px-3 py-2 active:opacity-70"
-      >
-        <Text className="text-sm text-foreground">{pending ? "Continuing…" : "Continue"}</Text>
-      </Pressable>
+      {target.run ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`Continue: ${target.reason}`}
+          disabled={pending || projectionThread === undefined}
+          onPress={() => void continueRun()}
+          className="self-start rounded-lg bg-subtle px-3 py-2 active:opacity-70"
+        >
+          <Text className="text-sm text-foreground">{pending ? "Continuing…" : "Continue"}</Text>
+        </Pressable>
+      ) : null}
       {error ? (
         <Text accessibilityRole="alert" className="text-sm text-destructive">
           {error}

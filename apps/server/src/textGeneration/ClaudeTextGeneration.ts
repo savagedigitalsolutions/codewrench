@@ -22,6 +22,7 @@ import { TextGenerationError } from "@t3tools/contracts";
 import * as TextGeneration from "./TextGeneration.ts";
 import {
   buildBranchNamePrompt,
+  buildCallAnswerPrompt,
   buildCommitMessagePrompt,
   buildPrContentPrompt,
   buildReplySuggestionPrompt,
@@ -107,7 +108,8 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
       | "generateBranchName"
       | "generateThreadTitle"
       | "generateReplySuggestion"
-      | "reviewStopCheck",
+      | "reviewStopCheck"
+      | "answerCall",
     value: unknown,
     detail: string,
   ): Effect.Effect<string, TextGenerationError> =>
@@ -139,7 +141,8 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
       | "generateBranchName"
       | "generateThreadTitle"
       | "generateReplySuggestion"
-      | "reviewStopCheck";
+      | "reviewStopCheck"
+      | "answerCall";
     cwd: string;
     prompt: string;
     outputSchemaJson: S;
@@ -197,7 +200,8 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
       const workingDirectory =
         operation === "generateThreadTitle" ||
         operation === "generateReplySuggestion" ||
-        operation === "reviewStopCheck"
+        operation === "reviewStopCheck" ||
+        operation === "answerCall"
           ? yield* fileSystem
               .makeTempDirectoryScoped({ prefix: "t3code-claude-title-" })
               .pipe(
@@ -224,6 +228,8 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
           "",
           "--disable-slash-commands",
           "--strict-mcp-config",
+          // What was said on a call stays out of the session files.
+          ...(operation === "answerCall" ? ["--no-session-persistence"] : []),
           "--permission-mode",
           "dontAsk",
         ],
@@ -452,6 +458,26 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
       return { verdict: reason === "" ? "stop" : generated.verdict, reason };
     });
 
+  const answerCall: NonNullable<TextGeneration.TextGeneration["Service"]["answerCall"]> = Effect.fn(
+    "ClaudeTextGeneration.answerCall",
+  )(function* (input) {
+    const { prompt, outputSchema } = buildCallAnswerPrompt(input);
+    return yield* runClaudeJson({
+      operation: "answerCall",
+      cwd: "",
+      prompt,
+      outputSchemaJson: outputSchema,
+      // Somebody is waiting to hear this. With thinking on, some answers came too late to say.
+      modelSelection: {
+        ...input.modelSelection,
+        options: input.modelSelection.options ?? [
+          { id: "thinking", value: false },
+          { id: "effort", value: "low" },
+        ],
+      },
+    });
+  });
+
   return {
     generateCommitMessage,
     generatePrContent,
@@ -459,5 +485,6 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
     generateThreadTitle,
     generateReplySuggestion,
     reviewStopCheck,
+    answerCall,
   } satisfies TextGeneration.TextGeneration["Service"];
 });

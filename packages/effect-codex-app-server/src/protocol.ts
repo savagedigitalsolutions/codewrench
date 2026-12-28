@@ -193,6 +193,13 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
         Effect.andThen(Ref.set(pending, new Map())),
       );
 
+    // Defects can contain private provider data. Never replay an uncertain request.
+    const inputProcessingFailure = () =>
+      new CodexError.CodexAppServerTransportError({
+        operation: "read-input-stream",
+        cause: new Error("Codex input processing failed."),
+      });
+
     const handleTermination = (classify: () => Effect.Effect<CodexError.CodexAppServerError>) =>
       Ref.modify(terminationHandled, (handled) => {
         if (handled) {
@@ -200,7 +207,10 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
         }
         return [
           Effect.gen(function* () {
-            const error = yield* classify();
+            // Once termination is claimed, a broken classifier must still settle callers.
+            const error = yield* Effect.suspend(classify).pipe(
+              Effect.catchDefect(() => Effect.succeed(inputProcessingFailure())),
+            );
             yield* Ref.set(terminationFailure, Option.some(error));
             yield* failAllPending(error);
             yield* Queue.end(outgoing);
@@ -419,27 +429,26 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
           return lines;
         }).pipe(Effect.flatMap((lines) => Effect.forEach(lines, handleLine, { discard: true }))),
       ),
+      Effect.andThen(
+        Effect.sync(() => {
+          const line = remainder.join("");
+          remainder.length = 0;
+          return line;
+        }).pipe(Effect.flatMap(handleLine)),
+      ),
+      // Without a reader the writer would continue accepting requests forever.
+      // Convert reader defects before termination so callback defects still surface.
+      Effect.catchDefect(() => Effect.fail(inputProcessingFailure())),
       Effect.matchEffect({
         onFailure: (error) =>
           handleTermination(() =>
             Effect.succeed(normalizeIncomingError(error, "read-input-stream")),
           ),
         onSuccess: () =>
-          Effect.sync(() => {
-            const line = remainder.join("");
-            remainder.length = 0;
-            return line;
-          }).pipe(
-            Effect.flatMap(handleLine),
-            Effect.matchEffect({
-              onFailure: (error) => handleTermination(() => Effect.succeed(error)),
-              onSuccess: () =>
-                handleTermination(
-                  () =>
-                    options.terminationError ??
-                    Effect.succeed(new CodexError.CodexAppServerInputStreamEndedError({})),
-                ),
-            }),
+          handleTermination(
+            () =>
+              options.terminationError ??
+              Effect.succeed(new CodexError.CodexAppServerInputStreamEndedError({})),
           ),
       }),
       Effect.forkScoped,

@@ -113,3 +113,25 @@ function toolInstructions(
 ) {
   return buildCodexAdditionalContext(runtime, available).t3_code_tools?.value ?? "";
 }
+
+describe("Codex subscription sharing developer instructions", () => {
+  const runtime = { model: "gpt-6.3-astra", reasoningEffort: "medium" };
+
+  it("warns against code-mode audio(...) and input_audio when subscriptionSharing is enabled", () => {
+    const context = buildCodexAdditionalContext(runtime, true, { subscriptionSharing: true });
+    NodeAssert.match(context.t3_code_subscription_sharing?.value ?? "", /audio\(\.\.\.\)/);
+    NodeAssert.match(context.t3_code_subscription_sharing?.value ?? "", /input_audio/);
+  });
+
+  it("omits subscription sharing guardrails when subscriptionSharing is not enabled", () => {
+    NodeAssert.equal(
+      buildCodexAdditionalContext(runtime, true).t3_code_subscription_sharing,
+      undefined,
+    );
+    NodeAssert.equal(
+      buildCodexAdditionalContext(runtime, true, { subscriptionSharing: false })
+        .t3_code_subscription_sharing,
+      undefined,
+    );
+  });
+});

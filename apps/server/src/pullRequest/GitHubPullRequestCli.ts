@@ -406,6 +406,21 @@ const FILES_VIEWED_MAX_PAGES = 5;
 export const NODE_ID_CACHE_CAPACITY = 128;
 
 /**
+ * How long a check-access denial is memoized per `(host, repository, accountScope)` before
+ * re-probing with checks enabled. A fine-grained scope without checks access refuses every
+ * pull request read on that repository until permissions change or the active account scope
+ * switches, so caching the denial avoids a guaranteed failing round trip on repeated detail,
+ * summary, and list reads.
+ */
+export const CHECK_ACCESS_DENIAL_CACHE_TTL_MS = 10 * 60_000;
+
+/**
+ * Maximum number of `(host, repository, accountScope)` check-access denial entries retained in
+ * memory at once, evicted least-recently-used after pruning expired entries.
+ */
+export const CHECK_ACCESS_DENIAL_CACHE_CAPACITY = 256;
+
+/**
  * Pages of review threads to follow before the conversation is reported as truncated. GitHub
  * serves a hundred threads a page, so this is a thousand threads — past anything a pull request
  * a person is reading has, and short of walking a repository-sized conversation forever.
@@ -833,6 +848,28 @@ function parseRepositorySelector(value: string): {
 } {
   const parts = value.trim().split("/").filter(Boolean);
   return { name: parts.at(-1) ?? "", owner: parts.at(-2) ?? "" };
+}
+
+function normalizeHostKey(value: string): string {
+  return value.trim().toLowerCase();
+}
+
+function normalizeRepositoryKey(value: string): string {
+  const { owner, name } = parseRepositorySelector(value);
+  if (owner.length > 0 && name.length > 0) {
+    return `${owner.toLowerCase()}/${name.toLowerCase()}`;
+  }
+  return value.trim().toLowerCase();
+}
+
+function accountScopeKeyParts(
+  context: Context.Context<never>,
+): readonly [pinnedFingerprint: string | null, credentialScope: string] {
+  return [
+    Context.getOrElse(context, GitHubCli.PinnedGitHubCredential, () => null)
+      ?.credentialFingerprint ?? null,
+    Context.getOrElse(context, SourceControlRateLimit.CredentialScope, () => ""),
+  ];
 }
 
 /**
@@ -1553,28 +1590,89 @@ export const make = Effect.gen(function* () {
         return { oldContents, newContents };
       });
 
+  const checkAccessDenials = new Map<string, number>();
+  const isCheckAccessDenialFresh = (deniedAt: number, now: number): boolean =>
+    now >= deniedAt && now - deniedAt < CHECK_ACCESS_DENIAL_CACHE_TTL_MS;
+  const checkAccessDenialKey = (
+    scope: { readonly host: string; readonly repository: string },
+    context: Context.Context<never>,
+  ): string =>
+    JSON.stringify([
+      normalizeHostKey(scope.host),
+      normalizeRepositoryKey(scope.repository),
+      ...accountScopeKeyParts(context),
+    ]);
+  const readCachedCheckAccessDenial = (key: string, now: number): boolean => {
+    const deniedAt = checkAccessDenials.get(key);
+    if (deniedAt === undefined) return false;
+    if (!isCheckAccessDenialFresh(deniedAt, now)) {
+      checkAccessDenials.delete(key);
+      return false;
+    }
+    // Preserve the original denial timestamp so TTL expiry still re-probes while refreshing LRU.
+    checkAccessDenials.delete(key);
+    checkAccessDenials.set(key, deniedAt);
+    return true;
+  };
+  const recordCheckAccessDenial = (key: string, now: number): void => {
+    checkAccessDenials.delete(key);
+    if (checkAccessDenials.size >= CHECK_ACCESS_DENIAL_CACHE_CAPACITY) {
+      for (const [entryKey, deniedAt] of checkAccessDenials) {
+        if (!isCheckAccessDenialFresh(deniedAt, now)) {
+          checkAccessDenials.delete(entryKey);
+        }
+      }
+      while (checkAccessDenials.size >= CHECK_ACCESS_DENIAL_CACHE_CAPACITY) {
+        const oldest = checkAccessDenials.keys().next().value;
+        if (oldest === undefined) break;
+        checkAccessDenials.delete(oldest);
+      }
+    }
+    checkAccessDenials.set(key, now);
+  };
+
   /**
-   * A read that asks for check data, made once more without it if the credential may not see it.
+   * A read that asks for check data, made once more without it if the active scope may not see it.
    *
-   * `gh` exits non-zero when GitHub answers a document with any error, and a token without the
-   * checks permission earns one for the check runs alone — so the pull request it could read comes
-   * back as a failure. Whatever such a response printed on stdout is not used: GraphQL nulls the
-   * whole parent of a field it refused, so the half that arrives is not a stable shape to decode,
-   * and the second read asks for exactly what is allowed. Only this refusal is retried, and only
-   * once; a second failure of any kind is the answer.
+   * `gh` exits non-zero when GitHub answers a document with any error, and a scope without checks
+   * permission earns one for the check runs alone — so the pull request it could read comes back
+   * as a failure. Whatever such a response printed on stdout is not used: GraphQL nulls the whole
+   * parent of a field it refused, so the half that arrives is not a stable shape to decode, and
+   * the second read asks for exactly what is allowed. Only this refusal is retried, and only once;
+   * a second failure of any kind is the answer. Denials are memoized per `(host, repository,
+   * accountScope)` for `CHECK_ACCESS_DENIAL_CACHE_TTL_MS` so repeated reads skip the failing probe
+   * until the TTL expires or the account scope changes.
    */
   const withoutChecksIfDenied = <A>(
+    scope: { readonly host: string; readonly repository: string },
     read: (withChecks: boolean) => Effect.Effect<A, GitHubPullRequestCliError>,
   ): Effect.Effect<
     { readonly value: A; readonly checksDenied: boolean },
     GitHubPullRequestCliError
   > =>
-    read(true).pipe(
-      Effect.map((value) => ({ value, checksDenied: false })),
-      Effect.catchIf(isCheckAccessDenied, () =>
-        read(false).pipe(Effect.map((value) => ({ value, checksDenied: true }))),
-      ),
-    );
+    Effect.gen(function* () {
+      const context = yield* Effect.context<never>();
+      const key = checkAccessDenialKey(scope, context);
+      const now = yield* Clock.currentTimeMillis;
+      if (readCachedCheckAccessDenial(key, now)) {
+        const value = yield* read(false);
+        return { value, checksDenied: true };
+      }
+      return yield* read(true).pipe(
+        Effect.map((value) => {
+          checkAccessDenials.delete(key);
+          return { value, checksDenied: false };
+        }),
+        Effect.catchIf(isCheckAccessDenied, () =>
+          Effect.gen(function* () {
+            const deniedAt = yield* Clock.currentTimeMillis;
+            recordCheckAccessDenial(key, deniedAt);
+            const value = yield* read(false);
+            return { value, checksDenied: true };
+          }),
+        ),
+      );
+    });
 
   const readLegacyDetail = (
     input: Parameters<GitHubPullRequestCli["Service"]["getPullRequestDetail"]>[0],
@@ -1611,7 +1709,7 @@ export const make = Effect.gen(function* () {
     const { owner, name } = parseRepositorySelector(input.repository);
     return GitHubCli.AllowGitHubReserve.pipe(
       Effect.flatMap((allowReserve) =>
-        withoutChecksIfDenied((withChecks) =>
+        withoutChecksIfDenied({ host: input.host, repository: input.repository }, (withChecks) =>
           graphqlRead({
             allowReserve,
             cwd: input.cwd,
@@ -1792,7 +1890,7 @@ export const make = Effect.gen(function* () {
   // One `gh pr view` either way; asking for the detail fields costs nothing extra and hands
   // the thread overview its author, diff stat, review decision and checks in the same read.
   const viewPullRequestSummary = (input: PullRequestSummaryRead) =>
-    withoutChecksIfDenied((withChecks) =>
+    withoutChecksIfDenied({ host: input.host, repository: input.repository }, (withChecks) =>
       github.execute({
         cwd: input.cwd,
         args: [
@@ -1853,10 +1951,9 @@ export const make = Effect.gen(function* () {
   const summaryResolver = RequestResolver.makeGrouped<PullRequestSummaryRead, string>({
     key: ({ request, context }) =>
       JSON.stringify([
-        request.host.toLowerCase(),
-        Context.getOrElse(context, GitHubCli.PinnedGitHubCredential, () => null)
-          ?.credentialFingerprint ?? null,
-        Context.getOrElse(context, SourceControlRateLimit.CredentialScope, () => ""),
+        normalizeHostKey(request.host),
+        request.repository.split("/")[0]?.toLowerCase() ?? "",
+        ...accountScopeKeyParts(context),
       ]),
     resolver: (entries) => {
       const [first] = entries;
@@ -1993,7 +2090,7 @@ export const make = Effect.gen(function* () {
         continues: boolean,
         requestedRows = input.limit + 1,
       ): Effect.Effect<GitHubPullRequestListBatch, GitHubPullRequestCliError> =>
-        withoutChecksIfDenied((withChecks) =>
+        withoutChecksIfDenied({ host: input.host, repository: input.repository }, (withChecks) =>
           github.execute({
             cwd: input.cwd,
             args: [

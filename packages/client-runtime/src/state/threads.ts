@@ -156,6 +156,7 @@ function matchesThreadSnapshot(
 function cachedThreadState(value: EnvironmentThreadState): EnvironmentThreadState {
   return {
     ...value,
+    resumeCompletion: "pending",
     status:
       value.status === "deleted" || (value.status === "live" && Option.isSome(value.data))
         ? value.status
@@ -319,6 +320,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       ? current
       : {
           ...current,
+          resumeCompletion: "pending" as const,
           status: "synchronizing" as const,
           error: Option.none(),
         },
@@ -328,6 +330,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       ? current
       : {
           ...current,
+          resumeCompletion: "pending" as const,
           status: "synchronizing" as const,
           error: Option.none(),
         },
@@ -336,6 +339,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     yield* Ref.set(awaitingCompletion, false);
     yield* SubscriptionRef.update(state, (current) => ({
       ...current,
+      resumeCompletion: "pending" as const,
       status: current.status === "deleted" ? current.status : statusWithoutLiveData(current.data),
     }));
   });
@@ -344,6 +348,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       Effect.andThen(
         SubscriptionRef.update(state, (current) => ({
           ...current,
+          resumeCompletion: "pending" as const,
           status:
             current.status === "deleted" ? current.status : statusWithoutLiveData(current.data),
           error: Option.some(message),
@@ -572,7 +577,12 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       yield* Ref.set(awaitingCompletion, false);
       yield* SubscriptionRef.update(state, (current) =>
         Option.isSome(current.data) && current.status !== "deleted" && Option.isNone(current.error)
-          ? { ...current, status: "live" as const, error: Option.none() }
+          ? {
+              ...current,
+              resumeCompletion: "confirmed" as const,
+              status: "live" as const,
+              error: Option.none(),
+            }
           : current,
       );
       return;
@@ -814,7 +824,12 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     yield* SubscriptionRef.update(state, (current) =>
       current.status === "deleted"
         ? current
-        : { ...current, status: "synchronizing" as const, error: Option.none() },
+        : {
+            ...current,
+            resumeCompletion: "pending" as const,
+            status: "synchronizing" as const,
+            error: Option.none(),
+          },
     );
   });
 
@@ -906,10 +921,11 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
         const sequence = yield* SubscriptionRef.get(lastSequence);
         const canResume = Option.isSome(current.data);
         const acceptBoundedSnapshot = yield* Ref.get(acceptsBoundedSocketSnapshots);
-        if (!supportsCompletionMarker && canResume) {
+        if (!supportsCompletionMarker) {
           yield* SubscriptionRef.update(state, (value) => ({
             ...value,
-            status: value.status === "deleted" ? value.status : ("live" as const),
+            resumeCompletion: "legacy" as const,
+            status: !canResume || value.status === "deleted" ? value.status : ("live" as const),
             error: Option.none(),
           }));
         }

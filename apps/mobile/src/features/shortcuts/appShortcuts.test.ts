@@ -5,6 +5,8 @@ import type { RecentThreadShortcut } from "../../persistence/imperative";
 import {
   activeThreadRef,
   buildShortcutActions,
+  CALL_DIRECTOR_SHORTCUT_ID,
+  IOS_SHORTCUT_ACTIONS,
   MAX_RECENT_THREAD_SHORTCUTS,
   NEW_TASK_SHORTCUT_ID,
   shortcutHref,
@@ -58,24 +60,33 @@ describe("withRecentThreadShortcut", () => {
 });
 
 describe("buildShortcutActions", () => {
-  it("leads with the static new-task action", () => {
+  it("leads with New task and Call Director", () => {
     const actions = buildShortcutActions([thread("a")]);
     expect(actions[0]?.id).toBe(NEW_TASK_SHORTCUT_ID);
     expect(actions[0]?.params?.href).toBe("/new");
-    expect(actions).toHaveLength(2);
+    expect(actions[1]?.id).toBe(CALL_DIRECTOR_SHORTCUT_ID);
+    expect(actions[1]?.title).toBe("Call Director");
+    // A call is not a place in the app, so no launcher entry can navigate there.
+    expect(shortcutHref(actions[1]!)).toBe(null);
+    expect(actions).toHaveLength(3);
+  });
+
+  it("fits the four entries a launcher shows, and offers only the call on iPhone", () => {
+    expect(buildShortcutActions(["a", "b", "c", "d"].map((id) => thread(id)))).toHaveLength(4);
+    expect(IOS_SHORTCUT_ACTIONS.map((action) => action.id)).toEqual([CALL_DIRECTOR_SHORTCUT_ID]);
   });
 
   it("deep-links threads with encoded route params", () => {
     const actions = buildShortcutActions([
       { environmentId: "env 1", threadId: "thread/2", title: "Spaced out" },
     ]);
-    expect(actions[1]?.params?.href).toBe("/threads/env%201/thread%2F2");
-    expect(actions[1]?.title).toBe("Spaced out");
+    expect(actions[2]?.params?.href).toBe("/threads/env%201/thread%2F2");
+    expect(actions[2]?.title).toBe("Spaced out");
   });
 
   it("falls back to a generic label for missing titles", () => {
     const actions = buildShortcutActions([thread("a", "  ")]);
-    expect(actions[1]?.title).toBe("Thread");
+    expect(actions[2]?.title).toBe("Thread");
   });
 });
 
@@ -150,6 +161,6 @@ describe("launcher shortcut ids", () => {
   it("cannot collide across different env/thread pairs", () => {
     const a = buildShortcutActions([{ environmentId: "a-b", threadId: "c", title: "x" }]);
     const b = buildShortcutActions([{ environmentId: "a", threadId: "b-c", title: "x" }]);
-    expect(a[1]?.id).not.toBe(b[1]?.id);
+    expect(a[2]?.id).not.toBe(b[2]?.id);
   });
 });

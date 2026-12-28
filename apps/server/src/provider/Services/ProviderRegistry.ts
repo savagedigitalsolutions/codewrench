@@ -88,8 +88,8 @@ export interface ProviderRegistryShape {
    * key), or clear that record with `failure: null` after a turn succeeds. While recorded, the
    * snapshot reads `status: "error"` with `auth.status: "unauthenticated"` and the provider's
    * own error text, so settings show it and routing skips it. Probes that only prove the CLI
-   * starts cannot see this, so the record outlives them for `SIGN_IN_FAILURE_HOLD_MS`. Never
-   * persisted.
+   * starts cannot see this, so the record outlives them for `SIGN_IN_FAILURE_HOLD_MS`. Only
+   * the refusal timestamp survives restart in the instance cache. The original error stays in memory.
    */
   readonly setSignInFailure: (input: {
     readonly instanceId: ProviderInstanceId;

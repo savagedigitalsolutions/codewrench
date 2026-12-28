@@ -60,7 +60,9 @@ const testState = vi.hoisted(() => {
         defaultRuntimeMode: "full-access",
       };
       router.state.location.href = "/";
+      testState.mode = "agent";
       router.navigate.mockClear();
+      testState.showRoutedPage.mockClear();
       draftStore.setDraftThreadContext.mockClear();
       draftStore.setLogicalProjectDraftThreadId.mockClear();
       projectFileRead = new Promise<null>((resolve) => {
@@ -68,6 +70,8 @@ const testState = vi.hoisted(() => {
       });
     },
     router,
+    showRoutedPage: vi.fn(),
+    mode: "agent",
   };
 });
 
@@ -153,7 +157,6 @@ vi.mock("../lib/utils", () => ({
 vi.mock("../logicalProject", () => ({
   deriveLogicalProjectKeyFromSettings: () => "remote-project",
   getProjectOrderKey: () => "remote-project",
-  selectProjectGroupingSettings: () => ({}),
 }));
 vi.mock("../state/entities", () => ({
   readProjects: () => [
@@ -178,7 +181,16 @@ vi.mock("../uiStateStore", () => ({
   legacyProjectCwdPreferenceKey: () => "remote-project",
   useUiStateStore: () => [],
 }));
-vi.mock("./useSettings", () => ({ useClientSettings: () => ({}) }));
+vi.mock("../components/workbench/workbenchStore", () => ({
+  useWorkbenchStore: { getState: () => ({ mode: testState.mode }) },
+}));
+vi.mock("../components/workbench/workspaceNavigation", () => ({
+  showRoutedPage: testState.showRoutedPage,
+}));
+vi.mock("./useSettings", () => ({
+  useClientSettings: () => ({}),
+  useProjectGroupingSettings: () => ({}),
+}));
 
 import { useNewThreadHandler } from "./useHandleNewThread";
 
@@ -215,6 +227,35 @@ describe.each([
       );
     },
   );
+
+  it.each([
+    ["shows the draft the user opened", undefined, 1],
+    ["leaves the view alone when the draft only replaces a session", { keepsView: true }, 0],
+  ])("%s", async (_name, options, shown) => {
+    testState.reset(draft);
+    const pending = useNewThreadHandler()(
+      { environmentId: "environment-ssh", projectId: "project-remote" } as never,
+      options,
+    );
+    testState.completeProjectFileRead(null);
+    await pending;
+
+    expect(testState.router.navigate).toHaveBeenCalledOnce();
+    expect(testState.showRoutedPage).toHaveBeenCalledTimes(shown);
+  });
+
+  it("stays on the page the user picked while the draft was opening", async () => {
+    testState.reset(draft);
+    const pending = useNewThreadHandler()({
+      environmentId: "environment-ssh",
+      projectId: "project-remote",
+    } as never);
+    testState.mode = "code";
+    testState.completeProjectFileRead(null);
+    await pending;
+
+    expect(testState.showRoutedPage).not.toHaveBeenCalled();
+  });
 
   it("creates a fresh tab draft and registers it before navigation", async () => {
     testState.reset(draft);

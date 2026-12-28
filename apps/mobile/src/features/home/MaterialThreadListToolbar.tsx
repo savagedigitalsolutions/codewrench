@@ -1,3 +1,4 @@
+import { WorkspaceDrawer } from "./WorkspaceDrawer";
 import { AppText } from "../../components/AppText";
 import { useCallback, useEffect, useRef, useState, type ComponentProps } from "react";
 import {
@@ -30,6 +31,7 @@ export function MaterialThreadListToolbar(props: {
   readonly filterCount?: number;
   readonly filterCustomized: boolean;
   readonly onFilterAction: NonNullable<ComponentProps<typeof ControlPillMenu>["onPressAction"]>;
+  readonly onWorkspaceAction?: (id: string) => void;
   readonly onOpenSettings: () => void;
   readonly onOpenEnvironments: () => void;
   readonly sidebar?: boolean;
@@ -102,24 +104,30 @@ export function MaterialThreadListToolbar(props: {
             </>
           ) : (
             <>
-              {/* Match the visible inset of the trailing 48dp icon button. */}
-              <View className="min-w-0 flex-1 pl-4">
+              {props.onWorkspaceAction ? (
+                <WorkspaceDrawer onSelect={props.onWorkspaceAction} />
+              ) : null}
+              <View className="min-w-0 flex-1 items-center justify-center">
                 <WorkspaceConnectionTitle
-                  grow
+                  compact
                   onPress={props.onOpenEnvironments}
                   brand={<CompactBrandTitle allowFontScaling={false} />}
                 />
               </View>
-              <AndroidHeaderIconButton
-                accessibilityLabel="Search threads"
-                icon="magnifyingglass"
-                onPress={openSearch}
-              />
-              <AndroidHeaderIconButton
-                accessibilityLabel="Open settings"
-                icon="gearshape"
-                onPress={props.onOpenSettings}
-              />
+              {state.hasConnections || props.sidebar ? (
+                <AndroidHeaderIconButton
+                  accessibilityLabel="Search threads"
+                  icon="magnifyingglass"
+                  onPress={openSearch}
+                />
+              ) : null}
+              {!state.hasConnections || !props.onWorkspaceAction ? (
+                <AndroidHeaderIconButton
+                  accessibilityLabel="Open settings"
+                  icon="gearshape"
+                  onPress={props.onOpenSettings}
+                />
+              ) : null}
             </>
           )}
         </View>

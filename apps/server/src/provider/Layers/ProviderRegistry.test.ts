@@ -9,6 +9,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";
 import * as Exit from "effect/Exit";
+import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
@@ -21,6 +22,8 @@ import * as TestClock from "effect/testing/TestClock";
 import * as CodexErrors from "effect-codex-app-server/errors";
 import {
   EnvironmentId,
+  ThreadId,
+  type OrchestrationV2ThreadProjection,
   ClaudeSettings,
   CodexSettings,
   DEFAULT_SERVER_SETTINGS,
@@ -40,6 +43,11 @@ import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 
 import { checkCodexProviderStatus, type CodexAppServerProviderSnapshot } from "./CodexProvider.ts";
 import { checkClaudeProviderStatus } from "./ClaudeProvider.ts";
+import * as OrchestratorMcpService from "../../mcp/OrchestratorMcpService.ts";
+import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
+import * as ScheduledTaskService from "../../scheduledTasks/ScheduledTaskService.ts";
+import { isSignInFailureCode } from "../../routing/routingOutcomes.ts";
 import * as BackgroundPolicy from "../../background/BackgroundPolicy.ts";
 import * as AntigravityInstallation from "../AntigravityInstallation.ts";
 import * as ModelManifest from "../ModelManifest.ts";
@@ -2376,137 +2384,336 @@ it.layer(Layer.mergeAll(TestNodeServices, ServerSettingsModule.layerTest(), Test
         }),
       );
 
-      it.effect("holds a sign-in failure from a real turn over probes that still pass", () =>
-        Effect.gen(function* () {
-          const claudeDriver = ProviderDriverKind.make("claudeAgent");
-          const claudeInstanceId = ProviderInstanceId.make("claude-2");
-          const probeAt = (checkedAt: string) =>
-            ({
-              instanceId: claudeInstanceId,
-              driver: claudeDriver,
-              status: "ready",
-              enabled: true,
-              installed: true,
-              auth: { status: "authenticated", type: "max" },
-              checkedAt,
-              version: "1.0.0",
-              models: [],
-              slashCommands: [],
-              skills: [],
-            }) as const satisfies ServerProvider;
-          // The test clock starts at the epoch, so the failure below is recorded at 0.
-          const probe = yield* Ref.make<ServerProvider>(probeAt("1970-01-01T00:00:00.000Z"));
-          const instance = {
-            instanceId: claudeInstanceId,
+      const claudeDriver = ProviderDriverKind.make("claudeAgent");
+      const claudeInstanceId = ProviderInstanceId.make("claude-2");
+      const probeAt = (checkedAt: string) =>
+        ({
+          instanceId: claudeInstanceId,
+          driver: claudeDriver,
+          status: "ready",
+          enabled: true,
+          installed: true,
+          auth: { status: "authenticated", type: "max", label: "private-account" },
+          checkedAt,
+          version: "1.0.0",
+          models: [{ slug: "test", name: "test", isCustom: false, capabilities: null }],
+          slashCommands: [],
+          skills: [],
+        }) as const satisfies ServerProvider;
+      const siblingId = ProviderInstanceId.make("claude-3");
+      const encodeSnapshot = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+      const makeSignInFixture = Effect.gen(function* () {
+        yield* TestClock.setTime(0);
+        const fs = yield* FileSystem.FileSystem;
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-sign-in-" });
+        // The test clock starts at the epoch, so the failure below is recorded at 0.
+        const probe = yield* Ref.make<ServerProvider>(probeAt("1970-01-01T00:00:00.000Z"));
+        const instance = {
+          instanceId: claudeInstanceId,
+          driverKind: claudeDriver,
+          continuationIdentity: {
             driverKind: claudeDriver,
-            continuationIdentity: {
-              driverKind: claudeDriver,
-              continuationKey: "claudeAgent:instance:claude-2",
-            },
-            displayName: undefined,
-            enabled: true,
-            snapshot: {
-              resolveMaintenance: () =>
-                Effect.succeed(
-                  makeManualOnlyProviderMaintenanceCapabilities({
-                    provider: claudeDriver,
-                    packageName: null,
-                  }),
-                ),
-              getSnapshot: Ref.get(probe),
-              refresh: Ref.get(probe),
-              streamChanges: Stream.empty,
-              applyUsageLimits: () => Effect.void,
-            },
-            orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
-            textGeneration: {} as ProviderInstance["textGeneration"],
-          } satisfies ProviderInstance;
-          const instanceRegistryLayer = Layer.succeed(
-            ProviderInstanceRegistry.ProviderInstanceRegistry,
-            {
-              getInstance: (instanceId) =>
-                Effect.succeed(instanceId === claudeInstanceId ? instance : undefined),
-              listInstances: Effect.succeed([instance]),
-              listUnavailable: Effect.succeed([]),
-              streamChanges: Stream.empty,
-              subscribeChanges: Effect.flatMap(PubSub.unbounded<void>(), (pubsub) =>
-                PubSub.subscribe(pubsub),
-              ),
-            },
-          );
-          const scope = yield* Scope.make();
-          yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void));
-          const runtimeServices = yield* Layer.build(
-            ProviderRegistryLive.pipe(
-              Layer.provideMerge(instanceRegistryLayer),
-              Layer.provideMerge(
-                ServerConfig.layerTest(process.cwd(), {
-                  prefix: "t3-provider-registry-sign-in-failure-",
+            continuationKey: "claudeAgent:instance:claude-2",
+          },
+          displayName: undefined,
+          enabled: true,
+          snapshot: {
+            resolveMaintenance: () =>
+              Effect.succeed(
+                makeManualOnlyProviderMaintenanceCapabilities({
+                  provider: claudeDriver,
+                  packageName: null,
                 }),
               ),
-              Layer.provideMerge(BackgroundPolicyAlwaysRunLayer),
-              Layer.provideMerge(NodeServices.layer),
+            getSnapshot: Ref.get(probe),
+            refresh: Ref.get(probe),
+            streamChanges: Stream.empty,
+            applyUsageLimits: () => Effect.void,
+          },
+          orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+          textGeneration: {} as ProviderInstance["textGeneration"],
+        } satisfies ProviderInstance;
+        const siblingProbe = Ref.get(probe).pipe(
+          Effect.map((snapshot) => ({ ...snapshot, instanceId: siblingId })),
+        );
+        const sibling = {
+          ...instance,
+          instanceId: siblingId,
+          continuationIdentity: {
+            driverKind: claudeDriver,
+            continuationKey: "claudeAgent:instance:claude-3",
+          },
+          snapshot: { ...instance.snapshot, getSnapshot: siblingProbe, refresh: siblingProbe },
+        };
+        const instances = [instance, sibling];
+        const instanceRegistryLayer = Layer.succeed(
+          ProviderInstanceRegistry.ProviderInstanceRegistry,
+          {
+            getInstance: (instanceId) =>
+              Effect.succeed(instances.find((candidate) => candidate.instanceId === instanceId)),
+            listInstances: Effect.succeed(instances),
+            listUnavailable: Effect.succeed([]),
+            streamChanges: Stream.empty,
+            subscribeChanges: Effect.flatMap(PubSub.unbounded<void>(), (pubsub) =>
+              PubSub.subscribe(pubsub),
             ),
-          ).pipe(Scope.provide(scope));
+          },
+        );
+        const start = Effect.gen(function* () {
+          const services = yield* Layer.build(
+            ProviderRegistryLive.pipe(
+              Layer.provide(instanceRegistryLayer),
+              Layer.provide(ServerConfig.layerTest(process.cwd(), baseDir)),
+              Layer.provide(BackgroundPolicyAlwaysRunLayer),
+            ),
+          );
+          return yield* ProviderRegistry.ProviderRegistry.pipe(Effect.provide(services));
+        });
+        const filePath = yield* resolveProviderStatusCachePath({
+          cacheDir: (yield* Path.Path).join(baseDir, "caches"),
+          instanceId: claudeInstanceId,
+        });
+        return { probe, start, filePath, fs };
+      });
 
-          yield* Effect.gen(function* () {
-            const registry = yield* ProviderRegistry.ProviderRegistry;
-            const read = (providers: ReadonlyArray<ServerProvider>) => {
-              const provider = providers.find((p) => p.instanceId === claudeInstanceId);
-              return {
-                status: provider?.status,
-                auth: provider?.auth.status,
-                message: provider?.message,
-              };
-            };
-            const expired = "OAuth session expired and could not be refreshed";
-            const signedOut: ReturnType<typeof read> = {
-              status: "error",
-              auth: "unauthenticated",
-              message: expired,
-            };
-            const signedIn: ReturnType<typeof read> = {
-              status: "ready",
-              auth: "authenticated",
-              message: undefined,
-            };
+      // Exercise the real target resolver. Capture the command at the dispatch
+      // boundary and return no events so no child or provider is ever started.
+      const route = (providers: readonly ServerProvider[], pinned = false) =>
+        Effect.gen(function* () {
+          const threadId = ThreadId.make("thread:test-parent");
+          const parent = {
+            thread: {
+              id: threadId,
+              modelSelection: { instanceId: claudeInstanceId, model: "test" },
+              runtimeMode: "full-access",
+              interactionMode: "default",
+            },
+            runs: [
+              {
+                id: "run:test",
+                status: "running",
+                rootNodeId: "node:test",
+                providerInstanceId: claudeInstanceId,
+              },
+            ],
+          } as unknown as OrchestrationV2ThreadProjection;
+          let selected: ProviderInstanceId | undefined;
+          const dependencies = Layer.mergeAll(
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadRecords: () => Effect.succeed(parent),
+              dispatch: (command) => {
+                if (command.type === "delegated_task.request")
+                  selected = command.modelSelection.instanceId;
+                return Effect.succeed({ sequence: 1, storedEvents: [] });
+              },
+            }),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed(providers),
+            }),
+            Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+              list: () => Effect.succeed(providers.map((provider) => provider.instanceId)),
+            }),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+          const error = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+            Effect.flatMap((service) =>
+              service.delegateTask(
+                {
+                  environmentId: EnvironmentId.make("environment:test"),
+                  threadId,
+                  providerSessionId: "test",
+                  providerInstanceId: claudeInstanceId,
+                  capabilities: new Set(["orchestration"]),
+                  issuedAt: 1,
+                },
+                {
+                  task: "Check routing",
+                  target: pinned
+                    ? { providerInstanceId: claudeInstanceId }
+                    : { driverKind: claudeDriver },
+                  mode: "async",
+                  clientRequestId: "test",
+                },
+              ),
+            ),
+            Effect.flip,
+            Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provide(dependencies))),
+          );
+          return selected ?? error.code;
+        });
 
-            assert.deepStrictEqual(
-              read(yield* registry.refreshInstance(claudeInstanceId)),
-              signedIn,
-            );
-
-            yield* registry.setSignInFailure({
+      const markFailure = (registry: ProviderRegistry.ProviderRegistry["Service"], code: string) =>
+        isSignInFailureCode(code)
+          ? registry.setSignInFailure({
               instanceId: claudeInstanceId,
-              failure: { message: expired },
-            });
-            assert.deepStrictEqual(read(yield* registry.getProviders), signedOut);
+              failure: { message: "private-refusal" },
+            })
+          : Effect.void;
 
-            // The probe only proves the CLI starts; inside the hold it does not clear the record.
-            yield* Ref.set(probe, probeAt("1970-01-01T00:30:00.000Z"));
-            assert.deepStrictEqual(
-              read(yield* registry.refreshInstance(claudeInstanceId)),
-              signedOut,
-            );
+      for (const status of ["ready", "error"] as const) {
+        for (const age of [2_409_737, 3_599_999]) {
+          it.effect(`holds sign-in refusal across cached ${status} restart at ${age} ms`, () =>
+            Effect.gen(function* () {
+              const { start, probe, fs, filePath } = yield* makeSignInFixture;
+              yield* Effect.scoped(
+                Effect.gen(function* () {
+                  const live = yield* start;
+                  yield* markFailure(live, "claude_access_denied");
+                  yield* TestClock.setTime(age);
+                  yield* Ref.set(probe, probeAt(DateTime.formatIso(DateTime.makeUnsafe(age))));
+                  assert.equal(
+                    yield* route(yield* live.refreshInstance(claudeInstanceId), true),
+                    "provider_unavailable",
+                  );
+                }),
+              );
+              const raw = yield* fs.readFileString(filePath);
+              const cached = yield* readProviderStatusCache(filePath);
+              assert.isDefined(cached);
+              yield* fs.writeFileString(
+                filePath,
+                yield* encodeSnapshot({
+                  ...cached,
+                  status,
+                  auth: { status: status === "ready" ? "authenticated" : "unauthenticated" },
+                }),
+              );
+              const restored = yield* start;
+              const providers = yield* restored.refreshInstance(claudeInstanceId);
+              const alone = providers.filter(
+                (provider) => provider.instanceId === claudeInstanceId,
+              );
+              assert.deepStrictEqual(
+                [yield* route(providers, true), yield* route(providers), yield* route(alone)],
+                ["provider_unavailable", siblingId, "provider_unavailable"],
+              );
+              assert.strictEqual(cached.signInFailedAt, 0);
+              assert.notInclude(raw, "private-refusal");
+              assert.notInclude(raw, "private-account");
+              yield* TestClock.setTime(3_600_000);
+              yield* Ref.set(probe, probeAt("1970-01-01T01:00:00.000Z"));
+              assert.equal(
+                yield* route(yield* restored.refreshInstance(claudeInstanceId), true),
+                claudeInstanceId,
+              );
+            }),
+          );
+        }
+      }
 
-            yield* Ref.set(
-              probe,
-              probeAt(DateTime.formatIso(DateTime.makeUnsafe(SIGN_IN_FAILURE_HOLD_MS + 60_000))),
-            );
-            assert.deepStrictEqual(
-              read(yield* registry.refreshInstance(claudeInstanceId)),
-              signedIn,
-            );
+      it.effect("clears a restored refusal on completion and keeps it cleared after restart", () =>
+        Effect.gen(function* () {
+          const { start } = yield* makeSignInFixture;
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              yield* markFailure(yield* start, "claude_access_denied");
+            }),
+          );
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const restored = yield* start;
+              assert.equal(
+                yield* route(yield* restored.getProviders, true),
+                "provider_unavailable",
+              );
+              yield* restored.setSignInFailure({ instanceId: claudeInstanceId, failure: null });
+              assert.equal(yield* route(yield* restored.getProviders, true), claudeInstanceId);
+            }),
+          );
+          const restarted = yield* start;
+          assert.equal(yield* route(yield* restarted.getProviders, true), claudeInstanceId);
+        }),
+      );
 
-            // A turn that succeeds clears it at once, without waiting for a probe.
-            yield* registry.setSignInFailure({
-              instanceId: claudeInstanceId,
-              failure: { message: expired },
-            });
-            assert.deepStrictEqual(read(yield* registry.getProviders), signedOut);
-            yield* registry.setSignInFailure({ instanceId: claudeInstanceId, failure: null });
-            assert.deepStrictEqual(read(yield* registry.getProviders), signedIn);
-          }).pipe(Effect.provide(runtimeServices));
+      it.effect("does not hold a generic HTTP 403 across restart", () =>
+        Effect.gen(function* () {
+          const { start } = yield* makeSignInFixture;
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const live = yield* start;
+              yield* markFailure(live, "api_error_403");
+              assert.equal(yield* route(yield* live.getProviders, true), claudeInstanceId);
+            }),
+          );
+          const restarted = yield* start;
+          assert.equal(yield* route(yield* restarted.getProviders, true), claudeInstanceId);
+        }),
+      );
+
+      for (const field of ["instanceId", "driver"] as const) {
+        it.effect(`ignores a cached refusal with a mismatched ${field}`, () =>
+          Effect.gen(function* () {
+            const { start, fs, filePath } = yield* makeSignInFixture;
+            yield* Effect.scoped(
+              Effect.gen(function* () {
+                yield* markFailure(yield* start, "claude_access_denied");
+              }),
+            );
+            const cached = yield* readProviderStatusCache(filePath);
+            assert.isDefined(cached);
+            yield* fs.writeFileString(
+              filePath,
+              yield* encodeSnapshot({ ...cached, [field]: "other" }),
+            );
+            const restarted = yield* start;
+            assert.equal(yield* route(yield* restarted.getProviders, true), claudeInstanceId);
+          }),
+        );
+      }
+
+      it.effect("holds a sign-in failure from a real turn over probes that still pass", () =>
+        Effect.gen(function* () {
+          const { start, probe } = yield* makeSignInFixture;
+          const registry = yield* start;
+          const read = (providers: ReadonlyArray<ServerProvider>) => {
+            const provider = providers.find((p) => p.instanceId === claudeInstanceId);
+            return {
+              status: provider?.status,
+              auth: provider?.auth.status,
+              message: provider?.message,
+            };
+          };
+          const expired = "OAuth session expired and could not be refreshed";
+          const signedOut: ReturnType<typeof read> = {
+            status: "error",
+            auth: "unauthenticated",
+            message: expired,
+          };
+          const signedIn: ReturnType<typeof read> = {
+            status: "ready",
+            auth: "authenticated",
+            message: undefined,
+          };
+
+          assert.deepStrictEqual(read(yield* registry.refreshInstance(claudeInstanceId)), signedIn);
+
+          yield* registry.setSignInFailure({
+            instanceId: claudeInstanceId,
+            failure: { message: expired },
+          });
+          assert.deepStrictEqual(read(yield* registry.getProviders), signedOut);
+
+          // The probe only proves the CLI starts; inside the hold it does not clear the record.
+          yield* Ref.set(probe, probeAt("1970-01-01T00:30:00.000Z"));
+          assert.deepStrictEqual(
+            read(yield* registry.refreshInstance(claudeInstanceId)),
+            signedOut,
+          );
+
+          yield* Ref.set(
+            probe,
+            probeAt(DateTime.formatIso(DateTime.makeUnsafe(SIGN_IN_FAILURE_HOLD_MS + 60_000))),
+          );
+          assert.deepStrictEqual(read(yield* registry.refreshInstance(claudeInstanceId)), signedIn);
+
+          // A turn that succeeds clears it at once, without waiting for a probe.
+          yield* registry.setSignInFailure({
+            instanceId: claudeInstanceId,
+            failure: { message: expired },
+          });
+          assert.deepStrictEqual(read(yield* registry.getProviders), signedOut);
+          yield* registry.setSignInFailure({ instanceId: claudeInstanceId, failure: null });
+          assert.deepStrictEqual(read(yield* registry.getProviders), signedIn);
         }),
       );
 

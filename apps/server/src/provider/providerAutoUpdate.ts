@@ -368,9 +368,17 @@ export const readBusyInstanceIdsFromProjections = (sql: SqlClient.SqlClient) =>
       WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
         AND status IN ('starting', 'running')
       UNION
-      SELECT json_extract(payload_json, '$.providerInstanceId') AS instance_id
+      SELECT provider_instance_id AS instance_id
       FROM orchestration_v2_projection_provider_sessions
       WHERE status IN ('starting', 'running')
+        AND provider_instance_id IS NOT NULL
+      UNION
+      SELECT CASE WHEN json_valid(payload_json)
+        THEN json_extract(payload_json, '$.providerInstanceId')
+      END AS instance_id
+      FROM orchestration_v2_projection_provider_sessions
+      WHERE status IN ('starting', 'running')
+        AND provider_instance_id IS NULL
     `;
     return new Set(rows.flatMap((row) => (row.instance_id ? [row.instance_id] : [])));
   }).pipe(Effect.mapError((cause) => new ProviderAutoUpdateBusyReadError({ cause })));

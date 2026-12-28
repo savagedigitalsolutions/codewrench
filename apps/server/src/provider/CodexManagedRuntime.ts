@@ -187,5 +187,11 @@ export const makeCodexManagedRuntime = Effect.fn("makeCodexManagedRuntime")(func
       revision: credentials.accessToken,
     } satisfies CodexEffectiveRuntime;
   });
-  return { auth, resolve, installation, homePath, homeLayout };
+  const refreshToken = Effect.gen(function* () {
+    const credentials = yield* auth.forceRefresh;
+    yield* fs.makeDirectory(homePath, { recursive: true }).pipe(Effect.ignore);
+    yield* writeToken(credentials.accessToken, true).pipe(Effect.ignore);
+    return credentials;
+  });
+  return { auth, resolve, refreshToken, installation, homePath, homeLayout };
 });

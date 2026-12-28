@@ -1,5 +1,9 @@
 import {
+  COMPUTER_CLIPBOARD_MAX_IMAGE_BYTES,
+  COMPUTER_CLIPBOARD_MAX_TEXT_BYTES,
   ContextMenuItemSchema,
+  type DesktopClipboardContent,
+  type DesktopClipboardWriteInput,
   OpenThreadWindowInput,
   DesktopAppBrandingSchema,
   DesktopEnvironmentBootstrapSchema,
@@ -477,5 +481,131 @@ export const checkSystemPermission = DesktopIpc.makeIpcMethod({
     if (environment.platform !== "darwin") return false;
     const check = yield* safariPermissionCheck;
     return yield* Effect.promise(check);
+  }),
+});
+
+const DesktopClipboardContentSchema = Schema.Union([
+  Schema.Struct({ kind: Schema.Literal("empty") }),
+  Schema.Struct({ kind: Schema.Literal("text"), text: Schema.String }),
+  Schema.Struct({
+    kind: Schema.Literal("image"),
+    mimeType: Schema.Literal("image/png"),
+    imagePngBase64: Schema.String,
+  }),
+]);
+
+const DesktopClipboardWriteInputSchema = Schema.Union([
+  Schema.Struct({ kind: Schema.Literal("text"), text: Schema.String }),
+  Schema.Struct({ kind: Schema.Literal("image"), imagePngBase64: Schema.String }),
+]);
+
+export async function readElectronClipboard(
+  clipboardApi: Pick<Electron.Clipboard, "readText" | "read"> = Electron.clipboard,
+  createImageFromBuffer: (buf: Buffer) => Pick<Electron.NativeImage, "isEmpty" | "toPNG"> = (buf) =>
+    Electron.nativeImage.createFromBuffer(buf),
+): Promise<DesktopClipboardContent> {
+  const text = await clipboardApi.readText().catch(() => "");
+  if (text.length > 0 && Buffer.byteLength(text, "utf8") <= COMPUTER_CLIPBOARD_MAX_TEXT_BYTES) {
+    return { kind: "text", text };
+  }
+
+  const items = await clipboardApi.read().catch(() => [] as Electron.ClipboardItem[]);
+  for (const item of items) {
+    const preferredImageType = item.types.includes("image/png")
+      ? "image/png"
+      : item.types.find((type) => type.startsWith("image/"));
+    if (preferredImageType === undefined) continue;
+    try {
+      const value = await item.getType(preferredImageType);
+      if (!("arrayBuffer" in value)) continue;
+      const raw = Buffer.from(await value.arrayBuffer());
+      if (raw.length === 0) continue;
+      let pngBytes: Buffer = raw;
+      if (preferredImageType !== "image/png") {
+        const converted = createImageFromBuffer(raw);
+        if (converted.isEmpty()) continue;
+        pngBytes = converted.toPNG();
+      }
+      if (pngBytes.length > 0 && pngBytes.length <= COMPUTER_CLIPBOARD_MAX_IMAGE_BYTES) {
+        return {
+          kind: "image",
+          mimeType: "image/png",
+          imagePngBase64: pngBytes.toString("base64"),
+        };
+      }
+    } catch {
+      // Ignore unreadable clipboard representations and try the next item.
+    }
+  }
+
+  return { kind: "empty" };
+}
+
+export async function writeElectronClipboard(
+  input: DesktopClipboardWriteInput,
+  deps: {
+    readonly clipboardApi?: Pick<Electron.Clipboard, "writeText" | "write">;
+    readonly createImageFromBuffer?: (
+      buf: Buffer,
+    ) => Pick<Electron.NativeImage, "isEmpty" | "toPNG">;
+    readonly createClipboardItem?: (items: Record<string, Blob | string>) => Electron.ClipboardItem;
+  } = {},
+): Promise<void> {
+  const clipboardApi = deps.clipboardApi ?? Electron.clipboard;
+  if (input.kind === "text") {
+    if (Buffer.byteLength(input.text, "utf8") > COMPUTER_CLIPBOARD_MAX_TEXT_BYTES) {
+      return;
+    }
+    await clipboardApi.writeText(input.text);
+    return;
+  }
+
+  const raw = Buffer.from(input.imagePngBase64, "base64");
+  if (raw.length === 0 || raw.length > COMPUTER_CLIPBOARD_MAX_IMAGE_BYTES) {
+    return;
+  }
+  const createImage =
+    deps.createImageFromBuffer ?? ((buf: Buffer) => Electron.nativeImage.createFromBuffer(buf));
+  const image = createImage(raw);
+  if (image.isEmpty()) {
+    return;
+  }
+  const pngBytes = image.toPNG();
+  if (pngBytes.length === 0 || pngBytes.length > COMPUTER_CLIPBOARD_MAX_IMAGE_BYTES) {
+    return;
+  }
+  const makeItem =
+    deps.createClipboardItem ??
+    ((items: Record<string, Blob | string>) => new Electron.ClipboardItem(items));
+  await clipboardApi.write([
+    makeItem({
+      "image/png": new Blob([Uint8Array.from(pngBytes)], { type: "image/png" }),
+    }),
+  ]);
+}
+
+export const readClipboard = DesktopIpc.makeIpcMethod({
+  channel: IpcChannels.READ_CLIPBOARD_CHANNEL,
+  payload: Schema.Undefined,
+  result: DesktopClipboardContentSchema,
+  handler: Effect.fn("desktop.ipc.window.readClipboard")(function* (_input, event) {
+    if (event !== undefined && (!event.senderFrame || event.senderFrame.parent !== null)) {
+      return { kind: "empty" as const };
+    }
+    return yield* Effect.promise(() =>
+      readElectronClipboard().catch(() => ({ kind: "empty" as const })),
+    );
+  }),
+});
+
+export const writeClipboard = DesktopIpc.makeIpcMethod({
+  channel: IpcChannels.WRITE_CLIPBOARD_CHANNEL,
+  payload: DesktopClipboardWriteInputSchema,
+  result: Schema.Void,
+  handler: Effect.fn("desktop.ipc.window.writeClipboard")(function* (input, event) {
+    if (event !== undefined && (!event.senderFrame || event.senderFrame.parent !== null)) {
+      return;
+    }
+    yield* Effect.promise(() => writeElectronClipboard(input).catch(() => undefined));
   }),
 });

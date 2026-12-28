@@ -34,6 +34,10 @@
         "src/bin.ts!",
         "src/claude-history-worker.ts!",
         "scripts/cli.ts",
+        "scripts/computerPlanner/worker.mjs",
+        "scripts/evaluate-computer-planner.ts",
+        "scripts/evaluate-computer-planner-double.ts",
+        "scripts/evaluate-computer-planner-final.ts",
         "scripts/evaluate-jev-routing.ts",
         "scripts/evaluate-thread-titles.ts",
         "scripts/measure-pr-preview.ts",
@@ -42,7 +46,11 @@
         "scripts/verify-agents-compat.ts",
         "scripts/verify-background-live.ts",
         "scripts/verify-sidebar-text-size-compat.ts",
+        "scripts/voiceDesktop/build.ts",
+        "scripts/voiceDesktop/driver.ts",
+        "scripts/voiceDesktop/speaker-check.ts",
         "src/provider/testFixtures/*.mjs",
+        "src/voice/testFixtures/*.mjs",
       ],
       // Keep the transitive Effect runtime pinned for standalone npm installs.
       // The Vite+ web build prerequisite.
@@ -63,6 +71,7 @@
         "src/preview-pick-preload.ts!",
         "src/preview-pip-preload.ts!",
         "src/mac-permission-preload.ts!",
+        "src/director-overlay-preload.ts!",
         "src/preview/Annotation.css!",
         // Invoked directly with Electron for opt-in native focus regression checks.
         "src/preview/AutomationFocus.native.cjs",
@@ -87,7 +96,8 @@
         "index.ts!",
         "fingerprint.config.js",
         "plugins/*.cjs",
-        "scripts/generate-device-stream.mts",
+        "scripts/generate-webview-scripts.mts",
+        "src/features/computers/computer-screen.browser.ts!",
         "src/features/devices/device-stream.browser.ts!",
       ],
       // Fonts are configured as asset paths; Expo autolinks the native packages.

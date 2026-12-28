@@ -98,7 +98,6 @@ import { ProviderInstanceCard } from "./ProviderInstanceCard";
 import { UsageProviderSettings } from "./UsageProviderSettings";
 import { ProviderSetupSection, readAntigravityAuthMethod } from "./ProviderSetupSection";
 import { ProviderAuthenticationSection } from "./ProviderAuthenticationSection";
-import { canCheckProviderAgain } from "../chat/ProviderStatusBanner";
 import { ClaudeAccountSection } from "./ClaudeAccountSection";
 import { findSharedClaudeConfigDir } from "./claudeConfigDir.logic";
 import { CodexSetupSection, CodexManagedRuntimeFields } from "./CodexSetupSection";
@@ -642,6 +641,8 @@ export function EnvironmentProviderSettings({
     reportFailure: false,
   });
   const [isRefreshingProviders, setIsRefreshingProviders] = useState(false);
+  const [checkingProviderInstanceId, setCheckingProviderInstanceId] =
+    useState<ProviderInstanceId | null>(null);
   const [isAddInstanceDialogOpen, setIsAddInstanceDialogOpen] = useState(false);
   const [removalTarget, setRemovalTarget] = useState<InstanceRow | null>(null);
   const [isRemovingProvider, setIsRemovingProvider] = useState(false);
@@ -738,6 +739,29 @@ export function EnvironmentProviderSettings({
       }
     })();
   }, [environmentId, refreshServerProviders]);
+
+  const checkProviderAgain = useCallback(
+    async (instanceId: ProviderInstanceId) => {
+      setCheckingProviderInstanceId(instanceId);
+      try {
+        const result = await refreshServerProviders({
+          environmentId,
+          input: { instanceId, releaseHolds: true },
+        });
+        if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+          console.warn("Failed to check provider again", {
+            operation: "check-provider-again",
+            environmentId,
+            instanceId,
+            ...safeErrorLogAttributes(squashAtomCommandFailure(result)),
+          });
+        }
+      } finally {
+        setCheckingProviderInstanceId((current) => (current === instanceId ? null : current));
+      }
+    },
+    [environmentId, refreshServerProviders],
+  );
 
   const runProviderUpdate = useCallback(
     async (
@@ -1103,6 +1127,110 @@ export function EnvironmentProviderSettings({
       (instance) => providerConfigString(instance.config, "homePath") ?? "",
     );
 
+    const providerSetupSection =
+      mode === "editor" && row.driver === "antigravity" ? (
+        <ProviderSetupSection
+          environmentId={environmentId}
+          environmentLabel={environmentLabel}
+          instanceId={row.instanceId}
+          provider={liveProvider}
+          binaryPath={configuredBinaryPath(row.instance.config)}
+          authMethod={readAntigravityAuthMethod(row.instance.config)}
+          enabled={resolveProviderInstanceEnabled(row.instance)}
+          readOnly={readOnly}
+          onEnable={() => updateProviderInstance(row, { ...row.instance, enabled: true })}
+        />
+      ) : mode === "editor" &&
+        row.driver === "codex" &&
+        readCodexSetupMode(row.instance.config) === "managed" ? (
+        <CodexSetupSection
+          environmentId={environmentId}
+          instanceId={row.instanceId}
+          provider={liveProvider}
+          mode={readCodexSetupMode(row.instance.config)}
+          enabled={resolveProviderInstanceEnabled(row.instance)}
+          readOnly={readOnly}
+          onModeChange={(setupMode) =>
+            updateProviderInstance(row, {
+              ...row.instance,
+              enabled: true,
+              config: {
+                ...(row.instance.config !== null && typeof row.instance.config === "object"
+                  ? row.instance.config
+                  : {}),
+                enabled: true,
+                setupMode,
+              },
+            })
+          }
+        />
+      ) : mode === "editor" && row.driver === "claudeAgent" && claudeHomePath !== null ? (
+        // Claude signs in through its own CLI, so the account row is the
+        // sign-in control and the config directory below it is the account
+        // it lands in. Both are needed to answer "which login is this?".
+        <>
+          {liveProvider?.setup?.canAuthenticate ? (
+            <ProviderAuthenticationSection
+              key={`${environmentId}:${row.instanceId}`}
+              environmentId={environmentId}
+              environmentLabel={environmentLabel}
+              instanceId={row.instanceId}
+              provider={liveProvider}
+              readOnly={readOnly}
+            />
+          ) : null}
+          <ClaudeAccountSection
+            homePath={claudeHomePath}
+            sharedWith={sharedClaudeLogin}
+            platformOs={platformOs}
+            existingConfigDirs={configuredClaudeConfigDirs}
+          />
+        </>
+      ) : mode === "editor" &&
+        !readOnly &&
+        liveProvider &&
+        (liveProvider.setup?.canAuthenticate ||
+          (liveProvider.driver === "acpRegistry" && liveProvider.installed)) ? (
+        <ProviderAuthenticationSection
+          key={`${environmentId}:${row.instanceId}`}
+          environmentId={environmentId}
+          environmentLabel={environmentLabel}
+          instanceId={row.instanceId}
+          provider={liveProvider}
+          readOnly={readOnly}
+        />
+      ) : mode === "editor" &&
+        !readOnly &&
+        row.driver === "cursor" &&
+        liveProvider?.setup?.canAuthenticate === false ? (
+        <SettingsRow
+          title="Cursor account"
+          description="Using CURSOR_API_KEY. Remove it from this provider's environment to use browser sign-in."
+        />
+      ) : null;
+
+    const checkAgainSection =
+      mode === "editor" &&
+      !readOnly &&
+      liveProvider &&
+      liveProvider.enabled &&
+      liveProvider.installed ? (
+        <SettingsRow
+          title="Signed in again or plan reset?"
+          description="Clears the old sign-in error and stored limit, then checks the account."
+          control={
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={checkingProviderInstanceId === row.instanceId}
+              onClick={() => void checkProviderAgain(row.instanceId)}
+            >
+              {checkingProviderInstanceId === row.instanceId ? "Checking…" : "Check again"}
+            </Button>
+          }
+        />
+      ) : null;
+
     return (
       <ProviderInstanceCard
         key={row.instanceId}
@@ -1131,105 +1259,11 @@ export function EnvironmentProviderSettings({
           ) : undefined
         }
         setup={
-          mode === "editor" && row.driver === "antigravity" ? (
-            <ProviderSetupSection
-              environmentId={environmentId}
-              environmentLabel={environmentLabel}
-              instanceId={row.instanceId}
-              provider={liveProvider}
-              binaryPath={configuredBinaryPath(row.instance.config)}
-              authMethod={readAntigravityAuthMethod(row.instance.config)}
-              enabled={resolveProviderInstanceEnabled(row.instance)}
-              readOnly={readOnly}
-              onEnable={() => updateProviderInstance(row, { ...row.instance, enabled: true })}
-            />
-          ) : mode === "editor" &&
-            row.driver === "codex" &&
-            readCodexSetupMode(row.instance.config) === "managed" ? (
-            <CodexSetupSection
-              environmentId={environmentId}
-              instanceId={row.instanceId}
-              provider={liveProvider}
-              mode={readCodexSetupMode(row.instance.config)}
-              enabled={resolveProviderInstanceEnabled(row.instance)}
-              readOnly={readOnly}
-              onModeChange={(setupMode) =>
-                updateProviderInstance(row, {
-                  ...row.instance,
-                  enabled: true,
-                  config: {
-                    ...(row.instance.config !== null && typeof row.instance.config === "object"
-                      ? row.instance.config
-                      : {}),
-                    enabled: true,
-                    setupMode,
-                  },
-                })
-              }
-            />
-          ) : mode === "editor" && row.driver === "claudeAgent" && claudeHomePath !== null ? (
-            // Claude signs in through its own CLI, so the account row is the
-            // sign-in control and the config directory below it is the account
-            // it lands in. Both are needed to answer "which login is this?".
+          providerSetupSection || checkAgainSection ? (
             <>
-              {liveProvider?.setup?.canAuthenticate ? (
-                <ProviderAuthenticationSection
-                  key={`${environmentId}:${row.instanceId}`}
-                  environmentId={environmentId}
-                  environmentLabel={environmentLabel}
-                  instanceId={row.instanceId}
-                  provider={liveProvider}
-                  readOnly={readOnly}
-                />
-              ) : null}
-              {liveProvider && !readOnly && canCheckProviderAgain(liveProvider) ? (
-                <SettingsRow
-                  title="Signed in again or plan reset?"
-                  description="Clears the old sign-in error and stored limit, then checks the account."
-                  control={
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() =>
-                        void refreshServerProviders({
-                          environmentId,
-                          input: { instanceId: row.instanceId, releaseHolds: true },
-                        })
-                      }
-                    >
-                      Check again
-                    </Button>
-                  }
-                />
-              ) : null}
-              <ClaudeAccountSection
-                homePath={claudeHomePath}
-                sharedWith={sharedClaudeLogin}
-                platformOs={platformOs}
-                existingConfigDirs={configuredClaudeConfigDirs}
-              />
+              {providerSetupSection}
+              {checkAgainSection}
             </>
-          ) : mode === "editor" &&
-            !readOnly &&
-            liveProvider &&
-            (liveProvider.setup?.canAuthenticate ||
-              (liveProvider.driver === "acpRegistry" && liveProvider.installed)) ? (
-            <ProviderAuthenticationSection
-              key={`${environmentId}:${row.instanceId}`}
-              environmentId={environmentId}
-              environmentLabel={environmentLabel}
-              instanceId={row.instanceId}
-              provider={liveProvider}
-              readOnly={readOnly}
-            />
-          ) : mode === "editor" &&
-            !readOnly &&
-            row.driver === "cursor" &&
-            liveProvider?.setup?.canAuthenticate === false ? (
-            <SettingsRow
-              title="Cursor account"
-              description="Using CURSOR_API_KEY. Remove it from this provider's environment to use browser sign-in."
-            />
           ) : null
         }
         onUpdate={(next) => {

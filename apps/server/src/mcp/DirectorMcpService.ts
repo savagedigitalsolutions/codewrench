@@ -26,12 +26,17 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import * as AgentDirector from "../agents/AgentDirector.ts";
+import { privateSources } from "../agents/agentBriefFacts.ts";
 import * as AgentGoals from "../agents/AgentGoals.ts";
 import * as AgentWorkspace from "../agents/AgentWorkspace.ts";
 import * as Sessions from "../director/DirectorSessions.ts";
 import { directorItemIdOfThread } from "../director/DirectorDispatch.ts";
 import { classifyDirectorMessage } from "../director/DirectorFrontDoor.ts";
-import { itemHardStop } from "../director/DirectorPolicy.ts";
+import { isClaudeAccount, isClaudeOnlyLane, privateLaneIds } from "../director/ClaudeOnlyLanes.ts";
+import { itemStopCheck } from "../director/DirectorPolicy.ts";
+import * as Evidence from "../director/Evidence.ts";
 import * as DirectorStore from "../director/DirectorStore.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as DirectorChatRequest from "./DirectorChatRequest.ts";
@@ -180,6 +185,8 @@ export class DirectorMcpService extends Context.Service<
         readonly initiativeId: string | null;
         readonly itemId: string | null;
         readonly ruleId?: string;
+        readonly message?: string;
+        readonly warning?: string;
       },
       OrchestratorMcpFailure
     >;
@@ -333,13 +340,36 @@ interface OwnerCaller {
 }
 type Caller = { readonly role: "director"; readonly board: DirectorBoard } | OwnerCaller;
 
+// Keep transcripts and private work out of external callers, including the Director.
+// The authenticated provider is checked separately when the caller is resolved.
+const canReadLane = (caller: Caller, lane: string | null | undefined) =>
+  !isClaudeOnlyLane(lane) || (caller.role === "owner" && caller.agentId === lane);
+
+const privateDenied = () => failure("capability_denied", "This work stays with its local owner.");
+
+const canReadItem = (
+  caller: Caller,
+  item: Pick<DirectorItem, "laneAgentId" | "requestedByAgentId">,
+) => canReadLane(caller, item.laneAgentId) && canReadLane(caller, item.requestedByAgentId);
+
 const make = Effect.gen(function* () {
   const sessions = yield* Sessions.DirectorSessions;
   const store = yield* DirectorStore.DirectorStore;
+  const evidence = yield* Evidence.Evidence;
   const agents = yield* AgentWorkspace.AgentWorkspace;
   const chat = yield* DirectorChatRequest.DirectorChatRequest;
   const threadsOpt = yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService);
   const goalsOpt = yield* Effect.serviceOption(AgentGoals.AgentGoals);
+  const sql = yield* Effect.serviceOption(SqlClient.SqlClient);
+  const directorOpt = yield* Effect.serviceOption(AgentDirector.AgentDirector);
+  // The board window omits older completed work. Never infer public access from absence.
+  const hiddenItem = (caller: Caller, id: DirectorItemId) =>
+    Effect.gen(function* () {
+      const record =
+        caller.board.items.find((item) => item.id === id) ??
+        (yield* store.inspectItem(id).pipe(Effect.mapError(boardFailure))).item;
+      return !canReadItem(caller, record);
+    });
 
   /**
    * Who is calling: the Director agent, a department owner (an agent with an organisation entry
@@ -362,6 +392,8 @@ const make = Effect.gen(function* () {
       const readFailure = () => failure("orchestration_error", "Could not read agents.");
       const owner = yield* agents.threadAgent(scope.threadId).pipe(Effect.mapError(readFailure));
       if (owner !== null && !owner.archived) {
+        if (isClaudeOnlyLane(owner.agentId) && !isClaudeAccount(scope.providerInstanceId))
+          return yield* privateDenied();
         if (board.directorAgentId !== null && owner.agentId === board.directorAgentId)
           return { role: "director", board } satisfies Caller;
         const agent = yield* agents.read(owner.agentId).pipe(Effect.mapError(readFailure));
@@ -408,7 +440,7 @@ const make = Effect.gen(function* () {
     spec: string,
   ) =>
     acceptance?.some((spec) => spec.kind === "owner_approval") &&
-    itemHardStop(`${title}. ${spec}`) === null
+    itemStopCheck({ title, spec }) === null
       ? Effect.fail(
           failure(
             "capability_denied",
@@ -421,13 +453,16 @@ const make = Effect.gen(function* () {
     resolveCaller(scope).pipe(
       Effect.map((caller) => {
         const { board } = caller;
-        const visible =
-          caller.role === "director"
-            ? board.items
-            : board.items.filter(
-                (item) =>
-                  item.laneAgentId === caller.agentId || item.requestedByAgentId === caller.agentId,
-              );
+        const hiddenInitiatives = new Set(
+          board.items.filter((item) => !canReadItem(caller, item)).map((item) => item.initiativeId),
+        );
+        const visible = board.items.filter(
+          (item) =>
+            canReadItem(caller, item) &&
+            (caller.role === "director" ||
+              item.laneAgentId === caller.agentId ||
+              item.requestedByAgentId === caller.agentId),
+        );
         const open = visible.filter(
           (item) => item.state !== "done" && item.state !== "failed" && item.state !== "cancelled",
         );
@@ -443,7 +478,9 @@ const make = Effect.gen(function* () {
           },
           initiatives: board.initiatives
             .filter(
-              (initiative) => initiative.status === "active" || initiative.status === "paused",
+              (initiative) =>
+                !hiddenInitiatives.has(initiative.id) &&
+                (initiative.status === "active" || initiative.status === "paused"),
             )
             .map(({ id, title, detail, status, priority, spentUsd }) => ({
               id,
@@ -534,6 +571,7 @@ const make = Effect.gen(function* () {
                   (rule.scope === "lane" && rule.laneAgentId === caller.agentId),
               );
         return visible.filter((rule) => {
+          if (!canReadLane(caller, rule.laneAgentId)) return false;
           if (input?.activeOnly === true && !rule.active) return false;
           if (input?.scope !== undefined && rule.scope !== input.scope) return false;
           if (input?.laneAgentId !== undefined && rule.laneAgentId !== input.laneAgentId)
@@ -546,6 +584,33 @@ const make = Effect.gen(function* () {
   const command: DirectorMcpService["Service"]["command"] = (scope, input) =>
     Effect.gen(function* () {
       const caller = yield* resolveCaller(scope);
+      if (
+        input._tag !== "item.create" &&
+        "laneAgentId" in input &&
+        !canReadLane(caller, input.laneAgentId)
+      )
+        return yield* privateDenied();
+      if ("ruleId" in input) {
+        const rule = caller.board.standingRules.find((candidate) => candidate.id === input.ruleId);
+        if (rule && !canReadLane(caller, rule.laneAgentId)) return yield* privateDenied();
+      }
+      if ("itemId" in input && (yield* hiddenItem(caller, input.itemId)))
+        return yield* privateDenied();
+      if (
+        "parentItemId" in input &&
+        input.parentItemId &&
+        (yield* hiddenItem(caller, input.parentItemId))
+      )
+        return yield* privateDenied();
+      if (
+        caller.role === "owner" &&
+        isClaudeOnlyLane(caller.agentId) &&
+        "laneAgentId" in input &&
+        input.laneAgentId !== undefined &&
+        input.laneAgentId !== caller.agentId &&
+        !(input._tag === "item.create" && input.laneAgentId === null)
+      )
+        return yield* privateDenied();
       if ("budgetCapUsd" in input && input.budgetCapUsd !== undefined)
         return yield* failure(
           "capability_denied",
@@ -563,6 +628,8 @@ const make = Effect.gen(function* () {
         initiativeId: result.initiativeId,
         itemId: result.itemId,
         ...(result.ruleId !== undefined && result.ruleId !== null ? { ruleId: result.ruleId } : {}),
+        ...(result.message !== undefined ? { message: result.message } : {}),
+        ...(result.warning !== undefined ? { warning: result.warning } : {}),
       };
     });
 
@@ -620,6 +687,12 @@ const make = Effect.gen(function* () {
       const caller = yield* resolveCaller(scope);
       const inspected = yield* store.inspectItem(itemId).pipe(Effect.mapError(boardFailure));
       const { item, initiative, recentEvents, standingRules } = inspected;
+      if (!canReadItem(caller, item)) return yield* privateDenied();
+      const privateInitiative =
+        initiative &&
+        caller.board.items.some(
+          (other) => other.initiativeId === initiative.id && !canReadItem(caller, other),
+        );
       if (
         caller.role === "owner" &&
         item.laneAgentId !== caller.agentId &&
@@ -699,7 +772,7 @@ const make = Effect.gen(function* () {
           createdAt: item.createdAt,
           updatedAt: item.updatedAt,
         },
-        initiative,
+        initiative: privateInitiative ? null : initiative,
         latestWorkerReport:
           reportEvent === undefined
             ? null
@@ -720,6 +793,7 @@ const make = Effect.gen(function* () {
       const caller = yield* resolveCaller(scope);
       if (caller.role !== "director")
         return yield* ownerDenied("answer or approve items on behalf of the Director");
+      if (yield* hiddenItem(caller, input.itemId)) return yield* privateDenied();
       const result = yield* store
         .command(
           {
@@ -738,6 +812,7 @@ const make = Effect.gen(function* () {
   const escalate: DirectorMcpService["Service"]["escalate"] = (scope, input) =>
     Effect.gen(function* () {
       const caller = yield* resolveCaller(scope);
+      if (yield* hiddenItem(caller, input.itemId)) return yield* privateDenied();
       if (caller.role === "owner") yield* ownLaneItem(caller, input.itemId);
       // A confirm_done card has its own answers (Looks Done, Run It Again, Cancel).
       const answers =
@@ -765,18 +840,21 @@ const make = Effect.gen(function* () {
         return yield* failure("orchestration_error", "Agent check-ins are not available.");
       const agentId = caller.role === "owner" ? caller.agentId : input?.agentId;
       const page = yield* goalsOpt.value
-        .listCheckIns({
-          ...(agentId === undefined ? {} : { agentId }),
-          ...(input?.status === undefined ? {} : { status: input.status }),
-          ...(input?.needsOwner === undefined ? {} : { needsOwner: input.needsOwner }),
-          limit: input?.limit ?? 25,
-        })
+        .listCheckIns(
+          {
+            ...(agentId === undefined ? {} : { agentId }),
+            ...(input?.status === undefined ? {} : { status: input.status }),
+            ...(input?.needsOwner === undefined ? {} : { needsOwner: input.needsOwner }),
+            limit: input?.limit ?? 25,
+          },
+          privateLaneIds.filter((id) => !canReadLane(caller, id)),
+        )
         .pipe(
           Effect.mapError((error) =>
             failure("orchestration_error", `Could not list check-ins (${error.reason}).`),
           ),
         );
-      return page.checkIns;
+      return page.checkIns.filter((check) => canReadLane(caller, check.agentId));
     });
 
   const checkInDismiss: DirectorMcpService["Service"]["checkInDismiss"] = (scope, input) =>
@@ -787,11 +865,14 @@ const make = Effect.gen(function* () {
         return yield* failure("orchestration_error", "Agent check-ins are not available.");
       const note = input.note?.trim() || "Dismissed by Director";
       return yield* goalsOpt.value
-        .reviewCheckIn({
-          id: input.checkInId,
-          action: "dismiss",
-          note,
-        })
+        .reviewCheckIn(
+          {
+            id: input.checkInId,
+            action: "dismiss",
+            note,
+          },
+          (id) => canReadLane(caller, id),
+        )
         .pipe(
           Effect.mapError((error) =>
             failure(
@@ -811,6 +892,20 @@ const make = Effect.gen(function* () {
           "evidence_submit is for Director workers, about the item their conversation was started for.",
         );
       const needsOwner = input.needsOwner?.trim() || null;
+      if (needsOwner === null) {
+        const item = yield* store.workerEvidence(itemId).pipe(Effect.mapError(boardFailure));
+        // Only explicit files are safe to check early. The kernel still verifies the full
+        // acceptance list after the run ends, including any files that changed since submission.
+        const files = item.acceptance.filter((spec) => spec.kind === "file");
+        if (item.state === "running" && files.length > 0) {
+          const result = yield* evidence.check({ acceptance: files, projectId: item.projectId });
+          if (result.verdict === "fail")
+            return yield* failure(
+              "invalid_request",
+              `Report not saved. ${result.detail} Write the missing evidence and retry evidence_submit in this turn before finishing.`,
+            );
+        }
+      }
       const answers =
         needsOwner === null
           ? { choices: [], warning: null }
@@ -842,13 +937,44 @@ const make = Effect.gen(function* () {
             ),
       ),
     );
+  // Session titles, pending requests and resume actions also belong to the private owner.
+  const sessionAccess = (scope: McpInvocationScope) =>
+    Effect.gen(function* () {
+      const board = yield* sessionBoard(scope);
+      const all = yield* agents.list.pipe(
+        Effect.mapError(() => failure("orchestration_error", "Could not read agents.")),
+      );
+      const unavailable = () =>
+        failure("orchestration_error", "Could not verify session ownership.");
+      const director = Option.isSome(directorOpt)
+        ? yield* directorOpt.value.snapshot.pipe(Effect.mapError(unavailable))
+        : null;
+      const shells = Option.isSome(threadsOpt)
+        ? (yield* threadsOpt.value
+            .getShellSnapshot({ location: "active" })
+            .pipe(Effect.mapError(unavailable))).threads
+        : [];
+      if (Option.isNone(sql)) return yield* unavailable();
+      const privateRecords = yield* privateSources(sql.value, all, director, shells).pipe(
+        Effect.mapError(unavailable),
+      );
+      const allowed = (id: ThreadId) => !privateRecords.thread(id);
+      return { board, allowed };
+    });
   return DirectorMcpService.of({
     sessions: (scope, id) =>
-      sessionBoard(scope).pipe(Effect.flatMap((board) => sessions.list(board, scope.threadId, id))),
+      Effect.gen(function* () {
+        const { board, allowed } = yield* sessionAccess(scope);
+        if (id && !allowed(id)) return [];
+        const views = yield* sessions.list(board, scope.threadId, id);
+        return views.filter((view) => allowed(view.threadId));
+      }),
     sessionAction: (scope, id, action) =>
-      sessionBoard(scope).pipe(
-        Effect.flatMap((board) => sessions.act(board, scope.threadId, id, action)),
-      ),
+      Effect.gen(function* () {
+        const { board, allowed } = yield* sessionAccess(scope);
+        if (!allowed(id)) return yield* privateDenied();
+        yield* sessions.act(board, scope.threadId, id, action);
+      }),
     boardStatus,
     ruleList,
     command,

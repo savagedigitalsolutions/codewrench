@@ -12,6 +12,8 @@ type ReviewCommentSelection = typeof ReviewCommentSelectionSchema.Type;
 
 export const ReviewCommentContextSchema = Schema.Struct({
   id: Schema.String,
+  capturedAt: Schema.optional(Schema.String),
+  sourceChanged: Schema.optional(Schema.Boolean),
   sectionId: Schema.String,
   sectionTitle: Schema.String,
   filePath: Schema.String,
@@ -27,6 +29,8 @@ export const ReviewCommentContextSchema = Schema.Struct({
 
 export interface ReviewCommentContext {
   readonly id: string;
+  readonly capturedAt?: string | undefined;
+  readonly sourceChanged?: boolean | undefined;
   readonly sectionId: string;
   readonly sectionTitle: string;
   readonly filePath: string;
@@ -69,6 +73,7 @@ export function buildFileReviewComment(input: {
   const selectedLines = input.contents.split("\n").slice(startLine - 1, endLine);
   return {
     id: input.id,
+    capturedAt: new Date().toISOString(),
     sectionId: `file:${input.filePath}`,
     sectionTitle: "File comment",
     filePath: input.filePath,
@@ -78,6 +83,25 @@ export function buildFileReviewComment(input: {
     text: input.text.trim(),
     diff: selectedLines.join("\n"),
     fenceLanguage: inferReviewCommentFenceLanguage(input.filePath),
+  };
+}
+
+// The file editor retains its own annotation objects. Only the draft knows
+// whether a note has since been revised or removed in the composer.
+export function remapDraftComment(
+  comments: readonly ReviewCommentContext[],
+  entry: { id: string; startLine: number; endLine: number },
+  filePath: string,
+  contents: string,
+) {
+  const previous = comments.find((note) => note.id === entry.id && note.filePath === filePath);
+  if (!previous) return null;
+  const next = buildFileReviewComment({ ...entry, filePath, contents, text: previous.text });
+  return {
+    ...next,
+    text: previous.text,
+    capturedAt: previous.capturedAt,
+    sourceChanged: previous.sourceChanged || next.diff !== previous.diff,
   };
 }
 
@@ -247,7 +271,7 @@ export function restoreDiffReviewCommentRange(
   };
 }
 
-function findDiffReviewLineIndex(
+export function findDiffReviewLineIndex(
   fileDiff: FileDiffMetadata,
   lineNumber: number,
   side: SelectionSide | undefined,
@@ -434,6 +458,7 @@ export function buildDiffReviewComment(input: {
 
   return {
     id: input.id,
+    capturedAt: new Date().toISOString(),
     sectionId: input.sectionId,
     sectionTitle: input.sectionTitle,
     filePath: input.filePath,

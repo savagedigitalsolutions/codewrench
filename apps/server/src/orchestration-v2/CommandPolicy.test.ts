@@ -628,4 +628,51 @@ layer("CommandPolicyV2", (it) => {
       assert.equal(error.capability, "queued_messages");
     }),
   );
+
+  it.effect(
+    "allows interrupt_restart when switching providers off an interruptible active-steering adapter",
+    () =>
+      Effect.gen(function* () {
+        const policy = yield* CommandPolicy.CommandPolicyV2;
+
+        const decision = yield* policy.decideSteeringExecution({
+          commandId,
+          threadId,
+          providerInstanceId: ProviderInstanceId.make("local"),
+          providerSwitch: true,
+          forceRestart: true,
+          capabilities: capabilities((current) => ({
+            ...current,
+            turns: {
+              ...current.turns,
+              supportsInterrupt: true,
+              supportsActiveSteering: true,
+              supportsSteeringByInterruptRestart: false,
+            },
+          })),
+        });
+        assert.equal(decision, "interrupt_restart");
+
+        const unsupportedError = yield* policy
+          .decideSteeringExecution({
+            commandId,
+            threadId,
+            providerInstanceId: ProviderInstanceId.make("local"),
+            providerSwitch: true,
+            forceRestart: true,
+            capabilities: capabilities((current) => ({
+              ...current,
+              turns: {
+                ...current.turns,
+                supportsInterrupt: false,
+                supportsActiveSteering: true,
+                supportsSteeringByInterruptRestart: false,
+              },
+            })),
+          })
+          .pipe(Effect.flip);
+        assert.instanceOf(unsupportedError, CommandPolicy.CommandPolicyCapabilityUnsupportedError);
+        assert.equal(unsupportedError.capability, "interrupt_restart_steering");
+      }),
+  );
 });

@@ -658,6 +658,12 @@ it.effect("five unanswered owner decisions pause the goal until the owner resume
       const page = yield* goals.listCheckIns({ goalId: goal.id });
       const first = page.checkIns[0];
       assert.isDefined(first);
+      assert.equal(
+        (yield* goals
+          .reviewCheckIn({ id: first!.id, action: "dismiss" }, () => false)
+          .pipe(Effect.flip)).reason,
+        "checkin_not_found",
+      );
       yield* goals.reviewCheckIn({ id: first!.id, action: "dismiss" });
       assert.equal((yield* goals.findGoal(goal.id)).goal.status, "paused");
       yield* goals.setStatus({ agentId: "agent-1", goalId: goal.id, status: "active" });
@@ -806,6 +812,14 @@ it.effect("lists check-ins newest first with filters and cursor pages", () =>
       );
       assert.isNull(all.nextCursor);
 
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`UPDATE workbench_agent_checkins SET agent_id='org:finance-admin' WHERE id=${all.checkIns[0]!.id}`;
+      const publicPage = yield* goals.listCheckIns({ limit: 1 }, ["org:finance-admin"]);
+      assert.deepEqual(
+        publicPage.checkIns.map((row) => row.summary),
+        ["Check-in 1"],
+      );
+      yield* sql`UPDATE workbench_agent_checkins SET agent_id='agent-1' WHERE id=${all.checkIns[0]!.id}`;
       const firstPage = yield* goals.listCheckIns({ limit: 2 });
       assert.equal(firstPage.checkIns.length, 2);
       assert.isString(firstPage.nextCursor);
@@ -1050,7 +1064,7 @@ it("a check-in that says nothing is needed from the owner asks him nothing", () 
   ])
     assert.isNull(AgentGoals.ownerNeed(text), text);
   for (const text of [
-    "Cancel item_1b4b4750 (superseded by item_514bfd52). No other decision needed.",
+    "Cancel item_85171b3a (superseded by item_84f30de4). No other decision needed.",
     "Please renew the Claude 2 sign-in before December 5.",
     "None of the three quotes fit: pick one of A, B or C.",
     "Nobody has replied to the birthday inquiry for 39 hours.",

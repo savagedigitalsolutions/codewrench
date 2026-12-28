@@ -7,6 +7,9 @@ import { makeBoard, makeItem } from "@t3tools/shared/director2Fixtures";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+import { toastManager } from "../../ui/toast";
+import { readAgentView } from "../tabMemory";
+import { resolveAgentView } from "./director2.logic";
 import { useWorkbenchStore } from "../workbenchStore";
 import { DirectorTabs } from "./DirectorTabs";
 import { TodayView } from "./TodayView";
@@ -24,6 +27,83 @@ afterEach(() => {
   act(() => root.unmount());
   container.remove();
   vi.unstubAllGlobals();
+});
+
+function Navigation() {
+  const view = useWorkbenchStore((state) => state.agentView);
+  const onSelect = useWorkbenchStore((state) => state.setAgentView);
+  return (
+    <DirectorTabs
+      view={resolveAgentView(view, true)}
+      inbox={todayProps().inbox}
+      onSelect={onSelect}
+    />
+  );
+}
+
+it("keeps the primary destinations in order and opens both tools without changing saved view names", async () => {
+  const previous = useWorkbenchStore.getState();
+  try {
+    previous.setAgentView(readAgentView("today"));
+    act(() => root.render(<Navigation />));
+    expect([...container.querySelectorAll("button")].map((button) => button.textContent)).toEqual([
+      "Inbox",
+      "Work",
+      "Team",
+      "Tools",
+    ]);
+    expect(container.querySelector(".calm-tab-count")).toBeNull();
+    for (const label of ["Work", "Team", "Inbox"]) {
+      const tab = buttonNamed(container, label)!;
+      act(() => tab.click());
+      expect(tab.getAttribute("aria-pressed")).toBe("true");
+    }
+    expect(useWorkbenchStore.getState().agentView).toBe("today");
+    const trigger = buttonNamed(container, "Tools")!;
+    for (const label of ["Sessions", "Computers"]) {
+      await act(async () => trigger.click());
+      const item = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+        (row) => row.textContent === label,
+      )!;
+      await act(async () => item.click());
+      expect(useWorkbenchStore.getState().agentView).toBe(label.toLowerCase());
+      expect(trigger.getAttribute("aria-label")).toBe(`Tools, ${label}`);
+      expect(container.querySelector('[aria-pressed="true"]')).toBeNull();
+    }
+    act(() => previous.openDirectorDecision("director:urgent"));
+    expect(buttonNamed(container, "Inbox")!.getAttribute("aria-pressed")).toBe("true");
+    expect(useWorkbenchStore.getState().focusedDecisionKey).toBe("director:urgent");
+  } finally {
+    act(() => useWorkbenchStore.setState(previous));
+  }
+});
+
+it("marks the current tool on direct entry and returns focus on Escape without navigating", async () => {
+  const previous = useWorkbenchStore.getState();
+  try {
+    previous.setAgentView(readAgentView("sessions"));
+    act(() => root.render(<Navigation />));
+    const trigger = buttonNamed(container, "Tools, Sessions")!;
+    trigger.focus();
+    await act(async () => trigger.click());
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    expect(document.querySelector('[role="menuitem"][aria-current="page"]')?.textContent).toBe(
+      "Sessions",
+    );
+    await act(async () => {
+      document
+        .querySelector<HTMLElement>('[role="menuitem"]')!
+        .dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    expect(document.activeElement).toBe(trigger);
+    expect(useWorkbenchStore.getState().agentView).toBe("sessions");
+    act(() => previous.openComputer("agent-desk"));
+    expect(trigger.getAttribute("aria-label")).toBe("Tools, Computers");
+    expect(useWorkbenchStore.getState().focusedComputerAgentId).toBe("agent-desk");
+  } finally {
+    act(() => useWorkbenchStore.setState(previous));
+  }
 });
 
 it("uses the visible decisions for the tab badge and headline, and orders urgent work first", () => {
@@ -91,7 +171,7 @@ it("keeps failures with the Director and shows a plain status when expanded", ()
   expect(container.textContent).toContain("Nothing Needs You");
   const decide = container.querySelector('section[aria-labelledby$="-decide"]')!;
   expect(decide.textContent).not.toContain("Check the Gallery");
-  // Stuck and Why names it with a plain reason, never the raw error.
+  // System Issues names it with a plain reason, never the raw error.
   const stuck = container.querySelector('[data-status="stuck"]')!;
   expect(stuck.textContent).toContain("Check the Gallery");
   expect(stuck.textContent).toContain("The Director is deciding what to do next.");
@@ -110,7 +190,7 @@ it("keeps a failed composer draft and clears it after a successful retry", async
   act(() => root.render(<TodayView {...todayProps()} onAddOutcome={onAddOutcome} />));
   const box = container.querySelector("textarea")!;
   typeInto(box, "Review the quotes");
-  const send = buttonNamed(container, "Send")!;
+  const send = buttonNamed(container, "Create Outcome")!;
   await act(async () => send.click());
   expect(box.value).toBe("Review the quotes");
   onAddOutcome.mockResolvedValueOnce(true);
@@ -196,6 +276,23 @@ it("splits Decide into headed groups, aged from the first ask, with stale asks l
   expect(container.querySelector("[data-wb-calm-decide] h3")?.id).toBeTruthy();
 });
 
+it("opens a finished notification at its result without attempting a second answer", () => {
+  const item = makeItem({
+    id: DirectorItemId.make("gallery_done"),
+    state: "done",
+    title: "Repair Gallery Link",
+  });
+  const props = todayProps(makeBoard({ mode: "live", items: [item] }));
+  act(() => {
+    useWorkbenchStore.getState().openDirectorDecision(item.id);
+    root.render(<TodayView {...props} />);
+  });
+  const sheet = document.querySelector("[data-job-details]");
+  expect(sheet?.textContent).toContain("Repair Gallery Link");
+  expect(sheet?.textContent).toContain("Done");
+  expect(useWorkbenchStore.getState().focusedDecisionKey).toBeNull();
+});
+
 it("opens the focused Director decision sheet when opened from a notification and expands deferred items", () => {
   const scrollIntoView = vi.fn();
   Element.prototype.scrollIntoView = scrollIntoView;
@@ -240,11 +337,16 @@ it("opens the focused Director decision sheet when opened from a notification an
   expect(laterDetails?.open).toBe(true);
   expect(useWorkbenchStore.getState().focusedDecisionKey).toBeNull();
 
-  // Focusing an already-resolved item clears focus cleanly without throwing.
+  // A missing item does not prove that somebody resolved it.
+  const notice = vi.spyOn(toastManager, "add");
   act(() => {
     useWorkbenchStore.getState().openDirectorDecision("item_already_gone");
     root.render(<TodayView {...props} />);
   });
+  expect(notice).toHaveBeenCalledWith(
+    expect.objectContaining({ title: expect.stringContaining("unavailable") }),
+  );
+  notice.mockRestore();
   expect(useWorkbenchStore.getState().focusedDecisionKey).toBeNull();
 });
 
@@ -319,7 +421,16 @@ it("renders collapsed-by-default Daily Digest, filter chips, keyboard triage wit
     board: null,
   });
 
-  act(() => root.render(<TodayView {...props} />));
+  act(() =>
+    root.render(
+      <>
+        <nav data-wb-d2-bar="">
+          <DirectorTabs view="today" inbox={props.inbox} onSelect={vi.fn()} />
+        </nav>
+        <TodayView {...props} />
+      </>,
+    ),
+  );
 
   // Daily Digest starts collapsed (does not leak summary inline) and expands on click, then dismisses.
   expect(container.textContent).toContain("Daily Digest");
@@ -368,6 +479,14 @@ it("renders collapsed-by-default Daily Digest, filter chips, keyboard triage wit
   expect(selectedRows).toHaveLength(1);
   expect(selectedRows[0]?.textContent).toContain("Production Outage Rollback");
 
+  // Moving around the navigation must never answer the selected decision.
+  const trigger = buttonNamed(container, "Tools")!;
+  act(() => {
+    trigger.focus();
+    trigger.dispatchEvent(new KeyboardEvent("keydown", { key: "1", bubbles: true }));
+  });
+  expect(props.command.run).not.toHaveBeenCalled();
+
   // Typing inside the composer textarea must NOT trigger triage hotkeys.
   const textarea = container.querySelector("textarea")!;
   act(() => {
@@ -385,9 +504,12 @@ it("renders collapsed-by-default Daily Digest, filter chips, keyboard triage wit
   );
   selectedRows = [...container.querySelectorAll('[data-wb-calm-decide] li[data-selected="true"]')];
   expect(selectedRows[0]?.textContent).toContain("Tighten Sidebar Spacing");
+  act(() => prsChip.click());
+  act(() => allChip.click());
+  expect(props.command.run).toHaveBeenCalledOnce();
 });
 
-it("routes questions and chat to the Director conversation while preserving an explicit Add as Outcome override", async () => {
+it("uses the selected intent even for ambiguous drafts and resets to chat after success", async () => {
   const onAddOutcome = vi.fn(async () => true);
   const onAskDirector = vi.fn(async () => true);
   act(() =>
@@ -396,30 +518,126 @@ it("routes questions and chat to the Director conversation while preserving an e
     ),
   );
   const box = container.querySelector("textarea")!;
-
-  // Question routes to Director chat by default and shows the override hint.
-  typeInto(box, "What is running right now?");
-  expect(container.querySelector('[data-wb-composer-route="chat"]')?.textContent).toContain(
-    "Question",
-  );
-  await act(async () => buttonNamed(container, "Send")!.click());
-  expect(onAskDirector).toHaveBeenCalledWith("What is running right now?");
-  expect(onAddOutcome).not.toHaveBeenCalled();
-  expect(box.value).toBe("");
-
-  // Explicit override turns a question into an Outcome instead.
-  typeInto(box, "How can we cut image processing latency?");
-  await act(async () => buttonNamed(container, "Add as Outcome")!.click());
-  expect(onAddOutcome).toHaveBeenCalledWith("How can we cut image processing latency?");
-  expect(onAskDirector).toHaveBeenCalledTimes(1);
-  expect(box.value).toBe("");
-
-  // Work instruction routes straight to Outcome with no chat-routing hint.
   typeInto(box, "Ship the pricing page update");
-  expect(container.querySelector('[data-wb-composer-route="chat"]')).toBeNull();
-  await act(async () => buttonNamed(container, "Send")!.click());
-  expect(onAddOutcome).toHaveBeenLastCalledWith("Ship the pricing page update");
-  expect(onAskDirector).toHaveBeenCalledTimes(1);
+  expect(buttonNamed(container, "Ask Director")?.getAttribute("aria-pressed")).toBe("true");
+  await act(async () => buttonNamed(container, "Send to Chat")!.click());
+  expect(onAskDirector).toHaveBeenCalledWith("Ship the pricing page update");
+  expect(onAddOutcome).not.toHaveBeenCalled();
+  typeInto(box, "How can we cut processing time?");
+  act(() => buttonNamed(container, "Assign Work")!.click());
+  expect(box.value).toBe("How can we cut processing time?");
+  expect(onAddOutcome).not.toHaveBeenCalled();
+  const enter = (opts: KeyboardEventInit = {}) =>
+    box.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...opts }),
+    );
+  expect(enter({ shiftKey: true })).toBe(true);
+  expect(enter({ isComposing: true })).toBe(true);
+  expect(onAddOutcome).not.toHaveBeenCalled();
+  await act(async () => {
+    enter();
+    enter();
+  });
+  expect(onAddOutcome).toHaveBeenCalledTimes(1);
+  expect(onAddOutcome).toHaveBeenCalledWith("How can we cut processing time?");
+  expect(box.value).toBe("");
+  expect(buttonNamed(container, "Ask Director")?.getAttribute("aria-pressed")).toBe("true");
+});
+
+it("keeps a failed assignment in work mode and allows returning to chat without sending", async () => {
+  const onAddOutcome = vi.fn(async () => false);
+  const onAskDirector = vi.fn(async () => true);
+  act(() =>
+    root.render(
+      <TodayView {...todayProps()} onAddOutcome={onAddOutcome} onAskDirector={onAskDirector} />,
+    ),
+  );
+  const box = container.querySelector("textarea")!;
+  act(() => buttonNamed(container, "Assign Work")!.click());
+  typeInto(box, "Audit the queue");
+  await act(async () => buttonNamed(container, "Create Outcome")!.click());
+  expect(buttonNamed(container, "Assign Work")?.getAttribute("aria-pressed")).toBe("true");
+  act(() => buttonNamed(container, "Ask Director")!.click());
+  expect(box.value).toBe("Audit the queue");
+  expect(onAddOutcome).toHaveBeenCalledTimes(1);
+  expect(onAskDirector).not.toHaveBeenCalled();
+});
+
+it("keeps active Decide filter chips readable and pill-shaped inside [data-wb-agents]", () => {
+  const calmCss = NodeFS.readFileSync(
+    NodePath.resolve(import.meta.dirname, "calm-decision.css"),
+    "utf8",
+  );
+  const workbenchCss = NodeFS.readFileSync(
+    NodePath.resolve(import.meta.dirname, "../workbench.css"),
+    "utf8",
+  );
+  const legacyButtonRules = [
+    workbenchCss.match(/\[data-wb-agents\] button \{[^}]+\}/)?.[0],
+    workbenchCss.match(/\[data-wb-agents\] button\[aria-pressed="true"\] \{[^}]+\}/)?.[0],
+  ]
+    .filter(Boolean)
+    .join("\n");
+  expect(legacyButtonRules).toContain('[data-wb-agents] button[aria-pressed="true"]');
+
+  // Put calm-decision.css BEFORE the legacy rules so the test proves specificity wins
+  // regardless of stylesheet bundle order.
+  const style = document.createElement("style");
+  style.textContent = `${calmCss}\n${legacyButtonRules}`;
+  document.head.append(style);
+
+  try {
+    const props = todayProps(
+      makeBoard({
+        mode: "live",
+        items: [
+          makeItem({
+            id: DirectorItemId.make("urgent_chip"),
+            state: "needs_owner",
+            priority: "urgent",
+            title: "Approve Deploy",
+          }),
+          makeItem({
+            id: DirectorItemId.make("normal_chip"),
+            state: "needs_owner",
+            priority: "normal",
+            title: "Confirm Copy",
+          }),
+        ],
+      }),
+    );
+    act(() => {
+      root.render(
+        <div data-wb-agents="">
+          <TodayView {...props} />
+        </div>,
+      );
+    });
+
+    const activeChip = container.querySelector<HTMLButtonElement>(
+      '.calm-filter-chip[data-active="true"]',
+    );
+    const inactiveChip = container.querySelector<HTMLButtonElement>(
+      '.calm-filter-chip:not([data-active="true"])',
+    );
+    expect(activeChip).not.toBeNull();
+    expect(inactiveChip).not.toBeNull();
+
+    const activeStyle = window.getComputedStyle(activeChip!);
+    const activeBg = activeStyle.getPropertyValue("background") || activeStyle.backgroundColor;
+    expect(activeStyle.borderRadius).toBe("999px");
+    expect(activeBg).toContain("var(--foreground)");
+    expect(activeStyle.color).toContain("var(--background)");
+    expect(activeBg).not.toContain("var(--accent)");
+
+    const inactiveStyle = window.getComputedStyle(inactiveChip!);
+    expect(inactiveStyle.borderRadius).toBe("999px");
+
+    // Hovering an active chip must also out-specify [data-wb-agents] button:hover.
+    expect(calmCss).toContain('[data-wb-agents] button.calm-filter-chip[data-active="true"]:hover');
+  } finally {
+    style.remove();
+  }
 });
 
 it("keeps active Decide filter chips readable and pill-shaped inside [data-wb-agents]", () => {

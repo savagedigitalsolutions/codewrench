@@ -3,20 +3,29 @@ import { delegatedTaskIdentity } from "../orchestration-v2/IdAllocator.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
+  agentGoalTaskId,
+  AgentWorkspaceError,
   EnvironmentId,
   NodeId,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   RunId,
+  ScheduledTaskId,
   ThreadId,
+  type ModelSelection,
   type OrchestrationV2ThreadProjection,
+  type OrgModelGuide,
+  type ScheduledTask,
+  type ScheduledTaskUpsertInput,
   type ServerProvider,
+  type WorkspaceAgent,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 
+import * as AgentWorkspace from "../agents/AgentWorkspace.ts";
 import * as DelegatedWorkspace from "../orchestration-v2/DelegatedWorkspaceService.ts";
 import type { ProviderAdapterV2Shape } from "../orchestration-v2/ProviderAdapter.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -27,6 +36,7 @@ import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as ModelGuide from "../director/ModelGuide.ts";
 import * as RoutingService from "../routing/RoutingService.ts";
 
 /** These suites assert the project boundary, which is the non-default setting. */
@@ -67,6 +77,7 @@ describe("OrchestratorMcpService", () => {
         providerThreads: [],
       } as unknown as OrchestrationV2ThreadProjection;
       let hasNestedWork = true;
+      let held = true;
       const dependencies = Layer.mergeAll(
         NodeServices.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
@@ -86,6 +97,15 @@ describe("OrchestratorMcpService", () => {
                 : hasNestedWork
                   ? {
                       ...childProjection,
+                      runs: held
+                        ? [
+                            {
+                              ...childProjection.runs[0]!,
+                              status: "starting" as const,
+                              admissionHoldReason: "Waiting for a free slot (16 running)",
+                            },
+                          ]
+                        : childProjection.runs,
                       subagents: [
                         { ...parentProjection.subagents[0]!, status: "running" as const },
                       ],
@@ -122,6 +142,11 @@ describe("OrchestratorMcpService", () => {
 
       yield* Effect.gen(function* () {
         const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const queued = yield* service.taskStatus(scope, taskId);
+        assert.equal(queued.status, "queued");
+        assert.equal(queued.activity?.phase, "held");
+        assert.equal(queued.activity?.reason, "Waiting for a free slot (16 running)");
+        held = false;
         const pending = yield* service.taskStatus(scope, taskId);
         assert.equal(pending.status, "running");
         assert.equal(pending.workState, "waiting_for_children");
@@ -1795,6 +1820,651 @@ describe("OrchestratorMcpService provider resolution", () => {
             ),
           );
         }
+      }),
+  );
+});
+describe("OrchestratorMcpService schedules", () => {
+  const scheduleProjectId = ProjectId.make("project:schedule-default");
+  const scheduleParentThreadId = ThreadId.make("thread:schedule-default-parent");
+  const scheduleScope: McpInvocationScope = {
+    environmentId: EnvironmentId.make("environment:schedule-default"),
+    threadId: scheduleParentThreadId,
+    providerSessionId: "provider-session:schedule-default",
+    providerInstanceId: ProviderInstanceId.make("antigravity_antigravity_rm_2"),
+    capabilities: new Set(["orchestration", "worktree"]),
+    issuedAt: 1,
+  };
+  const effortOption = {
+    id: "effort",
+    label: "Effort",
+    type: "select" as const,
+    options: ["low", "medium", "high"].map((id) => ({ id, label: id })),
+  };
+  const makeScheduleProvider = (
+    instanceId: string,
+    driver: string,
+    models: ReadonlyArray<string>,
+    over: Partial<ServerProvider> = {},
+  ): ServerProvider =>
+    ({
+      instanceId: ProviderInstanceId.make(instanceId),
+      driver: ProviderDriverKind.make(driver),
+      enabled: true,
+      installed: true,
+      status: "ready",
+      auth: { status: "authenticated" },
+      models: models.map((slug) => ({
+        slug,
+        name: slug,
+        isCustom: false,
+        capabilities: { optionDescriptors: [effortOption] },
+      })),
+      ...over,
+    }) as unknown as ServerProvider;
+
+  const scheduleGuide: OrgModelGuide = {
+    version: 1,
+    accounts: {
+      antigravity_antigravity_rm_2: { name: "Antigravity - RM 2", effortOption: "effort" },
+      antigravity_antigravity_rm: { name: "Antigravity - RM", effortOption: "effort" },
+      antigravity_antigravity_alpha: { name: "Antigravity - Alpha", effortOption: "effort" },
+      local: { name: "Local" },
+    },
+    models: {
+      "gemini-4-neon": "Gemini 4 Neon",
+      "qwen4-35b-a3b": "Qwen4 35B-A3B",
+    },
+    jobs: {
+      planning: {
+        instanceId: ProviderInstanceId.make("antigravity_antigravity_rm_2"),
+        model: "gemini-4-neon",
+        effort: "high",
+        why: "Planning",
+      },
+      build: {
+        instanceId: ProviderInstanceId.make("antigravity_antigravity_rm_2"),
+        model: "gemini-4-neon",
+        effort: "high",
+        why: "Build",
+      },
+      review: {
+        instanceId: ProviderInstanceId.make("antigravity_antigravity_rm"),
+        model: "gemini-4-neon",
+        effort: "high",
+        why: "Review",
+      },
+      copy: {
+        instanceId: ProviderInstanceId.make("antigravity_antigravity_rm"),
+        model: "gemini-4-neon",
+        effort: "medium",
+        why: "Copy",
+      },
+      research: {
+        instanceId: ProviderInstanceId.make("antigravity_antigravity_alpha"),
+        model: "gemini-4-neon",
+        effort: "medium",
+        why: "Research",
+      },
+      sweep: {
+        instanceId: ProviderInstanceId.make("local"),
+        model: "qwen4-35b-a3b",
+        why: "Routine checks",
+        fallback: {
+          instanceId: ProviderInstanceId.make("antigravity_antigravity_alpha"),
+          model: "gemini-4-neon",
+          effort: "low",
+        },
+      },
+    },
+  };
+
+  interface ScheduleOptions {
+    readonly parentSelection: ModelSelection;
+    readonly providers: ReadonlyArray<ServerProvider>;
+    readonly autoPilotAccounts?: Readonly<Record<string, { readonly use?: boolean }>>;
+    readonly guide?: OrgModelGuide | null;
+    readonly agents?: readonly WorkspaceAgent[] | "unreadable" | "missing";
+    readonly tasks?: readonly ScheduledTask[];
+    readonly managedPrivate?: ScheduledTaskId;
+  }
+
+  const scheduleHarness = (options: ScheduleOptions) =>
+    Effect.gen(function* () {
+      const captured = yield* Ref.make<ReadonlyArray<ScheduledTaskUpsertInput>>([]);
+      const deleted = yield* Ref.make<ReadonlyArray<ScheduledTaskId>>([]);
+      const agents = options.agents ?? [];
+      const agentLayer =
+        agents === "missing"
+          ? Layer.empty
+          : Layer.mock(AgentWorkspace.AgentWorkspace)({
+              list:
+                agents === "unreadable"
+                  ? Effect.fail(new AgentWorkspaceError({ reason: "storage" }))
+                  : Effect.succeed(agents),
+              threadAgent: (id) => {
+                const owner =
+                  agents === "unreadable"
+                    ? undefined
+                    : agents.find(
+                        (agent) => agent.primaryThreadId === id || agent.threadIds?.includes(id),
+                      );
+                return Effect.succeed(
+                  owner ? { agentId: owner.profile.id, archived: !!owner.archivedAt } : null,
+                );
+              },
+            });
+      const parentProjection = {
+        thread: {
+          id: scheduleParentThreadId,
+          projectId: scheduleProjectId,
+          modelSelection: options.parentSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        },
+        runs: [],
+        contextTransfers: [],
+        subagents: [],
+      } as unknown as OrchestrationV2ThreadProjection;
+      const adapterIds = options.providers.map((entry) => entry.instanceId);
+      const modelGuideLayer =
+        options.guide === undefined
+          ? Layer.empty
+          : Layer.succeed(ModelGuide.ModelGuide, {
+              current: Effect.succeed(options.guide),
+              set: () => Effect.void,
+            });
+      const settingsLayer = ServerSettings.layerTest({
+        enableAgentCrossProjectAccess: false,
+        ...(options.autoPilotAccounts === undefined
+          ? {}
+          : { autoPilotAccounts: options.autoPilotAccounts }),
+      });
+      const dependencies = Layer.mergeAll(
+        NodeServices.layer,
+        settingsLayer,
+        agentLayer,
+        modelGuideLayer,
+        Layer.mock(ThreadManagementService.ThreadManagementService)({
+          getThreadRecords: (id) =>
+            Effect.succeed({ ...parentProjection, thread: { ...parentProjection.thread, id } }),
+        }),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.succeed(options.providers),
+        }),
+        Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+          list: () => Effect.succeed(adapterIds),
+          get: (instanceId) =>
+            adapterIds.includes(instanceId)
+              ? Effect.succeed({ instanceId } as unknown as ProviderAdapterV2Shape)
+              : Effect.fail(
+                  new ProviderAdapterRegistry.ProviderAdapterRegistryLookupError({ instanceId }),
+                ),
+        }),
+        Layer.mock(ScheduledTaskService.ScheduledTaskService)({
+          privateResponsibilities: Effect.succeed(
+            new Set(options.managedPrivate ? [options.managedPrivate] : []),
+          ),
+          list: () => Effect.succeed({ tasks: options.tasks ?? [] }),
+          delete: ({ id }) => Ref.update(deleted, (ids) => [...ids, id]).pipe(Effect.as({ id })),
+          upsert: (upsertInput) =>
+            Ref.update(captured, (items) => [...items, upsertInput]).pipe(
+              Effect.as({
+                task: {
+                  id: upsertInput.id ?? ScheduledTaskId.make("scheduled-task:test-1"),
+                  title: upsertInput.title,
+                  prompt: upsertInput.prompt,
+                  enabled: upsertInput.enabled ?? true,
+                  schedule: upsertInput.schedule,
+                  projectId: upsertInput.projectId,
+                  threadId: upsertInput.threadId ?? null,
+                  runThreadId: null,
+                  workspaceStrategy: upsertInput.workspaceStrategy,
+                  modelSelection: upsertInput.modelSelection,
+                  ...(upsertInput.jobKind === undefined ? {} : { jobKind: upsertInput.jobKind }),
+                  runtimeMode: upsertInput.runtimeMode,
+                  interactionMode: upsertInput.interactionMode,
+                  createdBy: upsertInput.createdBy ?? "agent",
+                  creationSource: upsertInput.creationSource ?? "mcp",
+                  createdAt: "2026-12-13T00:00:00.000Z",
+                  updatedAt: "2026-12-13T00:00:00.000Z",
+                  nextRunAt: "2026-12-13T01:00:00.000Z",
+                  lastRunStatus: "never",
+                } as unknown as ScheduledTask,
+              }),
+            ),
+        }),
+      );
+      const serviceLayer = OrchestratorMcpService.layer.pipe(Layer.provide(dependencies));
+      const service = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+        Effect.provide(serviceLayer),
+      );
+      return { service, captured, deleted };
+    });
+
+  const runScheduleTask = (
+    options: ScheduleOptions & {
+      readonly input: Parameters<
+        OrchestratorMcpService.OrchestratorMcpServiceShape["scheduleTask"]
+      >[1];
+    },
+  ) =>
+    Effect.gen(function* () {
+      const { service, captured } = yield* scheduleHarness(options);
+      const summary = yield* service.scheduleTask(scheduleScope, options.input);
+      const upserts = yield* Ref.get(captured);
+      return { summary, upsert: upserts[0]! };
+    });
+
+  const local = ProviderInstanceId.make("local");
+  const localOwner = { ...scheduleScope, providerInstanceId: local };
+  const other = { ...localOwner, threadId: ThreadId.make("other-agent") };
+  const generic = { ...scheduleScope, threadId: ThreadId.make("generic") };
+  const input = {
+    prompt: "Synthetic prompt",
+    schedule: { type: "interval", everyMs: 60_000 },
+  } as const;
+  const bound = {
+    ...input,
+    id: ScheduledTaskId.make("bound"),
+    title: "Private title",
+    threadId: ThreadId.make("secondary"),
+    projectId: scheduleProjectId,
+    modelSelection: { instanceId: local, model: "test-local" },
+    enabled: true,
+    workspaceStrategy: { type: "root" },
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    createdBy: "agent",
+    creationSource: "mcp",
+    createdAt: "2026-12-13T00:00:00.000Z",
+    updatedAt: "2026-12-13T00:00:00.000Z",
+    nextRunAt: null,
+    lastRunAt: null,
+    lastRunStatus: "never",
+    lastRunError: null,
+    runCount: 0,
+  } satisfies ScheduledTask;
+  const goal = { ...bound, id: agentGoalTaskId("opaque-id"), threadId: null };
+  const ordinary = {
+    ...bound,
+    id: ScheduledTaskId.make("ordinary"),
+    threadId: other.threadId,
+    title: "Shared",
+    prompt: "Shared",
+  };
+  const privateAgent = {
+    profile: { id: "org:finance-admin" },
+    primaryThreadId: scheduleParentThreadId,
+    threadIds: [bound.threadId],
+    goals: [{ id: "opaque-id", status: "paused" }],
+  } as unknown as WorkspaceAgent;
+  const fixtures = {
+    agents: [
+      privateAgent,
+      {
+        ...privateAgent,
+        profile: { ...privateAgent.profile, id: "org:other" },
+        primaryThreadId: other.threadId,
+        threadIds: [],
+        goals: [{ ...privateAgent.goals![0]!, id: "other-goal" }],
+      },
+    ],
+    tasks: [
+      bound,
+      goal,
+      ordinary,
+      { ...ordinary, id: ScheduledTaskId.make("outside"), projectId: ProjectId.make("outside") },
+    ],
+    parentSelection: bound.modelSelection,
+    providers: [
+      makeScheduleProvider(local, "claudeAgent", ["test-local"]),
+      makeScheduleProvider("codex", "codex", ["test-cloud"]),
+    ],
+    autoPilotAccounts: { local: { use: false } },
+  };
+
+  it.effect("hides private managed responsibilities even before their first worker exists", () =>
+    Effect.gen(function* () {
+      const { service } = yield* scheduleHarness({ ...fixtures, managedPrivate: ordinary.id });
+      assert.deepEqual((yield* service.listScheduledTasks(generic)).tasks, []);
+      assert.equal(
+        (yield* Effect.flip(service.deleteScheduledTask(generic, { scheduledTaskId: ordinary.id })))
+          .code,
+        "task_not_found",
+      );
+    }),
+  );
+
+  it.effect(
+    "hides private goals and bound schedules from other agents and generic threads, including guessed ids",
+    () =>
+      Effect.gen(function* () {
+        const { service, captured, deleted } = yield* scheduleHarness(fixtures);
+        for (const scope of [generic, other]) {
+          const listed = yield* service.listScheduledTasks(scope);
+          assert.deepEqual(
+            listed.tasks.map((task) => task.scheduledTaskId),
+            [ordinary.id],
+          );
+          for (const task of [bound, goal]) {
+            const scheduledTaskId = task.id;
+            assert.equal(
+              (yield* Effect.flip(
+                service.updateScheduledTask(scope, { scheduledTaskId, bindToCurrentThread: true }),
+              )).code,
+              "task_not_found",
+            );
+            assert.equal(
+              (yield* Effect.flip(service.deleteScheduledTask(scope, { scheduledTaskId }))).code,
+              "task_not_found",
+            );
+          }
+        }
+        assert.deepEqual(yield* Ref.get(captured), []);
+        assert.deepEqual(yield* Ref.get(deleted), []);
+      }),
+  );
+
+  it.effect(
+    "requires a verified local owner and preserves private bindings and model selection",
+    () =>
+      Effect.gen(function* () {
+        const { service, captured, deleted } = yield* scheduleHarness(fixtures);
+        const target = { providerInstanceId: ProviderInstanceId.make("codex") };
+        assert.equal(
+          (yield* Effect.flip(service.listScheduledTasks(scheduleScope))).code,
+          "capability_denied",
+        );
+        for (const call of [
+          service.scheduleTask(scheduleScope, { ...input, bindToCurrentThread: true }),
+          service.scheduleTask(localOwner, input),
+          service.scheduleTask(localOwner, { ...input, bindToCurrentThread: true, target }),
+          service.updateScheduledTask(localOwner, {
+            scheduledTaskId: bound.id,
+            bindToCurrentThread: false,
+          }),
+          service.updateScheduledTask(localOwner, { scheduledTaskId: bound.id, target }),
+          service.updateScheduledTask(localOwner, {
+            scheduledTaskId: ordinary.id,
+            prompt: input.prompt,
+          }),
+        ])
+          assert.equal((yield* Effect.flip(call)).code, "capability_denied");
+        assert.deepEqual(yield* Ref.get(captured), []);
+        const listed = yield* service.listScheduledTasks(localOwner);
+        assert.deepEqual(
+          listed.tasks.slice(0, 2).map((task) => task.scheduledTaskId),
+          [bound.id, goal.id],
+        );
+        yield* service.scheduleTask(localOwner, { ...input, bindToCurrentThread: true });
+        yield* service.updateScheduledTask(localOwner, {
+          scheduledTaskId: bound.id,
+          enabled: false,
+        });
+        assert.deepEqual(
+          (yield* Ref.get(captured)).map((task) => [task.threadId, task.modelSelection]),
+          [
+            [localOwner.threadId, bound.modelSelection],
+            [bound.threadId, bound.modelSelection],
+          ],
+        );
+        yield* service.deleteScheduledTask(localOwner, { scheduledTaskId: goal.id });
+        assert.deepEqual(yield* Ref.get(deleted), [goal.id]);
+      }),
+  );
+
+  it.effect(
+    "never grants access by thread name and prevents moving private text into another agent's goal",
+    () =>
+      Effect.gen(function* () {
+        const reserved = ThreadId.make("agent:org:finance-admin");
+        const otherGoal = { ...ordinary, id: agentGoalTaskId("other-goal") };
+        const { service, captured } = yield* scheduleHarness({
+          ...fixtures,
+          tasks: [
+            otherGoal,
+            { ...bound, threadId: reserved },
+            { ...goal, id: agentGoalTaskId("unknown") },
+          ],
+        });
+        const listed = yield* service.listScheduledTasks(generic);
+        assert.deepEqual(
+          listed.tasks.map((task) => task.scheduledTaskId),
+          [otherGoal.id],
+        );
+        yield* Effect.flip(service.listScheduledTasks({ ...localOwner, threadId: reserved }));
+        yield* Effect.flip(
+          service.updateScheduledTask(localOwner, {
+            scheduledTaskId: otherGoal.id,
+            bindToCurrentThread: true,
+            prompt: input.prompt,
+          }),
+        );
+        assert.deepEqual(yield* Ref.get(captured), []);
+      }),
+  );
+
+  it.effect("fails closed when ownership cannot be read or the owner is archived", () =>
+    Effect.gen(function* () {
+      for (const agents of [
+        "missing",
+        "unreadable",
+        [{ ...privateAgent, archivedAt: bound.updatedAt }],
+      ] as const) {
+        const { service, captured, deleted } = yield* scheduleHarness({ ...fixtures, agents });
+        yield* Effect.flip(service.listScheduledTasks(localOwner));
+        yield* Effect.flip(service.scheduleTask(localOwner, input));
+        yield* Effect.flip(service.deleteScheduledTask(localOwner, { scheduledTaskId: bound.id }));
+        assert.deepEqual(yield* Ref.get(captured), []);
+        assert.deepEqual(yield* Ref.get(deleted), []);
+      }
+    }),
+  );
+
+  it.effect(
+    "checks create replays and duplicate matches before they can overwrite a private schedule",
+    () =>
+      Effect.gen(function* () {
+        const replay = {
+          ...bound,
+          id: ScheduledTaskId.make("scheduled-task:command:mcp:session:schedule-task:retry"),
+        };
+        const { service, captured } = yield* scheduleHarness({
+          ...fixtures,
+          tasks: [goal, replay],
+        });
+        yield* Effect.flip(service.scheduleTask(generic, input));
+        yield* Effect.flip(
+          service.scheduleTask(
+            { ...generic, providerSessionId: "session" },
+            {
+              ...input,
+              prompt: "Replacement",
+              clientRequestId: "retry",
+            },
+          ),
+        );
+        assert.deepEqual(yield* Ref.get(captured), []);
+      }),
+  );
+
+  it.effect("keeps ordinary project schedules editable by generic threads and other agents", () =>
+    Effect.gen(function* () {
+      const { service, captured, deleted } = yield* scheduleHarness(fixtures);
+      yield* service.scheduleTask(other, { ...input, prompt: "Other" });
+      yield* service.updateScheduledTask(generic, {
+        scheduledTaskId: ordinary.id,
+        bindToCurrentThread: false,
+      });
+      yield* service.deleteScheduledTask(other, { scheduledTaskId: ordinary.id });
+      assert.deepEqual(
+        (yield* Ref.get(captured)).map((task) => task.threadId),
+        [null, null],
+      );
+      assert.deepEqual(yield* Ref.get(deleted), [ordinary.id]);
+    }),
+  );
+
+  it.effect(
+    "defaults fresh schedules to the org Model Guide sweep jobKind instead of pinning retired claudeAgent",
+    () =>
+      Effect.gen(function* () {
+        const providers = [
+          makeScheduleProvider("claudeAgent", "claudeAgent", [
+            "claude-sonnet-5-5",
+            "claude-opus-5-5",
+          ]),
+          makeScheduleProvider("local", "claudeAgent", ["qwen4-35b-a3b"]),
+          makeScheduleProvider("antigravity_antigravity_rm_2", "antigravity", ["gemini-4-neon"]),
+          makeScheduleProvider("antigravity_antigravity_alpha", "antigravity", ["gemini-4-neon"]),
+        ];
+        const { summary, upsert } = yield* runScheduleTask({
+          parentSelection: {
+            instanceId: ProviderInstanceId.make("antigravity_antigravity_rm_2"),
+            model: "gemini-4-neon",
+          },
+          providers,
+          autoPilotAccounts: { claudeAgent: { use: false }, local: { use: false } },
+          guide: scheduleGuide,
+          input: {
+            prompt: "Verify spend after fix",
+            schedule: { type: "interval", everyMs: 3_600_000 },
+          },
+        });
+        assert.equal(summary.jobKind, "sweep");
+        assert.equal(upsert.jobKind, "sweep");
+        assert.deepEqual(upsert.modelSelection, {
+          instanceId: ProviderInstanceId.make("local"),
+          model: "qwen4-35b-a3b",
+        });
+      }),
+  );
+
+  it.effect(
+    "respects explicit jobKind with Model Guide resolution and never pins retired claudeAgent",
+    () =>
+      Effect.gen(function* () {
+        const providers = [
+          makeScheduleProvider("claudeAgent", "claudeAgent", ["claude-sonnet-5-5"]),
+          makeScheduleProvider("antigravity_antigravity_alpha", "antigravity", ["gemini-4-neon"]),
+        ];
+        const { summary, upsert } = yield* runScheduleTask({
+          parentSelection: {
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            model: "claude-sonnet-5-5",
+          },
+          providers,
+          autoPilotAccounts: { claudeAgent: { use: false } },
+          guide: scheduleGuide,
+          input: {
+            prompt: "Audit competitor pricing",
+            schedule: { type: "interval", everyMs: 3_600_000 },
+            jobKind: "research",
+          },
+        });
+        assert.equal(summary.jobKind, "research");
+        assert.equal(upsert.jobKind, "research");
+        assert.deepEqual(upsert.modelSelection, {
+          instanceId: ProviderInstanceId.make("antigravity_antigravity_alpha"),
+          model: "gemini-4-neon",
+          options: [{ id: "effort", value: "medium" }],
+        });
+      }),
+  );
+
+  it.effect(
+    "moves off retired claudeAgent onto an active Auto-Pilot provider when no Model Guide is loaded",
+    () =>
+      Effect.gen(function* () {
+        const providers = [
+          makeScheduleProvider("claudeAgent", "claudeAgent", ["claude-sonnet-5-5"]),
+          makeScheduleProvider("antigravity_antigravity_rm_2", "antigravity", ["gemini-4-neon"]),
+        ];
+        const { upsert } = yield* runScheduleTask({
+          parentSelection: {
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            model: "claude-opus-5-5",
+          },
+          providers,
+          autoPilotAccounts: { claudeAgent: { use: false } },
+          guide: null,
+          input: {
+            prompt: "Check health",
+            schedule: { type: "interval", everyMs: 3_600_000 },
+          },
+        });
+        assert.equal(upsert.jobKind, undefined);
+        assert.deepEqual(upsert.modelSelection, {
+          instanceId: ProviderInstanceId.make("antigravity_antigravity_rm_2"),
+          model: "gemini-4-neon",
+        });
+      }),
+  );
+
+  it.effect(
+    "preserves explicit target, explicit null jobKind, and thread-bound schedules without injecting a default jobKind",
+    () =>
+      Effect.gen(function* () {
+        const providers = [
+          makeScheduleProvider("claudeAgent", "claudeAgent", ["claude-sonnet-5-5"]),
+          makeScheduleProvider("antigravity_antigravity_rm", "antigravity", ["gemini-4-neon"]),
+          makeScheduleProvider("antigravity_antigravity_rm_2", "antigravity", ["gemini-4-neon"]),
+          makeScheduleProvider("local", "claudeAgent", ["qwen4-35b-a3b"]),
+        ];
+        const autoPilotAccounts = { claudeAgent: { use: false }, local: { use: false } };
+        const parentSelection: ModelSelection = {
+          instanceId: ProviderInstanceId.make("antigravity_antigravity_rm_2"),
+          model: "gemini-4-neon",
+        };
+
+        const explicitTarget = yield* runScheduleTask({
+          parentSelection,
+          providers,
+          autoPilotAccounts,
+          guide: scheduleGuide,
+          input: {
+            prompt: "Pinned task",
+            schedule: { type: "interval", everyMs: 3_600_000 },
+            target: {
+              providerInstanceId: ProviderInstanceId.make("antigravity_antigravity_rm"),
+              model: "gemini-4-neon",
+            },
+          },
+        });
+        assert.equal(explicitTarget.upsert.jobKind, undefined);
+        assert.deepEqual(explicitTarget.upsert.modelSelection, {
+          instanceId: ProviderInstanceId.make("antigravity_antigravity_rm"),
+          model: "gemini-4-neon",
+        });
+
+        const explicitNullJobKind = yield* runScheduleTask({
+          parentSelection,
+          providers,
+          autoPilotAccounts,
+          guide: scheduleGuide,
+          input: {
+            prompt: "No jobKind task",
+            schedule: { type: "interval", everyMs: 3_600_000 },
+            jobKind: null,
+          },
+        });
+        assert.equal(explicitNullJobKind.upsert.jobKind, null);
+        assert.deepEqual(explicitNullJobKind.upsert.modelSelection, parentSelection);
+
+        const threadBound = yield* runScheduleTask({
+          parentSelection,
+          providers,
+          autoPilotAccounts,
+          guide: scheduleGuide,
+          input: {
+            prompt: "Bound thread check",
+            schedule: { type: "interval", everyMs: 3_600_000 },
+            bindToCurrentThread: true,
+          },
+        });
+        assert.equal(threadBound.upsert.threadId, scheduleParentThreadId);
+        assert.equal(threadBound.upsert.jobKind, undefined);
+        assert.deepEqual(threadBound.upsert.modelSelection, parentSelection);
       }),
   );
 });

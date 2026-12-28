@@ -166,6 +166,17 @@ export class AgentWorkspace extends Context.Service<
 const failure = (reason: AgentWorkspaceError["reason"]) => new AgentWorkspaceError({ reason });
 const decodeAgent = Schema.decodeUnknownEffect(WorkspaceAgent);
 const decode = Schema.decodeUnknownEffect(Schema.fromJsonString(WorkspaceAgent));
+interface AgentRow {
+  readonly revision: number;
+  readonly document: string;
+}
+// Recovery can leave an older document in a newer row. Use the same revision as
+// the conditional UPDATE, so the next write advances both copies together.
+const decodeRow = (row: AgentRow) =>
+  decode(row.document).pipe(
+    Effect.mapError(() => failure("storage")),
+    Effect.map((agent) => ({ ...agent, revision: row.revision })),
+  );
 const encodeAgent = Schema.encodeSync(Schema.fromJsonString(WorkspaceAgent));
 const encodeArchive = Schema.encodeSync(Schema.fromJsonString(Schema.NullOr(AgentArchive)));
 const encodeReceipt = Schema.encodeSync(Schema.fromJsonString(AgentImportReceipt));
@@ -242,30 +253,20 @@ const make = Effect.gen(function* () {
   };
 
   const readFromDb = Effect.fn("AgentWorkspace.read")(function* (id: string) {
-    const rows = yield* sql<{
-      document: string;
-    }>`SELECT document FROM workbench_agents WHERE id=${id}`.pipe(
-      Effect.mapError(() => failure("storage")),
-    );
+    const rows =
+      yield* sql<AgentRow>`SELECT revision, document FROM workbench_agents WHERE id=${id}`.pipe(
+        Effect.mapError(() => failure("storage")),
+      );
     if (!rows[0]) return yield* failure("not_found");
-    return yield* decode(rows[0].document).pipe(
-      Effect.mapError(() => failure("storage")),
-      Effect.flatMap(hydrateAvatar),
-    );
+    return yield* decodeRow(rows[0]).pipe(Effect.flatMap(hydrateAvatar));
   });
 
   const listFromDb = Effect.gen(function* () {
-    const rows = yield* sql<{
-      document: string;
-    }>`SELECT document FROM workbench_agents ORDER BY rowid`.pipe(
-      Effect.mapError(() => failure("storage")),
-    );
-    return yield* Effect.forEach(rows, (r) =>
-      decode(r.document).pipe(
+    const rows =
+      yield* sql<AgentRow>`SELECT revision, document FROM workbench_agents ORDER BY rowid`.pipe(
         Effect.mapError(() => failure("storage")),
-        Effect.flatMap(hydrateAvatar),
-      ),
-    );
+      );
+    return yield* Effect.forEach(rows, (row) => decodeRow(row).pipe(Effect.flatMap(hydrateAvatar)));
   });
 
   const read = (id: string) =>
@@ -474,12 +475,9 @@ const make = Effect.gen(function* () {
           for (const incoming of input.agents) {
             if (incoming.archive && incoming.archive.id !== incoming.profile.id)
               return yield* failure("invalid_import");
-            const rows = yield* sql<{
-              document: string;
-            }>`SELECT document FROM workbench_agents WHERE id=${incoming.profile.id}`;
-            const previous = rows[0]
-              ? yield* decode(rows[0].document).pipe(Effect.mapError(() => failure("storage")))
-              : null;
+            const rows =
+              yield* sql<AgentRow>`SELECT revision, document FROM workbench_agents WHERE id=${incoming.profile.id}`;
+            const previous = rows[0] ? yield* decodeRow(rows[0]) : null;
             const bindings = incoming.threadIds ?? [];
             const allAgents = yield* list;
             if (

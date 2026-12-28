@@ -2,7 +2,8 @@
 //! hooks run on their own thread with a message loop; anything flagged injected (or carrying our
 //! tag) is the agent's and is ignored. Only what the app needs leaves the hook: that the mouse
 //! moved and by how much, that a button was pressed, and whether a key was Esc. Which other key
-//! was pressed is never read or reported. Every event is passed on untouched.
+//! was pressed is never read or reported. Every event is passed on untouched. What the agent had
+//! asked for before the owner took over is stopped right here, as the app hears of it only later.
 
 use std::sync::Mutex;
 use std::sync::mpsc::Sender;
@@ -24,22 +25,34 @@ use ::windows::Win32::UI::WindowsAndMessaging::{
 use ::windows::core::PCWSTR;
 
 use super::input::OWN_EVENT_TAG;
+use crate::permit::Stop;
 use crate::protocol::{
     self, ErrorCode, HelperError, MOUSE_REPORT_INTERVAL, Modifier, MouseMovement, OwnerInput,
-    OwnerKey,
+    OwnerKey, TakeoverMovement,
 };
 
 /// Hook callbacks have no context argument, so the watch's state lives here while it runs.
 struct HookState {
     lines: Sender<String>,
+    stop: Stop,
     movement: MouseMovement,
+    takeover: TakeoverMovement,
 }
 static STATE: Mutex<Option<HookState>> = Mutex::new(None);
 
 fn report(input: &OwnerInput) {
-    if let Ok(state) = STATE.lock()
-        && let Some(state) = state.as_ref()
+    if let Ok(mut state) = STATE.lock()
+        && let Some(state) = state.as_mut()
     {
+        match input {
+            OwnerInput::Mouse { dx, dy } => {
+                let now = Instant::now();
+                if state.takeover.observe(*dx, *dy, now) {
+                    state.stop.moved(now);
+                }
+            }
+            OwnerInput::Button | OwnerInput::Key { .. } => state.stop.now(),
+        }
         let _ = state.lines.send(protocol::input_line(input));
     }
 }
@@ -109,13 +122,15 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
 
 pub struct Watch {
     lines: Sender<String>,
+    stop: Stop,
     running: Option<(u32, JoinHandle<()>)>,
 }
 
 impl Watch {
-    pub fn new(lines: Sender<String>) -> Self {
+    pub fn new(lines: Sender<String>, stop: Stop) -> Self {
         Watch {
             lines,
+            stop,
             running: None,
         }
     }
@@ -139,7 +154,9 @@ impl Watch {
         if let Ok(mut state) = STATE.lock() {
             *state = Some(HookState {
                 lines: self.lines.clone(),
+                stop: self.stop.clone(),
                 movement: MouseMovement::default(),
+                takeover: TakeoverMovement::default(),
             });
         }
         let (started, ready) = std::sync::mpsc::channel::<Result<u32, String>>();

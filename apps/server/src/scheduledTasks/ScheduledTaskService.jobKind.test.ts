@@ -93,7 +93,7 @@ const guideV2: OrgModelGuide = {
       instanceId: "claudeAgent",
       model: "claude-sonnet-5-5",
       effort: "medium",
-      fallback: { instanceId: "codex", model: "gpt-6.2-astra", effort: "medium" },
+      fallback: { instanceId: "claudeAgent", model: "claude-opus-5-5", effort: "high" },
       why: "review v2",
     },
   },
@@ -125,7 +125,10 @@ it.effect("persists, updates, preserves, and clears optional jobKind", () =>
         Layer.provide(
           Layer.mergeAll(
             NodeCrypto.layer,
-            Layer.mock(AgentWorkspace.AgentWorkspace)({ list: Effect.succeed([]) }),
+            Layer.mock(AgentWorkspace.AgentWorkspace)({
+              threadAgent: () => Effect.succeed(null),
+              list: Effect.succeed([]),
+            }),
             Layer.mock(ThreadManagementService.ThreadManagementService)({}),
             Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
             Layer.succeed(Scheduler.Scheduler, { register: () => Effect.void, open: Effect.void }),
@@ -192,7 +195,10 @@ it.effect(
           Layer.provide(
             Layer.mergeAll(
               NodeCrypto.layer,
-              Layer.mock(AgentWorkspace.AgentWorkspace)({ list: Effect.succeed([]) }),
+              Layer.mock(AgentWorkspace.AgentWorkspace)({
+                threadAgent: () => Effect.succeed(null),
+                list: Effect.succeed([]),
+              }),
               Layer.mock(ThreadManagementService.ThreadManagementService)({
                 getThreadShell: (threadId) =>
                   Effect.succeed(
@@ -230,6 +236,7 @@ it.effect(
                   }),
               }),
               Layer.mock(RoutingService.RoutingService)({
+                admitTurn: () => Effect.succeed(null),
                 scheduledRunAccount: (input) =>
                   Ref.update(routingCalls, (all) => [
                     ...all,
@@ -253,15 +260,16 @@ it.effect(
       const taskId = ScheduledTaskId.make("live-review-schedule");
       yield* service.upsert(makeTaskInput(taskId, { jobKind: "review" }));
 
-      // Run 1: Guide v1 maps review -> codex / gpt-6.2-astra (high) with Claude Opus fallback.
+      // Run 1: Guide v1 maps review -> codex / gpt-6.2-astra (high). Its Claude Opus fallback is
+      // on another account, so this ordinary schedule drops it and waits for its own (2026-12-20).
       yield* service.runNow({ id: taskId });
       yield* sql`UPDATE scheduled_tasks SET last_run_status = 'succeeded' WHERE task_id = ${taskId}`;
 
       // Update live Model Guide to v2 WITHOUT modifying the scheduled task.
       yield* Ref.set(guideRef, guideV2);
 
-      // Run 2: picks up Guide v2 -> claudeAgent / claude-sonnet-5-5 (medium) with Codex fallback,
-      // even though Run 1 left a low-context reusable run_thread_id on the old model.
+      // Run 2: picks up Guide v2 -> claudeAgent / claude-sonnet-5-5 (medium) with its same-account
+      // Opus fallback, even though Run 1 left a low-context reusable run_thread_id on the old model.
       yield* service.runNow({ id: taskId });
 
       assert.deepEqual(yield* Ref.get(launches), [
@@ -284,11 +292,7 @@ it.effect(
             model: "gpt-6.2-astra",
             options: [{ id: "reasoningEffort", value: "high" }],
           },
-          fallback: {
-            instanceId: ProviderInstanceId.make("claudeAgent"),
-            model: "claude-opus-5-5",
-            options: [{ id: "effort", value: "high" }],
-          },
+          fallback: undefined,
         },
         {
           current: {
@@ -297,9 +301,9 @@ it.effect(
             options: [{ id: "effort", value: "medium" }],
           },
           fallback: {
-            instanceId: ProviderInstanceId.make("codex"),
-            model: "gpt-6.2-astra",
-            options: [{ id: "reasoningEffort", value: "medium" }],
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            model: "claude-opus-5-5",
+            options: [{ id: "effort", value: "high" }],
           },
         },
       ]);
@@ -307,7 +311,7 @@ it.effect(
 );
 
 it.effect(
-  "resolves jobKind live without RoutingService, keeps null jobKind backward-compatible, and enforces Claude-only lanes",
+  "resolves jobKind live without RoutingService, keeps null jobKind backward-compatible, and refuses Finance with only cloud choices",
   () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse(now));
@@ -321,6 +325,7 @@ it.effect(
             Layer.mergeAll(
               NodeCrypto.layer,
               Layer.mock(AgentWorkspace.AgentWorkspace)({
+                threadAgent: () => Effect.succeed(null),
                 list: Effect.succeed([
                   {
                     profile: {
@@ -376,14 +381,19 @@ it.effect(
       yield* service.upsert(makeTaskInput("pinned-task", { title: "pinned-task", jobKind: null }));
       yield* service.runNow({ id: ScheduledTaskId.make("pinned-task") });
 
-      // 3. Claude-only lane (finance-admin) with jobKind="review" (Codex in guide) stays on Claude.
+      // 3. Neither the cloud-only guide nor the saved cloud selection is safe for Finance.
       yield* service.upsert(
         makeTaskInput("agent-goal:org:finance-admin", {
           title: "finance-review",
           jobKind: "review",
         }),
       );
-      yield* service.runNow({ id: ScheduledTaskId.make("agent-goal:org:finance-admin") });
+      const refused = yield* service.runNow({
+        id: ScheduledTaskId.make("agent-goal:org:finance-admin"),
+      });
+      assert.equal(refused.task.lastRunStatus, "waiting");
+      assert.match(refused.task.lastRunError ?? "", /local/);
+      assert.equal(refused.task.runCount, 0);
 
       const recorded = yield* Ref.get(launches);
       assert.deepEqual(recorded[0], {
@@ -398,8 +408,6 @@ it.effect(
         task: "pinned-task",
         model: pinnedFallbackSelection,
       });
-      assert.strictEqual(recorded[2]?.task, "agent-goal:org:finance-admin");
-      assert.strictEqual(recorded[2]?.model.instanceId, ProviderInstanceId.make("claudeAgent"));
-      assert.strictEqual(recorded[2]?.model.model, "claude-opus-5-5");
+      assert.lengthOf(recorded, 2);
     }).pipe(Effect.provide(SqlitePersistenceMemory)),
 );

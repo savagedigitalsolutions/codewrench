@@ -3,6 +3,26 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./blockedApps": {
+      "types": "./src/blockedApps.ts",
+      "import": "./src/blockedApps.ts"
+    },
+    "./openMenu": {
+      "types": "./src/openMenu.ts",
+      "import": "./src/openMenu.ts"
+    },
+    "./riskyNames": {
+      "types": "./src/riskyNames.ts",
+      "import": "./src/riskyNames.ts"
+    },
+    "./waysToBlockedApps": {
+      "types": "./src/waysToBlockedApps.ts",
+      "import": "./src/waysToBlockedApps.ts"
+    },
+    "./spokenTurn": {
+      "types": "./src/spokenTurn.ts",
+      "import": "./src/spokenTurn.ts"
+    },
     "./threadOrigin": {
       "types": "./src/threadOrigin.ts",
       "import": "./src/threadOrigin.ts"
@@ -86,6 +106,10 @@
     "./threadWaitingOn": {
       "types": "./src/threadWaitingOn.ts",
       "import": "./src/threadWaitingOn.ts"
+    },
+    "./clientQuestions": {
+      "types": "./src/clientQuestions.ts",
+      "import": "./src/clientQuestions.ts"
     },
     "./directorAsks": {
       "types": "./src/directorAsks.ts",

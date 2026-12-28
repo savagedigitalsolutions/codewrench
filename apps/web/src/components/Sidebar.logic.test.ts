@@ -13,6 +13,7 @@ import {
   deleteSelectedThreadEntries,
   filterSidebarProjectScopeItems,
   filterSidebarV2VisibleThreads,
+  groupActiveThreadsByProject,
   formatSidebarThreadModelSummary,
   formatWorkingDurationLabel,
   getFallbackThreadIdAfterDelete,
@@ -2472,5 +2473,79 @@ describe("formatSidebarThreadModelSummary", () => {
         auto: false,
       }),
     ).toBe("GPT-5.4 · Medium");
+  });
+});
+
+describe("auto-settled desktop/mobile parity", () => {
+  it("shelves auto-settled threads (settledAt without settledOverride) unless actively running or overridden to active", () => {
+    const autoSettled = makeThreadFixture({
+      id: ThreadId.make("auto-settled"),
+      settledAt: "2026-06-01T10:00:00.000Z",
+      settledOverride: null,
+      lastVisitedAt: "2026-06-01T11:00:00.000Z",
+    });
+    expect(isSidebarThreadShelvedAsSettled(autoSettled)).toBe(true);
+    expect(
+      isSidebarThreadShelvedAsSettled({
+        ...autoSettled,
+        settledOverride: "active",
+      }),
+    ).toBe(false);
+    expect(
+      isSidebarThreadShelvedAsSettled({
+        ...autoSettled,
+        runtime: {
+          providerInstanceId: ProviderInstanceId.make("provider-1"),
+          providerName: "Codex",
+          status: "waiting",
+          activeRunId: RunId.make("run-waiting"),
+          lastError: null,
+          updatedAt: "2026-06-01T12:00:00.000Z",
+        },
+      }),
+    ).toBe(false);
+    expect(
+      shouldNavigateAfterThreadPark({
+        action: "settle",
+        threadKey: "environment-local:auto-settled",
+        currentThreadKey: "environment-local:auto-settled",
+        now: "2026-06-02T00:00:00.000Z",
+        thread: autoSettled,
+      }),
+    ).toBe(true);
+  });
+});
+
+describe("groupActiveThreadsByProject", () => {
+  it("groups threads by logical project key, preserves internal order, and places No project last", () => {
+    const threads = [
+      { id: "t1", environmentId: "env-1", projectId: "scratch" },
+      { id: "t2", environmentId: "env-1", projectId: "acme" },
+      { id: "t3", environmentId: "env-1", projectId: "northwind" },
+      { id: "t4", environmentId: "env-1", projectId: "acme" },
+      { id: "t5", environmentId: "env-1", projectId: "scratch" },
+    ];
+    const folders = groupActiveThreadsByProject({
+      threads,
+      resolveProject: (thread) => {
+        if (thread.projectId === "scratch") {
+          return { projectKey: "scratch", label: "No project", isNoProject: true, project: null };
+        }
+        return {
+          projectKey: thread.projectId,
+          label: thread.projectId === "acme" ? "Acme Ops & Marketing" : "Northwind Digital",
+          isNoProject: false,
+          project: { id: thread.projectId },
+        };
+      },
+    });
+    expect(folders.map((folder) => folder.label)).toEqual([
+      "Acme Ops & Marketing",
+      "Northwind Digital",
+      "No project",
+    ]);
+    expect(folders[0]?.threads.map((thread) => thread.id)).toEqual(["t2", "t4"]);
+    expect(folders[1]?.threads.map((thread) => thread.id)).toEqual(["t3"]);
+    expect(folders[2]?.threads.map((thread) => thread.id)).toEqual(["t1", "t5"]);
   });
 });

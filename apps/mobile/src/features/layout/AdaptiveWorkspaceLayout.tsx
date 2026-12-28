@@ -51,6 +51,10 @@ import {
   resolveMobileProjectGroupingSettings,
 } from "../../state/project-grouping";
 import {
+  sharedSidebarProjectGroupingModeAtom,
+  useUpdateSharedSidebarProjectGroupingMode,
+} from "../../state/server";
+import {
   parseActiveThreadPath,
   useHardwareKeyboardCommand,
 } from "../keyboard/hardwareKeyboardCommands";
@@ -207,15 +211,25 @@ export function AdaptiveWorkspaceLayout(props: {
   readonly workspaceRouteKey: string | undefined;
 }) {
   const preferencesResult = useAtomValue(mobilePreferencesAtom);
+  const sharedProjectGroupingMode = useAtomValue(sharedSidebarProjectGroupingModeAtom);
+  // Mirror incoming server changes to sharedSidebarProjectGroupingMode into local
+  // preferences so cold starts before any server connects show the same grouping mode.
+  useUpdateSharedSidebarProjectGroupingMode();
   if (!AsyncResult.isSuccess(preferencesResult)) {
     return AsyncResult.isFailure(preferencesResult) ? (
       <AdaptiveWorkspaceLayoutContent
         {...props}
-        projectGroupingMode={DEFAULT_MOBILE_PROJECT_GROUPING_SETTINGS.sidebarProjectGroupingMode}
+        projectGroupingMode={
+          sharedProjectGroupingMode ??
+          DEFAULT_MOBILE_PROJECT_GROUPING_SETTINGS.sidebarProjectGroupingMode
+        }
       />
     ) : null;
   }
-  const groupingSettings = resolveMobileProjectGroupingSettings(preferencesResult.value);
+  const groupingSettings = resolveMobileProjectGroupingSettings(
+    preferencesResult.value,
+    sharedProjectGroupingMode,
+  );
   return (
     <AdaptiveWorkspaceLayoutContent
       {...props}
@@ -435,6 +449,10 @@ function AdaptiveWorkspaceLayoutContent(
     });
   }, [navigation]);
 
+  const handleOpenTasks = useCallback(() => {
+    navigation.navigate("Tasks");
+  }, [navigation]);
+
   const handleNewThreadOnBranch = useCallback(
     (thread: EnvironmentThreadShell) => {
       navigation.navigate("NewTaskSheet", {
@@ -598,6 +616,7 @@ function AdaptiveWorkspaceLayoutContent(
                       selectedThreadKey={selectedThreadKey}
                       onOpenSettings={handleOpenSettings}
                       onOpenEnvironmentSettings={handleOpenEnvironmentSettings}
+                      onOpenTasks={handleOpenTasks}
                       onNewThreadInProject={handleNewThreadInProject}
                       onNewThreadOnBranch={handleNewThreadOnBranch}
                       onSelectThread={handleSelectThread}

@@ -24,7 +24,8 @@ done
 mkdir -p "$(dirname "$output")"
 compile() { # <swift target arch> <output>
   # The embedded Info.plist carries the usage descriptions macOS asks for when it prompts.
-  swiftc -O -swift-version 5 -target "$1-apple-macos12.0" "$here/main.swift" "$here/TranscriptAccumulator.swift" -o "$2" \
+  swiftc -O -swift-version 5 -target "$1-apple-macos12.0" \
+    "$here/main.swift" "$here/TranscriptAccumulator.swift" "$here/CallPCM.swift" "$here/CallSpeech.swift" -o "$2" \
     -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$here/Info.plist"
 }
 

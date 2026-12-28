@@ -3,7 +3,7 @@ import type { VoiceConnectionState } from "./liveConnection";
 import { randomUUID } from "../lib/utils";
 
 const ELEVEN_VOICE_ID = "21m00Tcm4TlvDq8ikWAM";
-export function spokenText(text: string): string {
+export function spokenText(text: string, limit = 2400): string {
   return text
     .replace(/```[\s\S]*?```/g, " Code is available in the conversation. ")
     .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
@@ -11,7 +11,7 @@ export function spokenText(text: string): string {
     .replace(/[#*`]/g, "")
     .replace(/\s+/g, " ")
     .trim()
-    .slice(0, 2400);
+    .slice(0, limit);
 }
 
 /** Scribe handles listening; completed utterances go to the existing agent, never a second LLM. */

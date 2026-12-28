@@ -1,7 +1,11 @@
 // @effect-diagnostics preferSchemaOverJson:off - predates the integration line; some uses sit inside SQL templates, where a next-line comment would become SQL.
 import { assert, it } from "@effect/vitest";
 import { afterEach, vi } from "vite-plus/test";
-import { ProviderInstanceId } from "@t3tools/contracts";
+import {
+  ProviderInstanceId,
+  ScheduledTaskId,
+  type ScheduledTaskSchedule,
+} from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Ref from "effect/Ref";
@@ -720,6 +724,30 @@ it.effect("a limit resume refused again keeps the wait until the next resume fin
   }).pipe(Effect.scoped, Effect.provide(SqlitePersistenceMemory)),
 );
 
+it.effect("a second refusal inside the grace keeps the schedule linked to the next resume", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse(now));
+    const h = yield* harness;
+    const refused = yield* refusedAndWaiting(h);
+    yield* armResume(refused);
+    yield* Ref.set(h.quota, { blocked: false, resetAt: null });
+    yield* TestClock.setTime(Date.parse(resetAt));
+    yield* h.poll;
+    const waiting = (yield* h.service.list()).tasks[0]!;
+    const again = yield* resumeRun(refused, "failed", { kind: "limit-resume" });
+    yield* armResume(again);
+    yield* TestClock.adjust("1 minute");
+    yield* h.poll;
+    yield* resumeRun(again, "running", { kind: "limit-resume" });
+    yield* TestClock.adjust("1 hour");
+    yield* h.poll;
+    assert.equal(yield* Ref.get(h.dispatches), 1);
+    const rearmed = (yield* h.service.list()).tasks[0]!;
+    assert.equal(rearmed.lastRunStatus, "waiting");
+    assert.equal(rearmed.execution?.messageId, waiting.execution?.messageId);
+  }).pipe(Effect.scoped, Effect.provide(SqlitePersistenceMemory)),
+);
+
 it.effect("a limit resume that used tools before failing blocks for a person to reconcile", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(Date.parse(now));
@@ -816,5 +844,372 @@ it.effect(
       assert.equal(task.enabled, false);
       assert.equal(task.lastRunStatus, "blocked");
       assert.equal(task.nextRunAt, null);
+    }).pipe(Effect.scoped, Effect.provide(SqlitePersistenceMemory)),
+);
+
+const morning = {
+  regular: "2026-12-21T13:00:00.000Z",
+  retry: "2026-12-20T15:35:55.203Z",
+  observed: "2026-12-20T15:45:58.980Z",
+  attempts: 2,
+};
+const afternoon = {
+  regular: "2026-12-20T21:00:00.000Z",
+  retry: "2026-12-19T21:15:15.967Z",
+  observed: "2026-12-19T21:25:18.376Z",
+  attempts: 1,
+};
+
+const fixedTime = (slot: string) => {
+  const { hour, minute } = DateTime.toParts(
+    DateTime.setZone(DateTime.makeUnsafe(slot), DateTime.zoneMakeLocal()),
+  );
+  return { type: "fixed_time" as const, timeOfDay: `${hour}:${String(minute).padStart(2, "0")}` };
+};
+
+const waitingRetry = (
+  slot = afternoon,
+  schedule: ScheduledTaskSchedule = fixedTime(slot.regular),
+) =>
+  Effect.gen(function* () {
+    const h = yield* harness;
+    const due = Date.parse(slot.retry);
+    yield* TestClock.setTime(due - (slot.attempts === 2 ? 20 : 5) * 60_000);
+    yield* h.service.upsert({ ...input, schedule });
+    yield* h.service.runNow({ id: input.id! });
+    if (slot.attempts === 2) {
+      yield* failRun("provider_error");
+      yield* h.poll;
+      yield* TestClock.setTime(due - 15 * 60_000);
+      yield* h.poll;
+    }
+    yield* failRun("provider_error");
+    yield* h.poll;
+    const read = h.service
+      .list()
+      .pipe(Effect.map(({ tasks }) => tasks.find((t) => t.id === input.id)!));
+    const waiting = yield* read;
+    assert.equal(waiting.lastRunStatus, "waiting");
+    assert.equal(waiting.nextRunAt, slot.retry);
+    assert.equal(waiting.execution?.nextEligibleAt, slot.retry);
+    assert.equal(waiting.execution?.retryCount, slot.attempts);
+    return { ...h, read, waiting };
+  });
+
+it.effect.each([morning, afternoon])(
+  "retires only the missed provider retry due $retry and keeps the regular slot",
+  (slot) =>
+    Effect.gen(function* () {
+      const h = yield* waitingRetry(slot);
+      yield* TestClock.setTime(Date.parse(slot.observed));
+      yield* h.poll;
+      yield* h.poll;
+      const skipped = yield* h.read;
+      assert.equal(skipped.nextRunAt, slot.regular);
+      assert.equal(yield* Ref.get(h.dispatches), slot.attempts);
+      assert.equal(skipped.lastRunStatus, "skipped");
+      assert.match(skipped.lastRunError ?? "", /missed.*provider retry/i);
+      assert.deepEqual(skipped.execution, {
+        ...h.waiting.execution!,
+        nextEligibleAt: null,
+        reason: skipped.lastRunError,
+      });
+      assert.equal(skipped.lastRunAt, h.waiting.lastRunAt);
+      assert.equal(skipped.runCount, slot.attempts);
+      yield* TestClock.setTime(Date.parse(slot.regular));
+      yield* h.poll;
+      yield* h.poll;
+      assert.equal(yield* Ref.get(h.dispatches), slot.attempts + 1);
+      assert.equal((yield* h.read).lastRunStatus, "running");
+      yield* failRun("provider_error");
+      yield* h.poll;
+      assert.equal((yield* h.read).execution?.retryCount, slot.attempts + 1);
+    }).pipe(Effect.scoped, Effect.provide(SqlitePersistenceMemory)),
+);
+
+it.effect.each([
+  { label: "at exactly ten minutes", schedule: fixedTime(afternoon.regular), lateMs: 600_000 },
+  { label: "on an overdue interval", schedule: input.schedule, lateMs: 600_001 },
+] as const)("dispatches the provider retry once $label", ({ schedule, lateMs }) =>
+  Effect.gen(function* () {
+    const h = yield* waitingRetry(afternoon, schedule);
+    yield* TestClock.setTime(Date.parse(afternoon.retry) - 1);
+    yield* h.poll;
+    assert.deepEqual(yield* h.read, h.waiting);
+    yield* TestClock.adjust(lateMs + 1);
+    yield* h.poll;
+    yield* h.poll;
+    assert.equal((yield* h.read).lastRunStatus, "running");
+    assert.equal(yield* Ref.get(h.dispatches), 2);
+  }).pipe(Effect.scoped, Effect.provide(SqlitePersistenceMemory)),
+);
+
+it.effect("reconciles a pending receipt even after the retry window was missed", () =>
+  Effect.gen(function* () {
+    const h = yield* waitingRetry();
+    yield* TestClock.setTime(Date.parse(afternoon.observed));
+    yield* h.poll;
+    assert.equal((yield* h.read).lastRunStatus, "skipped");
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'running', completed_at = NULL`;
+    yield* h.poll;
+    const active = yield* h.read;
+    assert.equal(active.lastRunStatus, "running");
+    assert.isString(active.execution?.messageId);
+    yield* TestClock.setTime(Date.parse(afternoon.regular));
+    yield* h.poll;
+    assert.equal(yield* Ref.get(h.dispatches), 1);
+  }).pipe(Effect.scoped, Effect.provide(SqlitePersistenceMemory)),
+);
+
+it.effect("does not infer a missed retry from a schedule edit or a later missed regular slot", () =>
+  Effect.gen(function* () {
+    const h = yield* waitingRetry();
+    const schedule = fixedTime("2026-12-19T22:00:00.000Z");
+    yield* h.service.upsert({ ...input, schedule });
+    yield* TestClock.setTime(Date.parse(afternoon.observed));
+    yield* h.poll;
+    const edited = yield* h.read;
+    assert.notEqual(edited.nextRunAt, afternoon.retry);
+    assert.deepEqual(edited.execution, h.waiting.execution);
+    yield* TestClock.setTime(Date.parse(edited.nextRunAt!) + 600_001);
+    yield* h.poll;
+    const missed = yield* h.read;
+    assert.equal(missed.nextRunAt, "2026-12-20T22:00:00.000Z");
+    assert.equal(missed.lastRunStatus, "waiting");
+    assert.deepEqual(missed.execution, h.waiting.execution);
+    assert.equal(yield* Ref.get(h.dispatches), 1);
+  }).pipe(Effect.scoped, Effect.provide(SqlitePersistenceMemory)),
+);
+
+it.effect("retains the refused message and quota hold when its fixed-time reset is overdue", () =>
+  Effect.gen(function* () {
+    const h = yield* harness;
+    yield* TestClock.setTime(Date.parse(afternoon.retry) - 60_000);
+    yield* h.service.upsert({ ...input, schedule: fixedTime(afternoon.regular) });
+    const { task } = yield* h.service.runNow({ id: input.id! });
+    yield* Ref.set(h.quota, { blocked: true, resetAt: afternoon.retry });
+    yield* failRun("usage_limit");
+    yield* h.poll;
+    yield* TestClock.setTime(Date.parse(afternoon.observed));
+    yield* h.poll;
+    const held = (yield* h.service.list()).tasks[0]!;
+    assert.equal(held.lastRunStatus, "waiting");
+    assert.equal(held.execution?.failureClass, "usage_limit");
+    assert.isString(task.execution?.messageId);
+    assert.equal(held.execution?.messageId, task.execution?.messageId);
+    assert.equal(yield* Ref.get(h.dispatches), 1);
+  }).pipe(Effect.scoped, Effect.provide(SqlitePersistenceMemory)),
+);
+
+it.effect.each(
+  Object.entries({
+    "uncertain effects": {
+      outstanding: [
+        { id: "a", scope: "inbox", revision: "1", state: "uncertain" as const, dueAt: null },
+      ],
+    },
+    "a linked message": { messageId: "pending" },
+    "a precheck hold": { reason: "Precheck unavailable." },
+  }),
+)("does not replace %s with a missed provider retry", ([, change]) =>
+  Effect.gen(function* () {
+    const h = yield* waitingRetry();
+    const sql = yield* SqlClient.SqlClient;
+    const execution = { ...h.waiting.execution!, ...change };
+    yield* sql`UPDATE scheduled_tasks SET execution_json = ${JSON.stringify(execution)}`;
+    yield* TestClock.setTime(Date.parse(afternoon.observed));
+    yield* h.poll;
+    const held = yield* h.read;
+    assert.equal(held.nextRunAt, afternoon.regular);
+    assert.equal(held.lastRunStatus, "waiting");
+    assert.deepEqual(held.execution, execution);
+    assert.equal(yield* Ref.get(h.dispatches), 1);
+  }).pipe(Effect.scoped, Effect.provide(SqlitePersistenceMemory)),
+);
+
+it.effect.each(
+  Object.entries({
+    claim: "last_run_status = 'running'",
+    pause: "enabled = 0, next_run_at = NULL",
+    edit: "next_run_at = '2026-12-20T23:00:00.000Z'",
+    reconciliation: "execution_json = json_set(execution_json, '$.messageId', 'new')",
+  }),
+)("a concurrent %s wins over a stale missed-slot write", ([label, update]) =>
+  Effect.gen(function* () {
+    const h = yield* waitingRetry();
+    const sql = yield* SqlClient.SqlClient;
+    // The first ordinary skip changes the second row after both were read by the same poll.
+    yield* h.service.upsert({
+      ...input,
+      id: ScheduledTaskId.make("first"),
+      schedule: fixedTime(afternoon.regular),
+    });
+    yield* sql`UPDATE scheduled_tasks SET next_run_at = '2026-12-19T21:00:00.000Z' WHERE task_id = 'first'`;
+    yield* sql.unsafe(`CREATE TRIGGER race AFTER UPDATE ON scheduled_tasks WHEN NEW.task_id = 'first'
+        BEGIN UPDATE scheduled_tasks SET ${update} WHERE task_id = 'schedule'; END`);
+    yield* TestClock.setTime(Date.parse(afternoon.observed));
+    yield* h.poll;
+    const first = (yield* h.service.list()).tasks.find((t) => t.id === "first")!;
+    assert.equal(first.nextRunAt, afternoon.regular);
+    assert.equal(first.lastRunStatus, "never");
+    assert.equal(first.execution, undefined);
+    const current = yield* h.read;
+    assert.equal(current.updatedAt, h.waiting.updatedAt);
+    assert.equal(current.lastRunStatus, label === "claim" ? "running" : "waiting");
+    assert.equal(
+      current.nextRunAt,
+      label === "pause" ? null : label === "edit" ? "2026-12-20T23:00:00.000Z" : afternoon.retry,
+    );
+    assert.equal(current.execution?.messageId, label === "reconciliation" ? "new" : null);
+    assert.equal(yield* Ref.get(h.dispatches), 1);
+  }).pipe(Effect.scoped, Effect.provide(SqlitePersistenceMemory)),
+);
+
+it.effect(
+  "a sweep that fails goes on at its next slot, and three failed slots in a row switch it off",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(now));
+      const h = yield* harness;
+      yield* h.service.upsert({ ...input, jobKind: "sweep" });
+      yield* h.service.runNow({ id: input.id! });
+      for (let slot = 1; slot <= 3; slot++) {
+        yield* failRun("unknown");
+        yield* h.poll;
+        const task = (yield* h.service.list()).tasks[0]!;
+        assert.equal(task.execution?.failedSlots, slot);
+        assert.equal(task.execution?.retryCount, 0);
+        if (slot < 3) {
+          assert.equal(task.lastRunStatus, "failed");
+          assert.equal(task.enabled, true);
+          assert.isNotNull(task.nextRunAt);
+          assert.match(task.lastRunError ?? "", /3 failed runs in a row switch it off/);
+          yield* TestClock.adjust("1 hour");
+          yield* h.poll;
+          assert.equal(yield* Ref.get(h.dispatches), slot + 1);
+        } else {
+          assert.equal(task.lastRunStatus, "blocked");
+          assert.equal(task.enabled, false);
+          assert.equal(task.nextRunAt, null);
+          assert.match(task.lastRunError ?? "", /switched itself off/);
+        }
+      }
+      yield* TestClock.adjust("2 hours");
+      yield* h.poll;
+      assert.equal(yield* Ref.get(h.dispatches), 3);
+      // Switching it back on starts the count again.
+      const { task: resumed } = yield* h.service.setEnabled({ id: input.id!, enabled: true });
+      assert.equal(resumed.lastRunStatus, "never");
+      assert.equal(resumed.enabled, true);
+      assert.isUndefined(resumed.execution?.failedSlots);
+    }).pipe(Effect.scoped, Effect.provide(SqlitePersistenceMemory)),
+);
+
+it.effect("a review's failed-slot count clears when a later slot succeeds", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse(now));
+    const sql = yield* SqlClient.SqlClient;
+    const h = yield* harness;
+    yield* h.service.upsert({ ...input, jobKind: "review" });
+    yield* h.service.runNow({ id: input.id! });
+    yield* failRun("unknown");
+    yield* h.poll;
+    assert.equal((yield* h.service.list()).tasks[0]?.execution?.failedSlots, 1);
+    yield* TestClock.adjust("1 hour");
+    yield* h.poll;
+    assert.equal(yield* Ref.get(h.dispatches), 2);
+    yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'completed', completed_at = ${now}
+      WHERE status = 'running'`;
+    yield* h.poll;
+    const task = (yield* h.service.list()).tasks[0]!;
+    assert.equal(task.lastRunStatus, "succeeded");
+    assert.equal(task.enabled, true);
+    assert.isUndefined(task.execution?.failedSlots);
+  }).pipe(Effect.scoped, Effect.provide(SqlitePersistenceMemory)),
+);
+
+it.effect("short retries start again at each new slot of a sweep", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse(now));
+    const h = yield* harness;
+    yield* h.service.upsert({ ...input, jobKind: "sweep" });
+    yield* h.service.runNow({ id: input.id! });
+    for (let attempt = 0; attempt < 3; attempt++) {
+      yield* failRun("transport_error", true);
+      yield* h.poll;
+      if (attempt < 2) {
+        assert.equal((yield* h.service.list()).tasks[0]?.lastRunStatus, "waiting");
+        yield* TestClock.adjust(attempt === 0 ? "1 minute" : "2 minutes");
+        yield* h.poll;
+      }
+    }
+    assert.equal(yield* Ref.get(h.dispatches), 3);
+    let task = (yield* h.service.list()).tasks[0]!;
+    assert.equal(task.lastRunStatus, "failed");
+    assert.equal(task.enabled, true);
+    assert.equal(task.execution?.retryCount, 0);
+    assert.equal(task.execution?.failedSlots, 1);
+    yield* TestClock.adjust("1 hour");
+    yield* h.poll;
+    assert.equal(yield* Ref.get(h.dispatches), 4);
+    yield* failRun("transport_error", true);
+    yield* h.poll;
+    task = (yield* h.service.list()).tasks[0]!;
+    assert.equal(task.lastRunStatus, "waiting");
+    assert.equal(task.execution?.retryCount, 1);
+    assert.equal(task.execution?.failedSlots, 1);
+  }).pipe(Effect.scoped, Effect.provide(SqlitePersistenceMemory)),
+);
+
+it.effect("switching a schedule off and on again clears its failed-slot count", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse(now));
+    const h = yield* harness;
+    yield* h.service.upsert({ ...input, jobKind: "sweep" });
+    yield* h.service.runNow({ id: input.id! });
+    yield* failRun("unknown");
+    yield* h.poll;
+    assert.equal((yield* h.service.list()).tasks[0]?.execution?.failedSlots, 1);
+    yield* h.service.setEnabled({ id: input.id!, enabled: false });
+    const { task } = yield* h.service.setEnabled({ id: input.id!, enabled: true });
+    assert.equal(task.enabled, true);
+    assert.isNotNull(task.nextRunAt);
+    assert.isUndefined(task.execution?.failedSlots);
+  }).pipe(Effect.scoped, Effect.provide(SqlitePersistenceMemory)),
+);
+
+it.effect(
+  "a sweep refused on a hold scoped to another model goes on without counting the slot",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(now));
+      const sql = yield* SqlClient.SqlClient;
+      const h = yield* harness;
+      yield* Ref.set(h.quota, { blocked: true, resetAt, scope: ["fable"] });
+      yield* h.service.upsert({ ...input, jobKind: "sweep", modelSelection: claude });
+      yield* h.service.runNow({ id: input.id! });
+      // A refusal is the provider's limit, not a failed run, so three in a row never switch it off.
+      for (let slot = 1; slot <= 3; slot++) {
+        if (slot > 1) {
+          yield* TestClock.adjust("1 hour");
+          yield* h.poll;
+          assert.equal(yield* Ref.get(h.dispatches), slot);
+        }
+        yield* failRun("usage_limit");
+        yield* sql`UPDATE orchestration_v2_projection_turn_items
+        SET payload_json = json_set(payload_json, '$.failure.resetAt', ${resetAt})
+        WHERE type = 'error'`;
+        yield* h.poll;
+        const task = (yield* h.service.list()).tasks[0]!;
+        assert.isUndefined(task.execution?.failedSlots);
+        assert.equal(task.execution?.nextEligibleAt, null);
+        assert.equal(task.lastRunStatus, "failed");
+        assert.equal(task.enabled, true);
+        assert.isNotNull(task.nextRunAt);
+      }
+      yield* TestClock.adjust("1 hour");
+      yield* h.poll;
+      assert.equal(yield* Ref.get(h.dispatches), 4);
     }).pipe(Effect.scoped, Effect.provide(SqlitePersistenceMemory)),
 );

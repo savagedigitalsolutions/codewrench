@@ -40,7 +40,9 @@ export interface AttentionThread {
   readonly archivedAt?: string | null | undefined;
   readonly deletedAt?: string | null | undefined;
   readonly settledOverride?: string | null | undefined;
+  readonly settledAt?: string | null | undefined;
   readonly snoozedUntil?: string | null | undefined;
+  readonly snoozedAt?: string | null | undefined;
   readonly lastVisitedAt?: string | null | undefined;
   readonly manualUnreadAt?: string | null | undefined;
   readonly hasPendingApprovals?: boolean | undefined;
@@ -122,13 +124,46 @@ export function threadAttentionBucket(thread: AttentionThread): ThreadAttentionB
  * that was never implemented "active", and plans proposed in an ordinary conversation never are,
  * so without the mode check a settled thread with one old plan stayed in the list for good.
  */
+/**
+ * Whether the server marks this thread settled: explicit `settledOverride === "settled"`, or an
+ * auto-settled / v1-migrated `settledAt` timestamp that has not been overridden to `"active"`.
+ * Matches server `includeShellInUnsettledSnapshot` / SQL unsettled filtering so web (`unsettledOnly: false`)
+ * and mobile (`unsettledOnly: true`) classify identical sets of threads as settled.
+ */
+export function isThreadMarkedSettled(
+  thread: Pick<AttentionThread, "settledOverride" | "settledAt">,
+): boolean {
+  return (
+    thread.settledOverride === "settled" ||
+    (thread.settledAt != null && thread.settledOverride !== "active")
+  );
+}
+
 export function isThreadShelvedAsSettled(thread: AttentionThread): boolean {
   return (
-    thread.settledOverride === "settled" &&
+    isThreadMarkedSettled(thread) &&
     threadAttentionBucket(thread) !== "needs-input" &&
     !(thread.interactionMode === "plan" && thread.hasActionableProposedPlan === true) &&
     thread.hasQueuedMessages !== true
   );
+}
+
+/**
+ * Runtime-aware Settled-shelf membership shared by web and mobile thread lists (and matching
+ * server `includeShellInUnsettledSnapshot`): threads settled while an active run is still executing
+ * stay visible in the active list until the run finishes.
+ */
+export function isThreadActivelyShelvedAsSettled(thread: AttentionThread): boolean {
+  if (!isThreadShelvedAsSettled(thread)) return false;
+  const runtimeStatus = thread.runtime?.status;
+  if (runtimeStatus !== undefined && RUNNING_RUNTIME_STATUSES.has(runtimeStatus)) {
+    return false;
+  }
+  const latestRunStatus = thread.latestRun?.status;
+  if (latestRunStatus !== undefined && RUNNING_RUNTIME_STATUSES.has(latestRunStatus)) {
+    return false;
+  }
+  return true;
 }
 export function normalizeThreadAttentionFilter(value: unknown): ThreadAttentionFilter {
   if (value === "needs-me" || value === "needs-attention" || value === "awaiting-answer")
@@ -167,26 +202,48 @@ export function hiddenAsAutomation(thread: AttentionThread): boolean {
   return attentionThreadIsAutomation(thread) && !threadAttentionUrgent(thread);
 }
 
+function isThreadSnoozedForAttention(thread: AttentionThread, now: number): boolean {
+  if (thread.pinnedAt != null) return false;
+  if (timestamp(thread.snoozedUntil) <= now) return false;
+  if (thread.hasPendingApprovals === true || thread.hasPendingUserInput === true) return false;
+  const snoozedAtMs = timestamp(thread.snoozedAt);
+  if (snoozedAtMs > 0) {
+    if (
+      thread.runtime?.status === "failed" &&
+      timestamp(threadReviewTimestamp(thread)) > snoozedAtMs
+    ) {
+      return false;
+    }
+    if (
+      thread.latestRun?.status === "completed" &&
+      timestamp(thread.latestRun.completedAt) > snoozedAtMs
+    ) {
+      return false;
+    }
+    return true;
+  }
+  return !hasUnreviewedThreadError(thread);
+}
+
 export function matchesThreadAttentionFilter(
   thread: AttentionThread,
   filter: ThreadAttentionFilter,
   now: number,
 ): boolean {
   if (thread.archivedAt || thread.deletedAt) return false;
-  const urgent = threadAttentionUrgent(thread);
-  const snoozed = !urgent && timestamp(thread.snoozedUntil) > now;
+  const snoozed = isThreadSnoozedForAttention(thread, now);
   if (filter === "snoozed") return snoozed;
   if (snoozed) return false;
   if (filter === "all") return true;
   if (filter === "automation") return attentionThreadIsAutomation(thread);
   if (filter === "unread") return threadAttentionUnread(thread);
   if (filter === "pinned") return thread.pinnedAt != null;
-  if (filter === "done") return thread.settledOverride === "settled";
+  const settled = isThreadMarkedSettled(thread);
+  if (filter === "done") return settled;
   // The latest run stopped with an error and nobody has put the thread away.
-  if (filter === "failed")
-    return thread.runtime?.status === "failed" && thread.settledOverride !== "settled";
+  if (filter === "failed") return thread.runtime?.status === "failed" && !settled;
   // Settled sessions can retain their last runtime state after being closed.
-  if (filter === "running" && thread.settledOverride === "settled") return false;
+  if (filter === "running" && settled) return false;
   return threadAttentionBucket(thread) === filter;
 }
 /**
@@ -219,7 +276,7 @@ export function countThreadsByAttentionFilter(
       thread.hasPendingApprovals === true || thread.hasPendingUserInput === true || unreviewedError;
     const isAutomation = attentionThreadIsAutomation(thread);
     const hideFromNonAutomation = hideAutomation && isAutomation && !urgent;
-    if (!urgent && timestamp(thread.snoozedUntil) > now) {
+    if (isThreadSnoozedForAttention(thread, now)) {
       if (!hideFromNonAutomation) counts.snoozed += 1;
       continue;
     }
@@ -227,7 +284,7 @@ export function countThreadsByAttentionFilter(
     if (hideFromNonAutomation) continue;
     counts.all += 1;
     if (thread.pinnedAt != null) counts.pinned += 1;
-    const settled = thread.settledOverride === "settled";
+    const settled = isThreadMarkedSettled(thread);
     if (settled) counts.done += 1;
     if (thread.runtime?.status === "failed" && !settled) counts.failed += 1;
     const unread =
@@ -278,7 +335,7 @@ const priorities: Record<ThreadAttentionBucket, number> = {
  * When the thread last moved: the latest of its last message, run start, run finish and creation.
  * General updatedAt is left out for the same reason as in `sortThreadsByAttention`.
  */
-function threadLastUpdateTime(thread: AttentionThread): number {
+export function threadLastUpdateTime(thread: AttentionThread): number {
   return Math.max(
     timestamp(thread.latestUserMessageAt),
     timestamp(thread.latestRun?.requestedAt),

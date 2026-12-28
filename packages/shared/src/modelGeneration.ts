@@ -14,6 +14,7 @@ const CURRENT_GENERATION_MODELS: ReadonlyArray<string> = [
   "claude-haiku-5-5",
   "gpt-6.2-sol",
   "gpt-6.2-astra",
+  "gpt-6.3-astra",
 ];
 
 const CURRENT = new Set(CURRENT_GENERATION_MODELS);

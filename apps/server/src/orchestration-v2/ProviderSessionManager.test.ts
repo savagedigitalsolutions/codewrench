@@ -34,6 +34,7 @@ import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 import { HttpServer } from "effect/unstable/http";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import { ProviderWorkspaceMissingError } from "../provider/Errors.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -58,6 +59,8 @@ import {
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import { runStartedBy } from "../mcp/hostComputerOrigin.ts";
+import { ORIGIN_RECORDS } from "../mcp/hostComputerRuns.ts";
 import { settleWorkEndedWithProcess } from "./OrphanedSubagentWork.ts";
 
 const TestDatabaseLayer = SqlitePersistenceMemory;
@@ -258,6 +261,7 @@ function makeProviderAdapter(
     }) => Effect.Effect<boolean>;
     readonly startTurn?: () => Effect.Effect<void, ProviderAdapterProtocolError>;
     readonly interruptTurn?: () => Effect.Effect<void, ProviderAdapterProtocolError>;
+    readonly nativeSessionExists?: () => Effect.Effect<boolean>;
   } = {},
 ): ProviderAdapterV2Shape {
   return {
@@ -335,6 +339,9 @@ function makeProviderAdapter(
           ...(options.isThreadLoaded === undefined
             ? {}
             : { isThreadLoaded: options.isThreadLoaded }),
+          ...(options.nativeSessionExists === undefined
+            ? {}
+            : { nativeSessionExists: options.nativeSessionExists }),
           startTurn: () => options.startTurn?.() ?? Effect.void,
           steerTurn: () => Effect.void,
           interruptTurn: () =>
@@ -386,8 +393,11 @@ function makeTestLayer(input: {
   }) => Effect.Effect<boolean>;
   readonly startTurn?: () => Effect.Effect<void, ProviderAdapterProtocolError>;
   readonly interruptTurn?: () => Effect.Effect<void, ProviderAdapterProtocolError>;
+  readonly nativeSessionExists?: () => Effect.Effect<boolean>;
   readonly serverSettingsLayer?: ReturnType<typeof ServerSettings.layerTest>;
   readonly projectServiceLayer?: Layer.Layer<ProjectService.ProjectService>;
+  /** The stores' own database, for what the manager reads from it directly. */
+  readonly databaseLayer?: typeof TestDatabaseLayer;
 }) {
   const configuredEventSinkLayer = input.failReleaseEventWrites
     ? FailingReleaseEventSinkLayer
@@ -409,6 +419,9 @@ function makeTestLayer(input: {
       ...(input.isThreadLoaded === undefined ? {} : { isThreadLoaded: input.isThreadLoaded }),
       ...(input.startTurn === undefined ? {} : { startTurn: input.startTurn }),
       ...(input.interruptTurn === undefined ? {} : { interruptTurn: input.interruptTurn }),
+      ...(input.nativeSessionExists === undefined
+        ? {}
+        : { nativeSessionExists: input.nativeSessionExists }),
     }),
   );
   const providerEventIngestorTestLayer = ProviderEventIngestor.layer.pipe(
@@ -433,6 +446,7 @@ function makeTestLayer(input: {
           TestStoresLayer,
           ...(input.serverSettingsLayer === undefined ? [] : [input.serverSettingsLayer]),
           ...(input.projectServiceLayer === undefined ? [] : [input.projectServiceLayer]),
+          ...(input.databaseLayer === undefined ? [] : [input.databaseLayer]),
         ),
       ),
     ),
@@ -4513,4 +4527,458 @@ it.effect(
         Effect.scoped,
       );
     }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 clears the cached resumeThread after codex_unsupported_history or broken disposition even when the runtime does not report its load state",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const effect = Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const now = yield* DateTime.now;
+        const projectId = yield* idAllocator.allocate.project({
+          fixtureName: "provider-session-manager-resume-cleared-unsupported",
+        });
+        const threadId = yield* idAllocator.allocate.thread({
+          fixtureName: "provider-session-manager-resume-cleared-unsupported-thread",
+          projectId,
+        });
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        const providerThread = makeProviderThread({
+          idAllocator,
+          threadId,
+          providerSessionId,
+          now,
+        });
+        const threadCreated = yield* makeThreadCreatedEvent({ idAllocator, threadId, now });
+        yield* eventSink.write({ events: [threadCreated] });
+
+        const runtime = yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const resume = runtime.resumeThread({
+          providerThread,
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerTurnId = idAllocator.derive.providerTurn({
+          driver: CODEX_DRIVER,
+          nativeTurnId: "resume-cleared-turn",
+        });
+
+        yield* resume;
+        assert.equal((yield* Ref.get(state)).resumeCount, 1);
+
+        const queue = (yield* Ref.get(state)).eventQueues.get(String(providerSessionId));
+        assert.isDefined(queue);
+        const subscription = yield* runtime.subscribeEvents!;
+
+        // A codex_unsupported_history failure poisons the native thread even when
+        // threadDisposition stays reusable; the next turn must re-run resumeThread
+        // so the adapter can inspect native history and roll over to a fresh session.
+        yield* Queue.offer(queue!, {
+          type: "turn.terminal",
+          driver: CODEX_DRIVER,
+          providerThreadId: providerThread.id,
+          providerTurnId,
+          runOrdinal: 1,
+          status: "failed",
+          failureItemOrdinal: 1,
+          failure: {
+            class: "provider_error",
+            code: "codex_unsupported_history",
+            message: "ChatGPT sharing rejected an item in this session's history.",
+            retryable: false,
+          },
+          threadDisposition: "reusable",
+        });
+        yield* subscription.events.pipe(Stream.runHead);
+        yield* resume;
+        assert.equal((yield* Ref.get(state)).resumeCount, 2);
+
+        // A broken threadDisposition must also invalidate the cached resume state.
+        const secondSubscription = yield* runtime.subscribeEvents!;
+        yield* Queue.offer(queue!, {
+          type: "turn.terminal",
+          driver: CODEX_DRIVER,
+          providerThreadId: providerThread.id,
+          providerTurnId,
+          runOrdinal: 2,
+          status: "failed",
+          failureItemOrdinal: 1,
+          failure: {
+            class: "provider_error",
+            code: "provider_error",
+            message: "Thread broken.",
+            retryable: false,
+          },
+          threadDisposition: "broken",
+        });
+        yield* secondSubscription.events.pipe(Stream.runHead);
+        yield* resume;
+        assert.equal((yield* Ref.get(state)).resumeCount, 3);
+      });
+
+      yield* effect.pipe(
+        Effect.provide(makeTestLayer({ state, idleTimeoutMs: 60_000 })),
+        Effect.scoped,
+      );
+    }),
+);
+
+/**
+ * A thread that has used a computer. Its session is open, a run automation started has come and
+ * gone on the session's token, and the owner's own run is about to start.
+ */
+const beforeOwnersRun = <A, E, R>(
+  options: Omit<Parameters<typeof makeTestLayer>[0], "state" | "idleTimeoutMs"> & {
+    readonly usedComputer?: boolean;
+    readonly automationStillOpen?: boolean;
+  },
+  body: (context: {
+    readonly manager: ProviderSessionManager.ProviderSessionManagerV2["Service"];
+    readonly state: Ref.Ref<TestProviderRuntimeState>;
+    readonly threadId: ThreadId;
+    readonly renewAndOpen: Effect.Effect<void>;
+    readonly open: (threadId: ThreadId) => Effect.Effect<ProviderAdapterV2SessionRuntime>;
+    readonly bearer: () => string;
+    readonly heldBy: (bearer: string) => Effect.Effect<ThreadId | undefined>;
+    readonly startedBy: Effect.Effect<string>;
+  }) => Effect.Effect<A, E, R>,
+) =>
+  Effect.gen(function* () {
+    const { usedComputer = true, automationStillOpen = false, ...layerOptions } = options;
+    const state = yield* Ref.make(emptyState);
+    return yield* Effect.gen(function* () {
+      const eventSink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const registry = yield* McpSessionRegistry.McpSessionRegistry;
+      const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const threadId = ThreadId.make("thread-owner-after-automation");
+      const providerSessionId = yield* idAllocator.allocate.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+        threadId,
+      });
+      const write = (event: Record<string, unknown>) =>
+        Effect.gen(function* () {
+          const occurredAt = yield* DateTime.now;
+          yield* eventSink.write({
+            events: [
+              {
+                ...event,
+                id: yield* idAllocator.allocate.event({ threadId }),
+                threadId,
+                occurredAt,
+              } as OrchestrationV2DomainEvent,
+            ],
+          });
+        });
+      const writeRun = (
+        ordinal: number,
+        byOwner: boolean,
+        status: "completed" | "running" | "starting",
+      ) =>
+        Effect.gen(function* () {
+          const now = yield* DateTime.now;
+          const runId = idAllocator.derive.run({ threadId, ordinal });
+          const attemptId = idAllocator.derive.runAttempt({ runId, attemptOrdinal: 1 });
+          const rootNodeId = idAllocator.derive.rootNode({ runId });
+          const providerThreadId = idAllocator.derive.providerThread({
+            driver: CODEX_DRIVER,
+            nativeThreadId: "native-thread",
+          });
+          const messageId = yield* idAllocator.allocate.message({ threadId, ordinal });
+          const times =
+            status === "completed"
+              ? { startedAt: now, completedAt: now }
+              : { startedAt: status === "running" ? now : null, completedAt: null };
+          yield* write({
+            type: "message.updated",
+            payload: {
+              id: messageId,
+              threadId,
+              runId,
+              nodeId: rootNodeId,
+              role: "user",
+              text: "Go on.",
+              attachments: [],
+              streaming: false,
+              createdBy: "user",
+              creationSource: "web",
+              createdAt: now,
+              updatedAt: now,
+              ...(byOwner ? { ownerWroteAt: now } : {}),
+            },
+          });
+          yield* write({
+            type: "run.created",
+            payload: {
+              id: runId,
+              threadId,
+              ordinal,
+              providerInstanceId: modelSelection.instanceId,
+              modelSelection,
+              providerThreadId,
+              userMessageId: messageId,
+              rootNodeId,
+              activeAttemptId: attemptId,
+              status,
+              requestedAt: now,
+              checkpointId: null,
+              contextHandoffId: null,
+              ...times,
+            },
+          });
+          yield* write({
+            type: "run-attempt.created",
+            payload: {
+              id: attemptId,
+              runId,
+              attemptOrdinal: 1,
+              rootNodeId,
+              providerInstanceId: modelSelection.instanceId,
+              providerThreadId,
+              providerTurnId: null,
+              reason: "initial",
+              status: status === "completed" ? "completed" : "pending",
+              ...times,
+            },
+          });
+          return runId;
+        });
+      const open = (forThread: ThreadId) =>
+        manager
+          .open({ threadId: forThread, providerSessionId, modelSelection, runtimePolicy })
+          .pipe(Effect.orDie);
+
+      yield* write(
+        yield* makeThreadCreatedEvent({
+          idAllocator,
+          threadId,
+          now: yield* DateTime.now,
+        }),
+      );
+      yield* open(threadId);
+      if (usedComputer) {
+        yield* sql`INSERT INTO host_control_events
+          (id, occurred_at, received_at, environment_id, device_id, device_name, device_os, kind, thread_id)
+          VALUES ('used', '2026-12-22', '2026-12-22', 'environment', 'mac', 'Mac', 'darwin', 'start', ${threadId})`;
+      }
+      yield* TestClock.adjust("1 minute");
+      yield* writeRun(1, false, "completed");
+      if (automationStillOpen) yield* writeRun(2, false, "running");
+      yield* TestClock.adjust("1 minute");
+      const runId = yield* writeRun(3, true, "starting");
+
+      const bearer = () =>
+        (McpProviderSession.readMcpProviderSession(threadId)?.authorizationHeader ?? "").replace(
+          "Bearer ",
+          "",
+        );
+      return yield* body({
+        manager,
+        state,
+        threadId,
+        open,
+        renewAndOpen: manager
+          .renewTokenForOwner({
+            threadId,
+            providerSessionId,
+            runId,
+            nativeThreadId: "native-thread",
+            cwd: process.cwd(),
+          })
+          .pipe(Effect.andThen(open(threadId)), Effect.asVoid),
+        bearer,
+        heldBy: (token) => registry.resolve(token).pipe(Effect.map((scope) => scope?.threadId)),
+        startedBy: Effect.gen(function* () {
+          const scope = yield* registry.resolve(bearer());
+          const records = yield* projectionStore.getThreadRecords(threadId, ORIGIN_RECORDS, {
+            messageRoles: ["user"],
+          });
+          return runStartedBy(records, scope!.issuedAt);
+        }).pipe(Effect.orDie),
+      });
+    }).pipe(
+      Effect.provide(
+        Layer.merge(
+          makeTestLayer({
+            capabilities: ExclusiveCapabilities,
+            ...layerOptions,
+            state,
+            idleTimeoutMs: 30 * 60_000,
+            databaseLayer: TestDatabaseLayer,
+            serverSettingsLayer: ServerSettings.layerTest({
+              director2: { hostControlMac: true },
+            }).pipe(Layer.orDie),
+          }),
+          TestDatabaseLayer,
+        ),
+      ),
+      Effect.scoped,
+    );
+  });
+
+it.effect(
+  "an owner's run after a background agent's gets a new token, and the old one is dead",
+  () =>
+    beforeOwnersRun({}, (thread) =>
+      Effect.gen(function* () {
+        const old = thread.bearer();
+        assert.equal(yield* thread.startedBy, "automation");
+        assert.equal(yield* thread.heldBy(old), thread.threadId);
+
+        yield* thread.renewAndOpen;
+
+        assert.equal(yield* thread.startedBy, "owner");
+        assert.isUndefined(yield* thread.heldBy(old));
+        assert.notEqual(thread.bearer(), old);
+        const { openCount, closeCount } = yield* Ref.get(thread.state);
+        assert.deepEqual({ openCount, closeCount }, { openCount: 2, closeCount: 1 });
+
+        // Settled once: the next start on the new token has nothing left to renew.
+        yield* thread.renewAndOpen;
+        assert.equal((yield* Ref.get(thread.state)).openCount, 2);
+      }),
+    ),
+);
+
+it.effect("a provider that finds its conversation on disk is renewed too", () =>
+  beforeOwnersRun({ nativeSessionExists: () => Effect.succeed(true) }, (thread) =>
+    Effect.gen(function* () {
+      yield* thread.renewAndOpen;
+      assert.equal(yield* thread.startedBy, "owner");
+    }),
+  ),
+);
+
+it.effect.each<readonly [string, Parameters<typeof beforeOwnersRun>[0]]>([
+  ["work is still going in the background", { hasPendingBackgroundWork: Effect.succeed(true) }],
+  ["asking about background work fails", { hasPendingBackgroundWork: Effect.die("gone") }],
+  ["the thread never used a computer", { usedComputer: false }],
+  ["a run automation started is still open", { automationStillOpen: true }],
+  ["the conversation is not on disk", { nativeSessionExists: () => Effect.succeed(false) }],
+  [
+    "the provider cannot resume",
+    {
+      capabilities: {
+        ...ExclusiveCapabilities,
+        threads: { ...ExclusiveCapabilities.threads, canReadThreadSnapshot: false },
+      },
+    },
+  ],
+])("the session and its token stay, and the owner is asked, when %s", ([, options]) =>
+  beforeOwnersRun(options, (thread) =>
+    Effect.gen(function* () {
+      const old = thread.bearer();
+      yield* thread.renewAndOpen;
+      assert.equal(thread.bearer(), old);
+      assert.equal(yield* thread.heldBy(old), thread.threadId);
+      assert.equal(yield* thread.startedBy, "automation");
+      assert.equal((yield* Ref.get(thread.state)).closeCount, 0);
+    }),
+  ),
+);
+
+it.effect("a session in the middle of a turn is not renewed", () =>
+  beforeOwnersRun({}, (thread) =>
+    Effect.gen(function* () {
+      const old = thread.bearer();
+      const runtime = yield* thread.open(thread.threadId);
+      yield* runtime.startTurn({
+        threadId: thread.threadId,
+        message: { messageId: MessageId.make("message-mid-turn"), text: "Go on." },
+      } as Parameters<typeof runtime.startTurn>[0]);
+      yield* thread.renewAndOpen;
+      assert.equal(thread.bearer(), old);
+      assert.equal((yield* Ref.get(thread.state)).closeCount, 0);
+    }),
+  ),
+);
+
+it.effect("a session that serves another thread too is not renewed", () =>
+  beforeOwnersRun({ capabilities: CodexCapabilities }, (thread) =>
+    Effect.gen(function* () {
+      const eventSink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const other = ThreadId.make("thread-sharing-the-session");
+      yield* eventSink.write({
+        events: [
+          yield* makeThreadCreatedEvent({
+            idAllocator,
+            threadId: other,
+            now: yield* DateTime.now,
+          }),
+        ],
+      });
+      yield* thread.open(other);
+      const old = thread.bearer();
+      yield* thread.renewAndOpen;
+      assert.equal(thread.bearer(), old);
+      assert.equal((yield* Ref.get(thread.state)).closeCount, 0);
+    }),
+  ),
+);
+
+it.effect("a session is not renewed while another live one holds the same token", () =>
+  beforeOwnersRun({ capabilities: CodexCapabilities }, (thread) =>
+    Effect.gen(function* () {
+      const eventSink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const other = ThreadId.make("thread-keeping-the-second-session");
+      yield* eventSink.write({
+        events: [
+          yield* makeThreadCreatedEvent({
+            idAllocator,
+            threadId: other,
+            now: yield* DateTime.now,
+          }),
+        ],
+      });
+      // The thread visited a second session, which still runs for another thread.
+      const second = yield* idAllocator.allocate.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+        threadId: other,
+      });
+      for (const threadId of [other, thread.threadId]) {
+        yield* thread.manager.open({
+          threadId,
+          providerSessionId: second,
+          modelSelection,
+          runtimePolicy,
+        });
+      }
+      yield* thread.manager.detach({ providerSessionId: second, threadId: thread.threadId });
+      yield* thread.open(thread.threadId);
+      const old = thread.bearer();
+      const closed = (yield* Ref.get(thread.state)).closeCount;
+      yield* thread.renewAndOpen;
+      assert.equal(thread.bearer(), old);
+      assert.equal((yield* Ref.get(thread.state)).closeCount, closed);
+    }),
+  ),
+);
+
+it.effect("a renewal that fails half way still leaves the owner's run a working session", () =>
+  beforeOwnersRun({ failReleaseEventWrites: true }, (thread) =>
+    Effect.gen(function* () {
+      const old = thread.bearer();
+      yield* thread.renewAndOpen;
+      // The run goes on with a token that works. A computer it starts is never the old holder's.
+      assert.equal(yield* thread.heldBy(thread.bearer()), thread.threadId);
+      assert.isUndefined(yield* thread.heldBy(old));
+    }),
+  ),
 );

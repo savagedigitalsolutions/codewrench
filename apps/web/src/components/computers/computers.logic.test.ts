@@ -1,9 +1,9 @@
+import { computerFailureMessage } from "@t3tools/client-runtime/state/computers";
 import type { ComputerStatus } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
   computerCards,
-  computerFailureMessage,
   groupComputerCards,
   isMacCommandKey,
   threadBrowserComputer,
@@ -223,7 +223,7 @@ describe("groupComputerCards", () => {
     ).toEqual([
       ["Agents", ["agent-1", "agent-gone"]],
       ["Threads", ["thread-secret:abc"]],
-      ["Shared browser", ["shared-browser"]],
+      ["Shared Browser", ["shared-browser"]],
     ]);
   });
 

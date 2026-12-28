@@ -5,6 +5,7 @@ import {
   IsoDateTime,
   NonNegativeInt,
   PositiveInt,
+  ProjectId,
   ThreadId,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
@@ -63,9 +64,10 @@ export const ThreadMetadataMcpAction = Schema.Literals([
   "regenerate_title",
   "link_pull_request",
   "unlink_pull_request",
+  "move_project",
 ]).annotate({
   description:
-    "Metadata mutation: rename, regenerate_title, link_pull_request, or unlink_pull_request.",
+    "Metadata mutation: rename, regenerate_title, link_pull_request, unlink_pull_request, or move_project.",
 });
 export type ThreadMetadataMcpAction = typeof ThreadMetadataMcpAction.Type;
 
@@ -87,23 +89,38 @@ export const ThreadMetadataMcpUpdateInput = Schema.Struct({
   pullRequest: Schema.optional(ThreadMetadataMcpPullRequest).annotate({
     description: "Pull request to link. Required only when action is link_pull_request.",
   }),
+  projectId: Schema.optional(ProjectId).annotate({
+    description: "Target project id. Required only when action is move_project.",
+  }),
   clientRequestId: Schema.optional(ThreadMetadataClientRequestId),
 }).check(
   Schema.makeFilter((input) => {
     switch (input.action) {
       case "rename":
-        return input.title !== undefined && input.pullRequest === undefined
+        return input.title !== undefined &&
+          input.pullRequest === undefined &&
+          input.projectId === undefined
           ? true
-          : "rename requires title and does not accept pullRequest.";
+          : "rename requires title and does not accept pullRequest or projectId.";
       case "link_pull_request":
-        return input.pullRequest !== undefined && input.title === undefined
+        return input.pullRequest !== undefined &&
+          input.title === undefined &&
+          input.projectId === undefined
           ? true
-          : "link_pull_request requires pullRequest and does not accept title.";
+          : "link_pull_request requires pullRequest and does not accept title or projectId.";
+      case "move_project":
+        return input.projectId !== undefined &&
+          input.title === undefined &&
+          input.pullRequest === undefined
+          ? true
+          : "move_project requires projectId and does not accept title or pullRequest.";
       case "regenerate_title":
       case "unlink_pull_request":
-        return input.title === undefined && input.pullRequest === undefined
+        return input.title === undefined &&
+          input.pullRequest === undefined &&
+          input.projectId === undefined
           ? true
-          : `${input.action} does not accept title or pullRequest.`;
+          : `${input.action} does not accept title, pullRequest, or projectId.`;
     }
   }),
 );
@@ -111,6 +128,7 @@ export type ThreadMetadataMcpUpdateInput = typeof ThreadMetadataMcpUpdateInput.T
 
 export const ThreadMetadataMcpUpdateResult = Schema.Struct({
   threadId: ThreadId,
+  projectId: ProjectId,
   action: ThreadMetadataMcpAction,
   commandId: CommandId,
   sequence: NonNegativeInt,

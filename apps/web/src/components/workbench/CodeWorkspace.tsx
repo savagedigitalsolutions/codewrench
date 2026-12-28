@@ -1,8 +1,10 @@
 import { useAtomValue } from "@effect/atom-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { ProviderDriverKind, ThreadId, type ScopedThreadRef } from "@t3tools/contracts";
+import { createEnvironmentRpcCommand } from "@t3tools/client-runtime/state/runtime";
+import { WS_METHODS, ProviderDriverKind, ThreadId, type ScopedThreadRef } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import {
+  ChevronDown,
   Globe,
   GripVertical,
   LayoutList,
@@ -15,9 +17,11 @@ import {
   SquareTerminal,
   X,
 } from "lucide-react";
-import { lazy, Suspense, useEffect, useEffectEvent, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from "react";
 import { TYPOGRAPHY_ADVANCED_STORAGE_KEY } from "../../appearanceFonts";
+import { connectionAtomRuntime } from "../../connection/runtime";
 import { useLocalStorage } from "../../hooks/useLocalStorage";
+import { useClientSettings } from "../../hooks/useSettings";
 import { resolveShortcutCommand } from "../../keybindings";
 import { randomUUID } from "../../lib/utils";
 import { formatElapsedDurationLabel } from "../../timestampFormat";
@@ -31,6 +35,7 @@ import { useKnownTerminalSessions } from "../../state/terminalSessions";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { TerminalViewport } from "../ThreadTerminalDrawer";
+import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import {
   CodeBroadcastBar,
@@ -44,8 +49,13 @@ import { restoreLayout, type SavedCodeLayout, snapshotLayout } from "./codeLayou
 import { launchCommand, paneDrivers, paneEnvironment, paneModels } from "./codePaneLaunch";
 import { advanceTasks, handTask, moveTask, taskLine } from "./codeTasks";
 import { CodeTasksBoard } from "./CodeTasksBoard";
-import { type CodeTeam, memberPrompt, worktreeBranch } from "./codeTeams";
-import { type CodePane, type CodeWorkspaceState, useWorkbenchStore } from "./workbenchStore";
+import { runTeam, teamBase, type TeamSlot } from "./codeTeamLaunch";
+import {
+  type CodePane,
+  type CodeWorkspaceState,
+  codeWorkspaceKey,
+  useWorkbenchStore,
+} from "./workbenchStore";
 import {
   arrangeGrid,
   type GridEdge,
@@ -62,6 +72,11 @@ import {
   resizeGridRows,
   swapGridPanes,
 } from "./workspaceLayout";
+
+const checkTeamRefs = createEnvironmentRpcCommand(connectionAtomRuntime, {
+  label: "web:code:team-refs",
+  tag: WS_METHODS.vcsListRefs,
+});
 
 const PreviewPanel = lazy(() =>
   import("../preview/PreviewPanel").then((module) => ({ default: module.PreviewPanel })),
@@ -126,6 +141,7 @@ export function CodeWorkspace() {
   const openTerminal = useAtomCommand(terminalEnvironment.open, { reportFailure: false });
   const writeTerminal = useAtomCommand(terminalEnvironment.write, { reportFailure: false });
   const closeTerminal = useAtomCommand(terminalEnvironment.close, { reportFailure: false });
+  const listRefs = useAtomCommand(checkTeamRefs, { reportFailure: false });
   const createWorktree = useAtomCommand(vcsEnvironment.createWorktree, { reportFailure: false });
   const removeWorktree = useAtomCommand(vcsEnvironment.removeWorktree, { reportFailure: false });
   const [error, setError] = useState("");
@@ -161,7 +177,10 @@ export function CodeWorkspace() {
     if (agentState === "needs-you" || (agentState === null && attention.has(id))) waiting.add(id);
   }
 
-  const keyOf = (projectId: string) => `${environmentId}:${projectId}`;
+  const keyOf = (projectId: string) => codeWorkspaceKey(environmentId, projectId);
+  // With the Inbox setting on, the workspace sidebar is the column and the projects fold into a menu.
+  const compactRail = useClientSettings((settings) => settings.workspaceInboxEnabled);
+  const [pickerOpen, setPickerOpen] = useState(false);
   // Elapsed times on the dashboard move in coarse steps; nothing repaints between them.
   useEffect(() => {
     if (!dashboardOpen) return;
@@ -211,6 +230,10 @@ export function CodeWorkspace() {
     projects.find((candidate) => keyOf(candidate.id) === selectedKey) ?? projects[0] ?? null;
   const key = project ? keyOf(project.id) : null;
   const workspace = (key && workspaces[key]) || empty;
+  const waitingElsewhere = projects
+    .filter((candidate) => candidate.id !== project?.id)
+    .flatMap((candidate) => workspaces[keyOf(candidate.id)]?.panes ?? [])
+    .filter((pane) => waiting.has(pane.id)).length;
   const threadId = project ? ThreadId.make(`workbench-code:${project.id}`) : null;
   const threadRef = environmentId && threadId ? scopeThreadRef(environmentId, threadId) : null;
   const layout = reconcileGrid(
@@ -225,9 +248,7 @@ export function CodeWorkspace() {
     save(key, { ...latest, ...next(latest) });
   };
 
-  // `prompt` is the CLI's opening message. It is sent with the first launch only, so a
-  // restart or relaunch never repeats a task.
-  const startPane = async (pane: CodePane, prompt?: string) => {
+  const openPane = async (pane: CodePane) => {
     if (!environmentId || !project || !threadId) return false;
     const opened = await openTerminal({
       environmentId,
@@ -239,18 +260,23 @@ export function CodeWorkspace() {
         env: paneEnvironment(pane.kind),
       },
     });
-    if (opened._tag === "Failure") return false;
-    relaunch(pane, prompt);
+    return opened._tag === "Success";
+  };
+  const startPane = async (pane: CodePane) => {
+    if (!(await openPane(pane))) return false;
+    void relaunch(pane);
     return true;
   };
-  const relaunch = (pane: CodePane, prompt?: string) => {
+  // Only a fresh team launch passes a prompt. Relaunch never repeats a task.
+  const relaunch = async (pane: CodePane, prompt?: string) => {
     const command = launchCommand(pane.kind, pane.model?.slug, pane.command, prompt);
-    if (!command || !environmentId || !threadId) return;
+    if (!command || !environmentId || !threadId) return false;
     markLaunched(pane.id);
-    void writeTerminal({
+    const sent = await writeTerminal({
       environmentId,
       input: { threadId, terminalId: pane.id, data: `${command}\r` },
     });
+    return sent._tag === "Success";
   };
   // Ends the session and starts a fresh one in the same pane, keeping its place and name.
   const restartPane = async (pane: CodePane) => {
@@ -293,45 +319,45 @@ export function CodeWorkspace() {
     }
     update((latest) => ({ panes: [...latest.panes, pane] }));
   };
-  const launchTeam = async (team: CodeTeam) => {
-    if (!project || !environmentId || busy) return;
-    if (current().panes.length + team.members.length > MAX_PANES) return;
+  const checkBase = async (cwd = project?.workspaceRoot) => {
+    if (!environmentId || !cwd) return teamBase(null);
+    const result = await listRefs({
+      environmentId,
+      input: { cwd, refresh: true, refKind: "local", limit: 1 },
+    }).catch(() => null);
+    return teamBase(result?._tag === "Success" ? result.value : null);
+  };
+  const launchTeam = async (slots: TeamSlot[], base: string | null) => {
+    const remaining = slots.filter((slot) => slot.status === "pending").length;
+    if (!project || !environmentId || busy || current().panes.length + remaining > MAX_PANES)
+      return { slots, error: "Check the workspace and available terminal slots." };
     setBusy(true);
     setError("");
-    const failed: string[] = [];
-    for (const [index, member] of team.members.entries()) {
-      const id = `code-${randomUUID()}`;
-      const label =
-        member.role.trim() || `${member.kind === "codex" ? "Codex" : "Claude Code"} ${index + 1}`;
-      let worktree: CodePane["worktree"];
-      if (team.isolate) {
-        const created = await createWorktree({
-          environmentId,
-          input: {
-            cwd: project.workspaceRoot,
-            refName: "HEAD",
-            newRefName: worktreeBranch(member.role, id),
-            path: null,
-          },
-        });
-        if (created._tag !== "Success") {
-          failed.push(label);
-          continue;
-        }
-        worktree = { path: created.value.worktree.path, branch: created.value.worktree.refName };
-      }
-      const pane: CodePane = { id, kind: member.kind, label, ...(worktree ? { worktree } : {}) };
-      if (await startPane(pane, memberPrompt(member, team.task)))
-        update((latest) => ({ panes: [...latest.panes, pane] }));
-      else failed.push(label);
+    try {
+      return await runTeam(slots, base, {
+        check: checkBase,
+        create: async (branch) => {
+          const created = await createWorktree({
+            environmentId,
+            input: {
+              cwd: project.workspaceRoot,
+              refName: `refs/heads/${base}`,
+              newRefName: branch,
+              path: null,
+            },
+          });
+          if (created._tag !== "Success") return undefined;
+          const { path, refName } = created.value.worktree;
+          if (path === project.workspaceRoot || refName !== branch) return undefined;
+          return { path, branch: refName };
+        },
+        open: openPane,
+        keep: (pane) => update((latest) => ({ panes: [...latest.panes, pane] })),
+        send: relaunch,
+      });
+    } finally {
+      setBusy(false);
     }
-    setBusy(false);
-    if (failed.length > 0)
-      setError(
-        team.isolate
-          ? `Could not start ${failed.join(", ")}. A separate worktree needs a git repository with at least one commit.`
-          : `Could not start ${failed.join(", ")}.`,
-      );
   };
   // Removes a pane's worktree only when git agrees it is clean; otherwise it stays.
   const closeAndRemoveWorktree = async (pane: CodePane) => {
@@ -424,77 +450,110 @@ export function CodeWorkspace() {
     }
   };
 
+  const workspaceList = (
+    <>
+      {projects.map((candidate) => {
+        const panes = workspaces[keyOf(candidate.id)]?.panes ?? [];
+        return (
+          <div key={candidate.id} data-wb-code-workspace="">
+            <button
+              type="button"
+              aria-pressed={candidate.id === project?.id}
+              onClick={() => {
+                setPickerOpen(false);
+                setMaximized(null);
+                select(keyOf(candidate.id));
+              }}
+            >
+              <span>{candidate.title}</span>
+              {panes.some((pane) => waiting.has(pane.id)) && (
+                <small data-attention="true">
+                  {panes.filter((pane) => waiting.has(pane.id)).length} waiting
+                </small>
+              )}
+              {panes.length > 0 && <small>{panes.length}</small>}
+            </button>
+            {panes.map((pane) => {
+              const activity = activityOf(candidate.id, pane.id);
+              return (
+                <button
+                  key={pane.id}
+                  type="button"
+                  data-wb-code-session=""
+                  data-attention={waiting.has(pane.id) ? "true" : undefined}
+                  aria-label={`${pane.label}, ${waiting.has(pane.id) ? "Needs You" : activityLabels[activity]}`}
+                  onClick={() => {
+                    setPickerOpen(false);
+                    jumpTo(candidate.id, pane.id);
+                  }}
+                >
+                  <i aria-hidden="true" data-activity={activity} />
+                  <span>{pane.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        );
+      })}
+      {projects.length === 0 && (
+        <>
+          <p>
+            No project folders yet. Add one from the {compactRail ? "sidebar" : "Threads tab"}, or
+            start in a personal folder.
+          </p>
+          <button
+            type="button"
+            disabled={!environmentId || busy}
+            onClick={() => {
+              if (!environmentId) return;
+              setBusy(true);
+              void ensureScratch({ environmentId, input: {} }).then((result) => {
+                setBusy(false);
+                if (result._tag === "Failure") setError("Could not prepare a personal folder.");
+              });
+            }}
+          >
+            <Plus size={14} />
+            Use Personal Folder
+          </button>
+        </>
+      )}
+    </>
+  );
+
   return (
     // Capture phase: the terminal surface would otherwise send the chord to the CLI.
     <div data-wb-code="" onKeyDownCapture={onShortcut}>
-      <aside data-wb-code-rail="" aria-label="Workspaces">
-        <h2>Workspaces</h2>
-        {projects.map((candidate) => {
-          const panes = workspaces[keyOf(candidate.id)]?.panes ?? [];
-          return (
-            <div key={candidate.id} data-wb-code-workspace="">
-              <button
-                type="button"
-                aria-pressed={candidate.id === project?.id}
-                onClick={() => {
-                  setMaximized(null);
-                  select(keyOf(candidate.id));
-                }}
-              >
-                <span>{candidate.title}</span>
-                {panes.some((pane) => waiting.has(pane.id)) && (
-                  <small data-attention="true">
-                    {panes.filter((pane) => waiting.has(pane.id)).length} waiting
-                  </small>
-                )}
-                {panes.length > 0 && <small>{panes.length}</small>}
-              </button>
-              {panes.map((pane) => {
-                const activity = activityOf(candidate.id, pane.id);
-                return (
-                  <button
-                    key={pane.id}
-                    type="button"
-                    data-wb-code-session=""
-                    data-attention={waiting.has(pane.id) ? "true" : undefined}
-                    aria-label={`${pane.label}, ${waiting.has(pane.id) ? "Needs You" : activityLabels[activity]}`}
-                    onClick={() => jumpTo(candidate.id, pane.id)}
-                  >
-                    <i aria-hidden="true" data-activity={activity} />
-                    <span>{pane.label}</span>
-                  </button>
-                );
-              })}
-            </div>
-          );
-        })}
-        {projects.length === 0 && (
-          <>
-            <p>
-              No project folders yet. Add one from the Threads tab, or start in a personal folder.
-            </p>
-            <button
-              type="button"
-              disabled={!environmentId || busy}
-              onClick={() => {
-                if (!environmentId) return;
-                setBusy(true);
-                void ensureScratch({ environmentId, input: {} }).then((result) => {
-                  setBusy(false);
-                  if (result._tag === "Failure") setError("Could not prepare a personal folder.");
-                });
-              }}
-            >
-              <Plus size={14} />
-              Use Personal Folder
-            </button>
-          </>
-        )}
-      </aside>
+      {compactRail ? null : (
+        <aside data-wb-code-rail="" aria-label="Workspaces">
+          <h2>Workspaces</h2>
+          {workspaceList}
+        </aside>
+      )}
       <div data-wb-code-main="">
         <div data-wb-code-bar="">
-          <strong>{project?.title ?? "Code"}</strong>
-          <span>{project?.workspaceRoot}</span>
+          {compactRail ? (
+            <Popover open={pickerOpen} onOpenChange={setPickerOpen}>
+              <PopoverTrigger data-wb-code-picker="">
+                <strong>{project?.title ?? "Choose a Project"}</strong>
+                {waitingElsewhere > 0 && (
+                  <small data-attention="true">
+                    {waitingElsewhere} waiting<span className="sr-only"> in other projects</span>
+                  </small>
+                )}
+                <ChevronDown size={14} aria-hidden />
+              </PopoverTrigger>
+              <PopoverPopup align="start" width="sm" padding="compact" aria-label="Projects">
+                <div data-wb-code-rail="menu">
+                  {project && <p>{project.workspaceRoot}</p>}
+                  {workspaceList}
+                </div>
+              </PopoverPopup>
+            </Popover>
+          ) : (
+            <strong>{project?.title ?? "Code"}</strong>
+          )}
+          {compactRail ? null : <span>{project?.workspaceRoot}</span>}
           {tools.map((tool) => {
             const models = paneModels(providers, tool.kind);
             return (
@@ -541,48 +600,53 @@ export function CodeWorkspace() {
               {tool.name}
             </button>
           ))}
-          <CodeCustomTools
-            tools={customTools ?? []}
-            onSave={(tools) => environmentId && saveCustomTools(environmentId, tools)}
-          />
-          <CodeLayoutsMenu
-            saved={workspace.savedLayouts ?? []}
-            canSave={workspace.panes.length > 0}
-            canOpen={!!project && !busy && workspace.panes.length === 0}
-            onSave={(name) =>
-              update((latest) => ({
-                savedLayouts: [
-                  ...(latest.savedLayouts ?? []).filter((item) => item.name !== name),
-                  snapshotLayout(name, latest.panes, layout, latest.browserOpen === true),
-                ],
-              }))
-            }
-            onDelete={(name) =>
-              update((latest) => ({
-                savedLayouts: (latest.savedLayouts ?? []).filter((item) => item.name !== name),
-              }))
-            }
-            onOpen={(saved) => void openLayout(saved)}
-          />
-          <CodeTeamLauncher
-            saved={workspace.savedTeams ?? []}
-            capacity={MAX_PANES - workspace.panes.length}
-            disabled={!project || busy}
-            onLaunch={(team) => void launchTeam(team)}
-            onSave={(team) =>
-              update((latest) => ({
-                savedTeams: [
-                  ...(latest.savedTeams ?? []).filter((item) => item.name !== team.name),
-                  team,
-                ],
-              }))
-            }
-            onDelete={(name) =>
-              update((latest) => ({
-                savedTeams: (latest.savedTeams ?? []).filter((item) => item.name !== name),
-              }))
-            }
-          />
+          <div data-wb-code-menus="">
+            <CodeCustomTools
+              tools={customTools ?? []}
+              onSave={(tools) => environmentId && saveCustomTools(environmentId, tools)}
+            />
+            <CodeLayoutsMenu
+              saved={workspace.savedLayouts ?? []}
+              canSave={workspace.panes.length > 0}
+              canOpen={!!project && !busy && workspace.panes.length === 0}
+              onSave={(name) =>
+                update((latest) => ({
+                  savedLayouts: [
+                    ...(latest.savedLayouts ?? []).filter((item) => item.name !== name),
+                    snapshotLayout(name, latest.panes, layout, latest.browserOpen === true),
+                  ],
+                }))
+              }
+              onDelete={(name) =>
+                update((latest) => ({
+                  savedLayouts: (latest.savedLayouts ?? []).filter((item) => item.name !== name),
+                }))
+              }
+              onOpen={(saved) => void openLayout(saved)}
+            />
+            <CodeTeamLauncher
+              key={JSON.stringify([key, project?.workspaceRoot])}
+              root={project?.workspaceRoot ?? ""}
+              checkBase={checkBase}
+              saved={workspace.savedTeams ?? []}
+              capacity={MAX_PANES - workspace.panes.length}
+              disabled={!project || busy}
+              onLaunch={launchTeam}
+              onSave={(team) =>
+                update((latest) => ({
+                  savedTeams: [
+                    ...(latest.savedTeams ?? []).filter((item) => item.name !== team.name),
+                    team,
+                  ],
+                }))
+              }
+              onDelete={(name) =>
+                update((latest) => ({
+                  savedTeams: (latest.savedTeams ?? []).filter((item) => item.name !== name),
+                }))
+              }
+            />
+          </div>
           <button
             type="button"
             aria-pressed={broadcasting}
@@ -667,7 +731,7 @@ export function CodeWorkspace() {
               }}
               onRelaunch={(id) => {
                 const pane = workspace.panes.find((item) => item.id === id);
-                if (pane) relaunch(pane);
+                if (pane) void relaunch(pane);
               }}
               onRestart={(id) => {
                 const pane = workspace.panes.find((item) => item.id === id);
@@ -1084,11 +1148,11 @@ function CodeGrid({
                       />
                       {pane.worktree && (
                         <Tooltip>
-                          <TooltipTrigger render={<small data-wb-code-branch="" />}>
+                          <TooltipTrigger render={<small data-wb-code-branch="" tabIndex={0} />}>
                             {pane.worktree.branch}
                           </TooltipTrigger>
                           <TooltipPopup>
-                            This pane works in its own worktree at {pane.worktree.path}
+                            {pane.worktree.branch} · {pane.worktree.path}
                           </TooltipPopup>
                         </Tooltip>
                       )}

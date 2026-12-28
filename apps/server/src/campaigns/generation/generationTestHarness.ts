@@ -139,9 +139,10 @@ export const makeHarnessLayer = (input: {
     Layer.provideMerge(SqlitePersistenceMemory),
   );
   const generationStore = GenerationStore.layer.pipe(Layer.provideMerge(campaignStore));
-  return GenerationService.layerWith(
-    input.estimate === undefined ? {} : { estimate: input.estimate },
-  ).pipe(
+  return GenerationService.layerWith({
+    dispatchQueuedOnEnqueue: false,
+    ...(input.estimate === undefined ? {} : { estimate: input.estimate }),
+  }).pipe(
     Layer.provideMerge(generationStore),
     Layer.provide(http),
     Layer.provide(runner),

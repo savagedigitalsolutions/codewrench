@@ -15,6 +15,7 @@ import * as MobileSecureStorage from "./mobile-secure-storage";
 
 const CONNECTIONS_KEY = "t3code.connections";
 const AGENT_AWARENESS_DEVICE_ID_KEY = "t3code.agent-awareness.device-id";
+const DIRECTOR_PHONE_KEY = "t3code.director.phone-key";
 const AGENT_AWARENESS_REGISTRATION_KEY = "t3code.agent-awareness.registration";
 const RECENT_THREAD_SHORTCUTS_KEY = "t3code.recent-thread-shortcuts";
 
@@ -83,6 +84,11 @@ export class MobileStorage extends Context.Service<
       MobileSecureStorage.MobileSecureStorageError | MobileStorageEncodeError
     >;
     readonly loadOrCreateAgentAwarenessDeviceId: Effect.Effect<
+      string,
+      MobileSecureStorage.MobileSecureStorageError | MobileDeviceIdGenerationError
+    >;
+    /** A secret of this phone. It outlives a pairing, so the phone keeps its Director rings. */
+    readonly loadOrCreateDirectorPhoneKey: Effect.Effect<
       string,
       MobileSecureStorage.MobileSecureStorageError | MobileDeviceIdGenerationError
     >;
@@ -188,16 +194,17 @@ export const make = Effect.fn("MobileStorage.make")(function* () {
     yield* writeJson(CONNECTIONS_KEY, { connections: next });
   });
 
-  const loadOrCreateAgentAwarenessDeviceId = Effect.gen(function* () {
-    const existing = yield* secureStorage.getItem(AGENT_AWARENESS_DEVICE_ID_KEY);
+  const loadOrCreateId = Effect.fnUntraced(function* (key: string) {
+    const existing = yield* secureStorage.getItem(key);
     if (existing?.trim()) return existing;
-    const deviceId = yield* Effect.tryPromise({
+    const id = yield* Effect.tryPromise({
       try: () => import("../lib/uuid").then(({ uuidv4 }) => uuidv4()),
       catch: (cause) => new MobileDeviceIdGenerationError({ cause }),
     });
-    yield* secureStorage.setItem(AGENT_AWARENESS_DEVICE_ID_KEY, deviceId);
-    return deviceId;
+    yield* secureStorage.setItem(key, id);
+    return id;
   });
+  const loadOrCreateAgentAwarenessDeviceId = loadOrCreateId(AGENT_AWARENESS_DEVICE_ID_KEY);
 
   const loadAgentAwarenessDeviceId = secureStorage
     .getItem(AGENT_AWARENESS_DEVICE_ID_KEY)
@@ -250,6 +257,7 @@ export const make = Effect.fn("MobileStorage.make")(function* () {
     saveConnection,
     clearSavedConnection,
     loadOrCreateAgentAwarenessDeviceId,
+    loadOrCreateDirectorPhoneKey: loadOrCreateId(DIRECTOR_PHONE_KEY),
     loadAgentAwarenessDeviceId,
     loadAgentAwarenessRegistrationRecord,
     saveAgentAwarenessRegistrationRecord: (record) =>

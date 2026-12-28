@@ -390,6 +390,13 @@ export function getMobileThemeVariables(
       : colors;
   const baseVariables = createMobileThemeVariables(mobileColors, appearance, groupedCard);
 
+  // Keep link, focus and status colors distinct from the neutral action surface.
+  if (themeId === DEFAULT_MOBILE_THEME_ID) {
+    baseVariables["--color-primary"] = baseVariables["--color-foreground"];
+    baseVariables["--color-primary-foreground"] = baseVariables["--color-screen"];
+    baseVariables["--color-primary-text"] = baseVariables["--color-foreground"];
+  }
+
   // The complete base record guarantees that optional overrides cannot leave a token undefined.
   return overrides ? ({ ...baseVariables, ...overrides } as MobileThemeVariables) : baseVariables;
 }
@@ -398,8 +405,13 @@ export function getMobileThemePreviewColors(
   themeId: MobileThemeId,
   appearance: MobileThemeAppearance,
 ): ThemePreviewColors {
-  if (themeId === DEFAULT_MOBILE_THEME_ID || themeId === "material-you")
-    return STANDARD_THEME_PREVIEW_COLORS[appearance];
+  if (themeId === DEFAULT_MOBILE_THEME_ID) {
+    return {
+      ...STANDARD_THEME_PREVIEW_COLORS[appearance],
+      messageAction: themeColorToNativeColor(getMobileThemeColors(themeId, appearance).text),
+    };
+  }
+  if (themeId === "material-you") return STANDARD_THEME_PREVIEW_COLORS[appearance];
   const theme = BUILT_IN_THEMES.find((candidate) => candidate.id === themeId) ?? T3_CHAT_THEME;
   const colors = getThemeColorsForAppearance(theme, appearance) ?? theme.colors;
   return {

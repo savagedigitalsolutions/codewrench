@@ -141,6 +141,16 @@ export default defineConfig({
       outExtensions: () => ({ js: ".cjs" }),
       entry: ["src/mac-permission-preload.ts"],
     },
+    {
+      format: "cjs",
+      outDir: "dist-electron",
+      dts: false,
+      sourcemap: true,
+      outExtensions: () => ({ js: ".cjs" }),
+      entry: ["src/director-overlay-preload.ts"],
+      // Keep the mobile animation and reduced-motion still inside the sandboxed preload.
+      loader: { ".webp": "dataurl" },
+    },
   ],
   test: {
     // The Windows lane runs workspace suites concurrently; filesystem-heavy

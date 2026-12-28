@@ -944,6 +944,25 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
         assert.equal(locale, "zh_CN.UTF-8");
       }),
     );
+
+    it.effect(
+      "disables git auto-gc and auto-maintenance even when enabled in repository config",
+      () =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          const driver = yield* GitVcsDriver.GitVcsDriver;
+          yield* driver.initRepo({ cwd });
+
+          yield* git(cwd, ["config", "gc.auto", "1"]);
+          yield* git(cwd, ["config", "maintenance.auto", "true"]);
+
+          const gcAuto = yield* git(cwd, ["config", "--get", "gc.auto"]);
+          const maintenanceAuto = yield* git(cwd, ["config", "--get", "maintenance.auto"]);
+
+          assert.equal(gcAuto, "0");
+          assert.equal(maintenanceAuto, "false");
+        }),
+    );
   });
 
   describe("structured errors", () => {

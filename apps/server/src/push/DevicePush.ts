@@ -53,12 +53,15 @@ import {
   shouldPublishAgentAwarenessEvent,
 } from "../relay/AgentAwarenessRelay.ts";
 import { forkParked } from "../serverActivation.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
+import { ownsEnding, runQueued, threadEnding } from "../voice/voiceWork.ts";
 import { quietWhilePutAway } from "./threadPutAway.ts";
 import {
   isDeadApnsToken,
   makeApnsProviderToken,
-  sendApnsAlert,
+  sendApnsPush,
   type ApnsCredentials,
+  type ApnsSendResult,
 } from "./apns.ts";
 
 /**
@@ -76,14 +79,42 @@ export class DevicePush extends Context.Service<
     /**
      * An alert about the agents as a whole (the headline, the morning brief) to every phone
      * with notifications on. The caller decides when; this only delivers. Devices in
-     * `reachedByRelay` already have it from CodeWrench Connect and are skipped.
+     * `reachedByRelay` already have it from CodeWrench Connect and are skipped. Says whether it
+     * went out, so a caller can try a held one again.
      */
     readonly sendSummary: (
       alert: SummaryAlert,
       reachedByRelay?: ReadonlySet<string>,
-    ) => Effect.Effect<void>;
+    ) => Effect.Effect<SummaryDelivery>;
+    /**
+     * Whether `sendSummary` has a phone to send to now: a key, and a phone that wants alerts. For
+     * a caller about to promise one. Quiet hours only delay an alert, so they don't count.
+     */
+    readonly canSendSummary: Effect.Effect<boolean>;
+    /**
+     * One push that makes an iPhone ring. The rules for ringing, and the address, belong to
+     * `DirectorRing`; this only delivers, with the same Apple key as the alerts. Status 0 means
+     * Apple was never asked, or gave no answer.
+     */
+    readonly sendCall: (call: CallPush) => Effect.Effect<ApnsSendResult>;
   }
 >()("t3/push/DevicePush") {}
+
+export interface CallPush {
+  readonly apsEnvironment: DevicePushRegistration["apsEnvironment"];
+  readonly token: string;
+  readonly bundleId: string;
+  /** Unix seconds after which Apple gives up rather than ring late. */
+  readonly expiresAt: number;
+  readonly payload: object;
+}
+
+/**
+ * `sent`: Apple took it for at least one phone. `held`: none was,
+ * only because of quiet hours or because this server has no Apple key. `unwanted`: no phone wants it.
+ * `failed`: it was tried, and no phone was given it.
+ */
+export type SummaryDelivery = "sent" | "held" | "unwanted" | "failed";
 
 export interface SummaryAlert {
   readonly title: string;
@@ -97,6 +128,10 @@ export interface SummaryAlert {
   readonly event?: "director_ask" | undefined;
   /** The specific Director decision key to open on tap when no threadId is attached. */
   readonly decisionKey?: string | undefined;
+  /** What a Director call opened by a tap starts on. Phones that know no topics ignore it. */
+  readonly topicId?: string | undefined;
+  /** Follows the phone's switches and quiet hours for this kind of news, and a muted thread. */
+  readonly phase?: RelayAgentAwarenessPhase | undefined;
 }
 
 const ApnsEnvConfig = Config.all({
@@ -141,6 +176,33 @@ export function summaryAllowed(
 ): boolean {
   if (!preferences.notificationsEnabled) return false;
   return event !== "director_ask" || preferences.notifyOnDirectorAsk !== false;
+}
+
+/** The phones a summary goes to now, and what that means for sending it again later. */
+export function summaryTargets(
+  devices: ReadonlyArray<DevicePushRegistration>,
+  alert: Pick<SummaryAlert, "event" | "phase" | "threadId">,
+  environmentId: EnvironmentId,
+  nowMs: number,
+): { readonly targets: ReadonlyArray<DevicePushRegistration>; readonly delivery: SummaryDelivery } {
+  const { event, phase, threadId } = alert;
+  const wanted = devices.filter(
+    ({ platform, preferences }) =>
+      platform === "ios" &&
+      summaryAllowed(preferences, event) &&
+      (phase === undefined || notificationAllowed(preferences, phase)) &&
+      (phase === undefined ||
+        !threadId ||
+        !threadMutedOnDevice(preferences.mutedThreads, { environmentId, threadId })),
+  );
+  const targets = wanted.filter(
+    ({ preferences }) =>
+      phase === undefined || notificationAllowed(preferences, phase, null, nowMs),
+  );
+  return {
+    targets,
+    delivery: targets.length > 0 ? "sent" : wanted.length > 0 ? "held" : "unwanted",
+  };
 }
 
 /**
@@ -254,6 +316,7 @@ export function apnsPayloadForSummary(
     body: {
       environmentId,
       ...(alert.decisionKey ? { decisionKey: alert.decisionKey } : {}),
+      ...(alert.topicId ? { topicId: alert.topicId } : {}),
       ...(alert.threadId
         ? {
             threadId: alert.threadId,
@@ -272,6 +335,12 @@ const make = Effect.gen(function* () {
   const projects = yield* ProjectService.ProjectService;
   const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
   const agentTasks = yield* AgentTasks.AgentTasks;
+  const settings = yield* ServerSettingsService;
+  const reportsBack = settings.getSettings.pipe(
+    Effect.map(({ director2 }) => director2.voiceDirectorReportsBack),
+    // Unread settings must not stop the alerts that have nothing to do with this switch.
+    Effect.orElseSucceed(() => false),
+  );
 
   const apnsEnv = yield* ApnsEnvConfig.pipe(Effect.orElseSucceed(() => Option.none()));
   const credentials: ApnsCredentials | null = Option.isNone(apnsEnv)
@@ -332,53 +401,55 @@ const make = Effect.gen(function* () {
   const unregister: DevicePush["Service"]["unregister"] = (input) =>
     forget(input.deviceId).pipe(Effect.mapError(storageFailure));
 
-  /** Sends one payload, built with the current badge, to the given phones. */
+  /** Sends one payload, built with the current badge, to the given phones. Says how many took it. */
   const sendTo = Effect.fn("DevicePush.sendTo")(function* (
     apns: ApnsCredentials,
     targets: ReadonlyArray<DevicePushRegistration>,
     collapseId: string,
     payloadFor: (badge: number | undefined) => object,
   ) {
-    if (targets.length === 0) return;
+    if (targets.length === 0) return 0;
     const nowMs = (yield* DateTime.now).epochMilliseconds;
     const jwt = currentProviderToken(apns, nowMs);
     // The icon shows how many items are in Needs you, the list phone and web show at the top.
     // A count that cannot be read leaves the icon as it is rather than failing the alert.
     const badge = yield* agentTasks.needsYouCount.pipe(Effect.orElseSucceed(() => undefined));
     const payload = payloadFor(badge);
-    yield* Effect.forEach(
+    const taken = yield* Effect.forEach(
       targets,
       (device) =>
         Effect.tryPromise(() =>
-          sendApnsAlert({
+          sendApnsPush({
             environment: device.apsEnvironment,
             deviceToken: device.pushToken,
             topic: device.bundleId,
             providerToken: jwt,
+            pushType: "alert",
             collapseId,
             payload,
           }),
         ).pipe(
           Effect.flatMap((result) => {
-            if (result.ok) return Effect.void;
+            if (result.ok) return Effect.succeed(true);
             const log = Effect.logWarning("device push was rejected", {
               deviceId: device.deviceId,
               status: result.status,
               reason: result.reason,
             });
-            return isDeadApnsToken(result)
-              ? log.pipe(Effect.andThen(forget(device.deviceId)))
-              : log;
+            return (
+              isDeadApnsToken(result) ? log.pipe(Effect.andThen(forget(device.deviceId))) : log
+            ).pipe(Effect.as(false));
           }),
           Effect.catchCause((cause) =>
             Effect.logWarning("device push failed", {
               deviceId: device.deviceId,
               cause: Cause.pretty(cause),
-            }),
+            }).pipe(Effect.as(false)),
           ),
         ),
-      { discard: true, concurrency: 4 },
+      { concurrency: 4 },
     );
+    return taken.filter(Boolean).length;
   });
 
   const deliver = Effect.fn("DevicePush.deliver")(function* (state: RelayAgentActivityState) {
@@ -403,24 +474,68 @@ const make = Effect.gen(function* () {
 
   const sendSummary: DevicePush["Service"]["sendSummary"] = (alert, reachedByRelay) =>
     Effect.gen(function* () {
-      if (credentials === null) return;
-      const devices = yield* listDevices;
+      if (credentials === null) return "held";
       const environmentId = yield* serverEnvironment.getEnvironmentId;
-      // Both paths key a phone by the same per-install device id.
-      const targets = devices.filter(
-        (device) =>
-          device.platform === "ios" &&
-          summaryAllowed(device.preferences, alert.event) &&
-          !reachedByRelay?.has(device.deviceId),
+      const { targets, delivery } = summaryTargets(
+        // Both paths key a phone by the same per-install device id.
+        (yield* listDevices).filter(({ deviceId }) => !reachedByRelay?.has(deviceId)),
+        alert,
+        environmentId,
+        (yield* DateTime.now).epochMilliseconds,
       );
-      yield* sendTo(credentials, targets, alert.collapseId, (badge) =>
-        apnsPayloadForSummary(environmentId, alert, badge),
+      // Without the switch a tap opens what it always has.
+      const topicId = (yield* reportsBack) ? alert.topicId : undefined;
+      const taken = yield* sendTo(credentials, targets, alert.collapseId, (badge) =>
+        apnsPayloadForSummary(environmentId, { ...alert, topicId }, badge),
       );
+      return delivery === "sent" && taken === 0 ? "failed" : delivery;
     }).pipe(
       Effect.catchCause((cause) =>
-        Effect.logWarning("device push could not send a summary", { cause: Cause.pretty(cause) }),
+        Effect.logWarning("device push could not send a summary", {
+          cause: Cause.pretty(cause),
+        }).pipe(Effect.as<SummaryDelivery>("failed")),
       ),
     );
+
+  const canSendSummary = Effect.gen(function* () {
+    if (credentials === null) return false;
+    const { delivery } = summaryTargets(
+      yield* listDevices,
+      {},
+      yield* serverEnvironment.getEnvironmentId,
+      (yield* DateTime.now).epochMilliseconds,
+    );
+    return delivery !== "unwanted";
+  }).pipe(
+    Effect.catchCause(() =>
+      Effect.logWarning("device push could not read its phones").pipe(Effect.as(false)),
+    ),
+  );
+
+  const sendCall: DevicePush["Service"]["sendCall"] = Effect.fn("DevicePush.sendCall")(
+    function* (call) {
+      if (credentials === null) return { ok: false, status: 0, reason: "NoPushKey" };
+      const jwt = currentProviderToken(credentials, (yield* DateTime.now).epochMilliseconds);
+      return yield* Effect.tryPromise(() =>
+        sendApnsPush({
+          environment: call.apsEnvironment,
+          deviceToken: call.token,
+          // Apple's own name for the calls of an app.
+          topic: `${call.bundleId}.voip`,
+          providerToken: jwt,
+          pushType: "voip",
+          expiresAt: call.expiresAt,
+          payload: call.payload,
+        }),
+      ).pipe(
+        Effect.catch((cause) =>
+          Effect.logWarning("a ring could not reach Apple", { cause: String(cause) }).pipe(
+            Effect.as({ ok: false, status: 0, reason: "Unreachable" } as const),
+          ),
+        ),
+      );
+    },
+  );
 
   const lastPhaseByThread = new Map<ThreadId, RelayAgentAwarenessPhase>();
 
@@ -449,6 +564,24 @@ const make = Effect.gen(function* () {
       projectIsScratch: thread.projectIsScratch,
       ...(assistantText === undefined ? {} : { assistantText }),
     });
+
+  /** Whether `VoiceWorkReports` alerts for this. A failed lookup sends the ordinary alert. */
+  const reportedToCall = (shell: OrchestrationV2ThreadShell) =>
+    Effect.gen(function* () {
+      if (!(yield* reportsBack)) return false;
+      const rows = yield* sql<{
+        readonly state: string;
+        readonly result_key: string | null;
+        readonly created_at: string;
+      }>`
+        SELECT state, result_key, created_at FROM director_voice_work
+        WHERE thread_id=${shell.id} AND NOT ${runQueued(sql)}
+      `;
+      return rows.some((row) => {
+        const ending = threadEnding(shell, Date.parse(row.created_at));
+        return ending !== null && ownsEnding(row, ending.key);
+      });
+    }).pipe(Effect.orElseSucceed(() => false));
 
   const observeThread = (threadId: ThreadId) =>
     Effect.gen(function* () {
@@ -484,6 +617,8 @@ const make = Effect.gen(function* () {
         );
         if (brief !== null) return;
       }
+      // Asked for on a Director call: that result has its own alert.
+      if (yield* reportedToCall(shell)) return;
       const thread = yield* readThreadProject(shell);
       if (thread === null) return;
       // The shell carries a bounded excerpt of the agent's last message once the run settles.
@@ -562,6 +697,8 @@ const make = Effect.gen(function* () {
     unregister,
     start,
     sendSummary,
+    canSendSummary,
+    sendCall,
   });
 });
 

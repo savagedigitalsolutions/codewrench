@@ -11,6 +11,8 @@ import { tryCopyTextWithHaptic } from "../../lib/copyTextWithHaptic";
 import { SettingsActionRow } from "../settings/components/SettingsActionRow";
 import { SettingsScreen } from "../settings/components/SettingsScreen";
 import { SettingsSection } from "../settings/components/SettingsSection";
+import { formatDirectorTimingReport } from "../voice/directorTiming";
+import { formatSessionOpenReport } from "./session-open";
 import {
   formatStartupCrashReport,
   parseStartupCrashRecords,
@@ -67,8 +69,12 @@ export function SettingsDiagnosticsRouteScreen() {
 
   const records = state.status === "ready" ? state.records : [];
   const copyReport = async () => {
-    const ok = await tryCopyTextWithHaptic(formatStartupCrashReport(records, appIdentity()), {
-      target: "crash report",
+    const report =
+      formatStartupCrashReport(records, appIdentity()) +
+      formatSessionOpenReport() +
+      formatDirectorTimingReport();
+    const ok = await tryCopyTextWithHaptic(report, {
+      target: "diagnostics",
     });
     if (ok) setCopied(true);
   };
@@ -111,15 +117,14 @@ export function SettingsDiagnosticsRouteScreen() {
           <SettingsSection title="Actions">
             <SettingsActionRow
               icon={copied ? "checkmark" : "doc.on.doc"}
-              label={copied ? "Copied" : "Copy crash report"}
+              label={copied ? "Copied" : "Copy Diagnostics"}
               disabled={state.status !== "ready"}
               onPress={() => void copyReport()}
             />
           </SettingsSection>
           <Text className="px-2 text-sm leading-normal text-foreground-muted">
-            Paste the report into a GitHub issue. It contains the app version, the JavaScript error
-            message, and the component stack. Error messages can quote values from the app, so read
-            it over before sharing.
+            The report includes app version, crash details, and recent session and voice timings.
+            Review it before sharing. Error messages can include information from the app.
           </Text>
         </View>
       </ScrollView>

@@ -5,6 +5,7 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
+import * as Statement from "effect/unstable/sql/Statement";
 import * as SqlitePersistence from "../persistence/Layers/Sqlite.ts";
 import * as RoutingDecisionStore from "./RoutingDecisionStore.ts";
 
@@ -533,5 +534,85 @@ it.effect(
         "SEARCH initial USING INDEX workbench_routing_attempt_event (stream_id=? AND <expr>=? AND <expr>=?)",
       );
       expect(details).not.toContain("workbench_routing_attempt_provenance");
+    }).pipe(Effect.provide(memory)),
+);
+
+it.effect(
+  "modelRecords drives problem_attempts from filtered_evidence instead of scanning run_attempts",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(now));
+      const store = yield* RoutingDecisionStore.RoutingDecisionStore;
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql.withTransaction(
+        Effect.gen(function* () {
+          for (let index = 0; index < 200; index++) {
+            const id = `bulk-${index}`;
+            const threadId = `thread-${index % 20}`;
+            const payload = encode({
+              userMessageId: `message:${id}`,
+              id,
+              activeAttemptId: id,
+              modelSelection: { instanceId: "account", model: "model" },
+            });
+            yield* sql`INSERT INTO orchestration_events
+              (event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json,application_event_version)
+              VALUES (${id},'thread',${threadId},${index + 1},'run.created',${now},'server',${payload},'{}',2)`;
+            yield* sql`INSERT INTO orchestration_v2_projection_runs
+              (run_id,thread_id,ordinal,provider,provider_instance_id,status,requested_at,payload_json)
+              VALUES (${id},${threadId},${index + 1},'account','account','completed',${now},${payload})`;
+            yield* sql`INSERT INTO orchestration_v2_projection_run_attempts
+              (attempt_id,thread_id,run_id,attempt_ordinal,root_node_id,provider,provider_instance_id,provider_thread_id,status,payload_json)
+              VALUES (${id},${threadId},${id},1,${id},'account','account','native','completed',${encode({ completedAt: now })})`;
+          }
+        }),
+      );
+      yield* store.record({ ...decision("bulk-0"), threadId: "thread-0" });
+      yield* store.record({ ...decision("bulk-1"), threadId: "thread-1" });
+      yield* store.recordOutcomeEvidence({
+        attemptId: "bulk-0",
+        kind: "user_correction",
+        evidenceId: "feedback:bulk-0",
+      });
+      yield* store.recordOutcomeEvidence({
+        attemptId: "bulk-1",
+        kind: "verified_success",
+        evidenceId: "verified:bulk-1",
+      });
+
+      const queries: Array<readonly [string, ReadonlyArray<unknown>]> = [];
+      const record: Statement.Transformer = (statement) =>
+        Effect.sync(() => {
+          queries.push(statement.compile());
+          return statement;
+        });
+
+      const records = yield* store
+        .modelRecords("2026-10-01")
+        .pipe(Effect.provideService(Statement.CurrentTransformer, record));
+      expect(records).toEqual([{ instanceId: "account", model: "model", picks: 2, problems: 1 }]);
+
+      const modelRecordsQuery = queries.find(([query]) => query.includes("problem_attempts"));
+      expect(modelRecordsQuery).toBeDefined();
+
+      const assertNoAttemptScan = Effect.gen(function* () {
+        const plan = yield* sql.unsafe<{ readonly detail: string }>(
+          `EXPLAIN QUERY PLAN ${modelRecordsQuery![0]}`,
+          modelRecordsQuery![1],
+        );
+        const details = plan.map((row) => row.detail).join("\n");
+        expect(details).not.toMatch(
+          /\bSCAN (?:a|started|boundary_attempt|orchestration_v2_projection_run_attempts)\b/,
+        );
+        expect(details).toContain("MATERIALIZE filtered_evidence");
+        expect(details).toContain(
+          "SEARCH a USING INDEX sqlite_autoindex_orchestration_v2_projection_run_attempts_1 (attempt_id=?)",
+        );
+      });
+
+      // Check both without sqlite_stat1 (production default) and after ANALYZE.
+      yield* assertNoAttemptScan;
+      yield* sql`ANALYZE`;
+      yield* assertNoAttemptScan;
     }).pipe(Effect.provide(memory)),
 );

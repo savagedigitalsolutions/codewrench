@@ -1,5 +1,8 @@
 import {
   CommandId,
+  type ContextHandoffId,
+  type OrchestrationV2ContextHandoff,
+  OrchestrationV2ContextHandoffJson,
   type OrchestrationV2Run,
   OrchestrationV2DomainEvent,
   OrchestrationV2StoredEvent,
@@ -23,6 +26,10 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import { replayAndBufferProjectedLiveEvents } from "./LiveStreamBudget.ts";
 import type { UnsequencedProjectEvent } from "../persistence/Services/OrchestrationEventStore.ts";
+import {
+  boundTurnItemPayload,
+  deduplicateContextHandoffAgainstPrior,
+} from "./EventPayloadBounds.ts";
 import { projectDomainEventForWire } from "./WireProjection.ts";
 
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
@@ -40,6 +47,10 @@ interface StoredRunState {
   readonly status: string | null;
   readonly started_at: string | null;
 }
+
+const decodeContextHandoffPayload = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(OrchestrationV2ContextHandoffJson),
+);
 
 export class EventSinkWriteError extends Schema.TaggedError<EventSinkWriteError>()(
   "EventSinkWriteError",
@@ -189,6 +200,9 @@ export interface EventSinkV2Shape {
     /** Bound RPC subscribers; internal workers must not drop their subscription under load. */
     readonly bounded?: boolean;
   }) => Stream.Stream<OrchestrationV2StoredEvent, EventSinkV2Error>;
+  readonly latestTerminalRunId: (
+    threadId: ThreadId,
+  ) => Effect.Effect<RunId | undefined, EventSinkV2Error>;
   readonly latestSequence: (input?: {
     readonly threadId?: ThreadId;
   }) => Effect.Effect<number, EventSinkV2Error>;
@@ -346,17 +360,55 @@ const baseLayer: Layer.Layer<
             : [],
         ),
       );
+      // Track hydrated context handoffs across a single write transaction so
+      // back-to-back updates to the same handoff deduplicate unchanged fields.
+      const seenContextHandoffs = new Map<
+        ContextHandoffId,
+        OrchestrationV2ContextHandoff | undefined
+      >();
+      const loadExistingContextHandoff = (handoffId: ContextHandoffId) =>
+        Effect.gen(function* () {
+          if (seenContextHandoffs.has(handoffId)) {
+            return seenContextHandoffs.get(handoffId);
+          }
+          const rows = yield* sql<{ readonly payload_json: string }>`
+            SELECT payload_json
+            FROM orchestration_v2_projection_context_handoffs
+            WHERE context_handoff_id = ${handoffId}
+          `;
+          const row = rows[0];
+          const existing =
+            row === undefined ? undefined : yield* decodeContextHandoffPayload(row.payload_json);
+          seenContextHandoffs.set(handoffId, existing);
+          return existing;
+        });
       return Effect.forEach(
         events,
-        (event): Effect.Effect<OrchestrationV2DomainEvent, unknown> =>
-          event.type === "turn-item.updated"
-            ? turnItemPositions
-                .normalize(
+        (event): Effect.Effect<OrchestrationV2DomainEvent, unknown> => {
+          if (event.type === "turn-item.updated") {
+            return turnItemPositions
+              .normalize(
+                event.payload,
+                event.payload.runId === null ? undefined : runOrdinals.get(event.payload.runId),
+              )
+              .pipe(
+                Effect.map((payload) => ({ ...event, payload: boundTurnItemPayload(payload) })),
+              );
+          }
+          if (event.type === "context-handoff.updated") {
+            return loadExistingContextHandoff(event.payload.id).pipe(
+              Effect.map((existing) => {
+                const { persisted, hydrated } = deduplicateContextHandoffAgainstPrior(
                   event.payload,
-                  event.payload.runId === null ? undefined : runOrdinals.get(event.payload.runId),
-                )
-                .pipe(Effect.map((payload) => ({ ...event, payload })))
-            : Effect.succeed(event),
+                  existing,
+                );
+                seenContextHandoffs.set(event.payload.id, hydrated);
+                return { ...event, payload: persisted };
+              }),
+            );
+          }
+          return Effect.succeed(event);
+        },
         { concurrency: 1 },
       );
     };
@@ -917,6 +969,32 @@ const baseLayer: Layer.Layer<
                 cause,
               }),
           ),
+        ),
+      // Queue reordering can invert run ordinals, and two turns can finish in the same
+      // millisecond. Count the transition into a terminal state, not later bookkeeping
+      // on a finished run. A restart can reuse the run ID with another attempt.
+      latestTerminalRunId: (threadId) =>
+        sql<{ readonly id: string }>`
+          SELECT json_extract(e.payload_json, '$.id') AS id
+          FROM orchestration_events e
+          WHERE e.application_event_version = 2 AND e.aggregate_kind = 'thread'
+            AND e.stream_id = ${threadId} AND e.event_type IN ('run.created', 'run.updated')
+            AND (json_extract(e.payload_json, '$.status') IN ('completed','failed','interrupted','rolled_back')
+              OR (json_extract(e.payload_json, '$.status') = 'cancelled'
+                  AND json_extract(e.payload_json, '$.startedAt') IS NOT NULL))
+            AND COALESCE((
+              SELECT json_extract(prev.payload_json, '$.status')
+              FROM orchestration_events prev
+              WHERE prev.stream_id = e.stream_id AND prev.event_type IN ('run.created', 'run.updated')
+                AND json_extract(prev.payload_json, '$.id') = json_extract(e.payload_json, '$.id')
+                AND json_extract(prev.payload_json, '$.activeAttemptId') IS json_extract(e.payload_json, '$.activeAttemptId')
+                AND prev.sequence < e.sequence
+              ORDER BY prev.sequence DESC LIMIT 1
+            ), '') NOT IN ('completed','failed','interrupted','rolled_back','cancelled')
+          ORDER BY e.sequence DESC LIMIT 1
+        `.pipe(
+          Effect.map(([row]) => (row === undefined ? undefined : RunId.make(row.id))),
+          Effect.mapError((cause) => new EventSinkStreamError({ threadId, cause })),
         ),
       latestSequence: (input) =>
         eventStore.latestSequence(input).pipe(

@@ -37,6 +37,8 @@ const Touched = Schema.Struct({
   initiativeId: Schema.NullOr(Schema.String),
   itemId: Schema.NullOr(Schema.String),
   ruleId: Schema.optional(Schema.String),
+  message: Schema.optional(Schema.String),
+  warning: Schema.optional(Schema.String),
 });
 
 const BoardStatus = Schema.Struct({
@@ -141,7 +143,7 @@ const InitiativeUpdateTool = directorTool(
 
 const ItemCreateTool = directorTool(
   "item_create",
-  "Director and department owners. Add one piece of work: a short title, a spec the agent can follow alone, the agent (laneAgentId), and acceptance evidence code can check (pr_merged with a PR URL, command that exits 0, url that returns 200 and contains text, file that exists (absolute, ~/ for the home folder, or relative to the project); owner_approval or screenshot when only Owner can judge). Use dependsOn for order and parentItemId for at most 3 helpers per item. Client messages, purchases, secrets, deletes, pricing and approved wording stop for Owner before they start. A department owner files in its own lane (leave laneAgentId out), at most 3 items per wake, and may chain a review item after a draft with dependsOn; naming another lane makes it a request to that department (at most 3 open at once). Owners may use owner_approval only on hard stops. Give a jobKind (planning, build, review, copy, research or sweep) and the model guide picks the model; set model only when Owner asked for a specific one.",
+  "Director and department owners. Add one piece of work: a short title, a spec the agent can follow alone, the agent (laneAgentId), and acceptance evidence code can check (pr_merged with a PR URL, command that exits 0, url that returns 200 and contains text, file that exists (absolute, ~/ for the home folder, or relative to the project); owner_approval or screenshot when only Owner can judge). Use dependsOn for order and parentItemId for at most 3 helpers per item. Client messages, purchases, secrets, deletes, pricing and approved wording stop for Owner before they start. A department owner files in its own lane (leave laneAgentId out), at most 3 items per wake plus 3 sweep lookups, and may chain a review item after a draft with dependsOn; naming another lane makes it a request to that department (at most 3 open at once). If a review of the same single dependency is already queued in your own lane and project, nothing is created and that item is returned: update it instead of cancelling it. Name which number the work moves via targetNumber (bookings, cash, proposals, clients, delivery time, reliability) or a 'Moves: <number>' line in the spec. Owners may use owner_approval only on hard stops. Required: set jobKind (planning, build, review, copy, research or sweep) so the model guide picks the model, or pass an explicit model pin when Owner asked for a specific one (calls with both omitted are rejected).",
   DirectorItemCreateInput,
   Touched,
 ).annotate(Tool.Destructive, false);

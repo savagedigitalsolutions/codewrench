@@ -6,8 +6,16 @@ export interface VoiceConnectionState {
   message: string;
   seconds: number;
   muted: boolean;
-  /** Text actually submitted for ElevenLabs synthesis, including interrupted speech. */
+  /** Text actually submitted for ElevenLabs/local synthesis, including interrupted speech. */
   characters?: number;
+  /** True while local or remote speech is being synthesized or played. */
+  speaking?: boolean;
+  /** True while the user's voice is actively being captured by VAD. */
+  userSpeaking?: boolean;
+  /** True while local Faster-Whisper STT is transcribing an utterance. */
+  transcribing?: boolean;
+  /** True while a dropped request of this call is being sent again. */
+  reconnecting?: boolean;
 }
 
 /** One call owns its media devices. Closing the call never interrupts the coding agent. */

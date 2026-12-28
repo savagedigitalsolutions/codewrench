@@ -190,6 +190,13 @@ function apiProviderAuthMetadata(
 const CAPABILITIES_PROBE_TIMEOUT_MS = 25_000;
 
 /**
+ * The usage read calls Anthropic and takes 4 to 6 seconds on a busy server, so
+ * the general 4 second limit lost most readings. An unread account goes last in
+ * the agents' rotation.
+ */
+const USAGE_PROBE_TIMEOUT_MS = 15_000;
+
+/**
  * Keep workspace-scoped command discovery intact while isolating the periodic
  * health check from configured MCP servers.
  */
@@ -383,7 +390,7 @@ const probeClaudeCapabilities = (
         // Usage has its own deadline so a slow optional request cannot discard initialization.
         const usageResult = yield* Effect.tryPromise(() =>
           q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET(),
-        ).pipe(Effect.timeout(DEFAULT_TIMEOUT_MS), Effect.result);
+        ).pipe(Effect.timeout(USAGE_PROBE_TIMEOUT_MS), Effect.result);
         const usage = Result.isSuccess(usageResult)
           ? {
               rate_limits_available: usageResult.success.rate_limits_available,

@@ -1,7 +1,8 @@
 {
   "platforms": ["apple", "android"],
   "apple": {
-    "modules": ["T3NativeControlsModule", "T3KeyboardCommandsModule"]
+    "modules": ["T3NativeControlsModule", "T3KeyboardCommandsModule", "T3DirectorSpeechModule"],
+    "appDelegateSubscribers": ["T3DirectorPhoneAppDelegate"]
   },
   "android": {
     "modules": [

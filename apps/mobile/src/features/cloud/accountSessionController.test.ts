@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
   AccountSignInError,
+  AccountTokenRefreshError,
   createAccountSessionController,
   type AccountTokenStorage,
 } from "./accountSessionController";
@@ -76,6 +77,14 @@ describe("accountSessionController", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it("forces a token refresh even while the stored access token is still fresh", async () => {
+    const fetchMock = vi.fn(async () => tokenResponse("forced-fresh-access"));
+    const { controller, storage } = setup(tokens(), fetchMock as unknown as typeof fetch);
+    expect(await controller.getToken({ forceRefresh: true })).toBe("forced-fresh-access");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(storage.value?.accessToken).toBe("forced-fresh-access");
+  });
+
   it("returns null when signed out", async () => {
     const { controller } = setup(null, vi.fn());
     expect(await controller.getToken()).toBeNull();
@@ -132,6 +141,57 @@ describe("accountSessionController", () => {
     expect(controller.getSnapshot().tokens).not.toBeNull();
   });
 
+  it("throws AccountTokenRefreshError without signing out when an expired token cannot refresh offline", async () => {
+    const fetchMock = vi.fn(async () => {
+      throw new Error("offline");
+    });
+    const expired = tokens({ expiresAtEpochMs: 1_000_000 - 1_000 });
+    const { controller, storage } = setup(expired, fetchMock as unknown as typeof fetch);
+    await expect(controller.getToken()).rejects.toBeInstanceOf(AccountTokenRefreshError);
+    expect(controller.getSnapshot().tokens).toEqual(expired);
+    expect(storage.value).toEqual(expired);
+  });
+
+  it("throws AccountTokenRefreshError without signing out when an expired token refresh hits an upstream 5xx", async () => {
+    const fetchMock = vi.fn(async () => new Response("upstream unavailable", { status: 503 }));
+    const expired = tokens({ expiresAtEpochMs: 1_000_000 - 1_000 });
+    const { controller, storage } = setup(expired, fetchMock as unknown as typeof fetch);
+    await expect(controller.getToken()).rejects.toBeInstanceOf(AccountTokenRefreshError);
+    expect(controller.getSnapshot().tokens).toEqual(expired);
+    expect(storage.value).toEqual(expired);
+  });
+
+  it("throws AccountTokenRefreshError on forced refresh failure even when the cached token is unexpired", async () => {
+    const fetchMock = vi.fn(async () => {
+      throw new Error("offline");
+    });
+    const current = tokens({ expiresAtEpochMs: 1_000_000 + 60_000 });
+    const { controller, storage } = setup(current, fetchMock as unknown as typeof fetch);
+    await expect(controller.getToken({ forceRefresh: true })).rejects.toBeInstanceOf(
+      AccountTokenRefreshError,
+    );
+    expect(controller.getSnapshot().tokens).toEqual(current);
+    expect(storage.value).toEqual(current);
+  });
+
+  it("shares a transient refresh failure while falling back only for unforced callers with a still-valid token", async () => {
+    const fetchMock = vi.fn(async () => new Response("bad gateway", { status: 502 }));
+    const current = tokens({ expiresAtEpochMs: 1_000_000 + 5_000 });
+    const { controller, storage } = setup(current, fetchMock as unknown as typeof fetch);
+    const [unforced, forced] = await Promise.allSettled([
+      controller.getToken(),
+      controller.getToken({ forceRefresh: true }),
+    ]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(unforced).toEqual({ status: "fulfilled", value: current.accessToken });
+    expect(forced.status).toBe("rejected");
+    if (forced.status === "rejected") {
+      expect(forced.reason).toBeInstanceOf(AccountTokenRefreshError);
+    }
+    expect(controller.getSnapshot().tokens).toEqual(current);
+    expect(storage.value).toEqual(current);
+  });
+
   it("does not let a refresh that began before sign-out restore the session", async () => {
     let finishRefresh: (response: Response) => void = () => {};
     const fetchMock = vi.fn(
@@ -185,5 +245,65 @@ describe("accountSessionController", () => {
     const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
     expect(url).toContain("/protocol/openid-connect/logout");
     expect(String(init.body)).toContain("refresh_token=refresh-1");
+  });
+
+  it("recovers stored tokens when an initial keychain read fails transiently and retryLoadIfNeeded runs", async () => {
+    const saved = tokens();
+    let reads = 0;
+    const storage: AccountTokenStorage = {
+      read: async () => {
+        reads += 1;
+        if (reads === 1) throw new Error("errSecInteractionNotAllowed");
+        return saved;
+      },
+      write: async () => {},
+      clear: async () => {},
+    };
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const controller = createAccountSessionController({
+        config,
+        storage,
+        fetch: vi.fn() as unknown as typeof fetch,
+        now: () => 1_000_000,
+      });
+      await controller.whenLoaded();
+      expect(controller.getSnapshot().identity).toBeNull();
+
+      await controller.retryLoadIfNeeded();
+      expect(controller.getSnapshot().identity?.userId).toBe("user-1");
+      expect(reads).toBe(2);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("retries persisting rotated tokens once on transient write failure", async () => {
+    const initial = tokens({ expiresAtEpochMs: 1_000_000 + 5_000 });
+    let writes = 0;
+    let persisted: AccountTokens | null = initial;
+    const storage: AccountTokenStorage = {
+      read: async () => persisted,
+      write: async (next) => {
+        writes += 1;
+        if (writes === 1) throw new Error("transient keychain write error");
+        persisted = next;
+      },
+      clear: async () => {
+        persisted = null;
+      },
+    };
+    const fetchMock = vi.fn(async () =>
+      tokenResponse("rotated-access", { refresh_token: "rotated-refresh" }),
+    );
+    const controller = createAccountSessionController({
+      config,
+      storage,
+      fetch: fetchMock as unknown as typeof fetch,
+      now: () => 1_000_000,
+    });
+    expect(await controller.getToken()).toBe("rotated-access");
+    expect(writes).toBe(2);
+    expect(persisted?.refreshToken).toBe("rotated-refresh");
   });
 });

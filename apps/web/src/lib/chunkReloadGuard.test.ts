@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 
-import { clearChunkReloadGuard, reloadOnceForChunkLoadError } from "./chunkReloadGuard";
+import {
+  clearChunkReloadGuard,
+  reloadOnceForChunkLoadError,
+  reloadOnceIfServerAnswers,
+} from "./chunkReloadGuard";
 
 function createStorageStub(): Storage {
   const store = new Map<string, string>();
@@ -52,5 +56,28 @@ describe("reloadOnceForChunkLoadError", () => {
     expect(reloadOnceForChunkLoadError(blocked, reload)).toBe(false);
     expect(reload).not.toHaveBeenCalled();
     expect(() => clearChunkReloadGuard(blocked)).not.toThrow();
+  });
+});
+
+describe("reloadOnceIfServerAnswers", () => {
+  it("keeps the app on screen while the server is away", async () => {
+    const reload = vi.fn(() => true);
+
+    await expect(
+      reloadOnceIfServerAnswers(() => Promise.reject(new TypeError("Failed to fetch")), reload),
+    ).resolves.toBe(false);
+    await expect(
+      reloadOnceIfServerAnswers(() => Promise.resolve({ ok: false }), reload),
+    ).resolves.toBe(false);
+    expect(reload).not.toHaveBeenCalled();
+  });
+
+  it("reloads for the new build when the server answers", async () => {
+    const reload = vi.fn(() => true);
+
+    await expect(
+      reloadOnceIfServerAnswers(() => Promise.resolve({ ok: true }), reload),
+    ).resolves.toBe(true);
+    expect(reload).toHaveBeenCalledTimes(1);
   });
 });

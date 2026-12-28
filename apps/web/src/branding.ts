@@ -39,3 +39,7 @@ export const APP_BUILD: { readonly commit: string; readonly committedAt: string 
 
 /** Where a person without the app gets it: the page with the Mac and Windows installers. */
 export const APP_DOWNLOAD_URL = "https://savagesolutions.io/codewrench/download";
+
+/** How to give a server its own model, listening and speaking for Director calls. */
+export const DIRECTOR_SPEECH_GUIDE_URL =
+  "https://github.com/savagedigitalsolutions/codewrench/blob/HEAD/docs/user/director-speech-linux.md";

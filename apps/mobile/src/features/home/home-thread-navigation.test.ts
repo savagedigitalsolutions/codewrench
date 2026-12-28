@@ -19,6 +19,7 @@ function loadRouters() {
   };
 }
 
+vi.mock("react-native", () => ({ Platform: { OS: "ios", isPad: false } }));
 vi.mock("@react-navigation/native", () => {
   const { CommonActions, StackActions } = loadRouters();
   return { CommonActions, StackActions };

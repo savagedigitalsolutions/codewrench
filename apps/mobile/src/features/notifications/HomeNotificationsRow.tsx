@@ -5,9 +5,12 @@ import { SymbolView } from "../../components/AppSymbol";
 import { useMobileNotifications } from "./NotificationsProvider";
 
 /** Shared HomeScreen also supplies the tablet sidebar, so both have the same unread entry. */
-export function HomeNotificationsRow() {
+export function HomeNotificationsRow({
+  unreadOnly = false,
+}: { readonly unreadOnly?: boolean } = {}) {
   const navigation = useNavigation();
   const { unreadCount } = useMobileNotifications();
+  if (unreadOnly && !unreadCount) return null;
   return (
     <Pressable
       accessibilityRole="button"

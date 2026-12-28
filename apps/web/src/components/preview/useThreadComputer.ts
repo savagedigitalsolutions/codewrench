@@ -1,3 +1,4 @@
+import { computerFailureMessage } from "@t3tools/client-runtime/state/computers";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -13,7 +14,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { computersEnvironment } from "../../state/computers";
 import { useConnectedEnvironmentIds } from "../../state/environments";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { computerFailureMessage, threadBrowserComputer } from "../computers/computers.logic";
+import { threadBrowserComputer } from "../computers/computers.logic";
 import { useAgentApprovals } from "../workbench/AgentApprovalCards";
 import { threadSignInCards } from "../workbench/agentAccounts.logic";
 import { useDirector2Settings } from "../workbench/agents/useDirector2";

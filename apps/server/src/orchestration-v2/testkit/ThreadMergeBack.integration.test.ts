@@ -37,7 +37,7 @@ import {
   THREAD_MERGE_BACK_SOURCE_PROMPT,
 } from "./fixtures/shared.ts";
 import { runOrchestratorV2ProviderReplayScenario } from "./ProviderReplayHarness.ts";
-import { makeCheckpointWorkspace } from "./ReplayFixtureWorkspace.ts";
+import { checkpointWorkspace } from "./ReplayFixtureWorkspace.ts";
 import {
   decodeProviderReplayNdjson,
   materializeReplayTranscriptWorkspace,
@@ -378,14 +378,7 @@ describe("orchestration V2 merge-back provider replay", () => {
             variant.driver === "codex" ? MERGE_BACK_USER_TEXT : generatedProviderMessage,
           ],
         ]);
-        const cwd = yield* Effect.acquireRelease(
-          Effect.promise(() => makeCheckpointWorkspace(`merge-back-${variant.driver}`)),
-          (directory) =>
-            Effect.service(FileSystem.FileSystem).pipe(
-              Effect.flatMap((fs) => fs.remove(directory, { recursive: true, force: true })),
-              Effect.orDie,
-            ),
-        );
+        const cwd = yield* checkpointWorkspace(`merge-back-${variant.driver}`);
         const scenario = {
           name: `thread_merge_back_continue/${variant.driver}`,
           commands: materialized.commands,
@@ -627,14 +620,7 @@ describe("orchestration V2 merge-back provider replay", () => {
               : providerMessage(secondSummary, SECOND_SIBLING_MERGE_USER_TEXT),
           ],
         ]);
-        const cwd = yield* Effect.acquireRelease(
-          Effect.promise(() => makeCheckpointWorkspace(`merge-back-siblings-${variant.driver}`)),
-          (directory) =>
-            Effect.service(FileSystem.FileSystem).pipe(
-              Effect.flatMap((fs) => fs.remove(directory, { recursive: true, force: true })),
-              Effect.orDie,
-            ),
-        );
+        const cwd = yield* checkpointWorkspace(`merge-back-siblings-${variant.driver}`);
         const steps = [
           { type: "dispatch" as const, command: materialized.commands[0]!, await: true },
           { type: "advance_clock" as const, duration: "1 millis" as const },

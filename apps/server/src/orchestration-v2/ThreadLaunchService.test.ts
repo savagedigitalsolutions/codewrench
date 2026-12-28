@@ -302,7 +302,10 @@ it.effect.each(
           harness.layer,
           NodeCrypto.layer,
           Scheduler.layer,
-          Layer.mock(AgentWorkspace.AgentWorkspace)({ list: Effect.succeed([]) }),
+          Layer.mock(AgentWorkspace.AgentWorkspace)({
+            list: Effect.succeed([]),
+            threadAgent: () => Effect.succeed(null),
+          }),
         ),
       ),
     );
@@ -449,6 +452,26 @@ it.effect("retains automation and sender attribution while a message waits in th
     assert.equal(message?.senderThreadId, senderThreadId);
     assert.equal(message?.text, "Run the audit");
   }).pipe(Effect.provide(harness.layer));
+});
+
+it.effect.each([true, false])("keeps whether the owner's session launched it: %s", (owner) => {
+  const harness = makeHarness();
+  const files = ServerConfig.layerTest(process.cwd(), { prefix: "t3-owner-launch-" }).pipe(
+    Layer.provideMerge(NodeServices.layer),
+  );
+  return Effect.gen(function* () {
+    const launched = yield* ThreadMessageIntake.launchThread({
+      ...launchInput({
+        command: "command:launch:session",
+        thread: "thread:launch:session",
+        message: "Tidy my downloads",
+      }),
+      ...(owner ? { ownerSession: true } : {}),
+    });
+    const message = launched.projection.messages[0];
+    assert.isDefined(message);
+    assert.deepEqual(message.ownerWroteAt, owner ? message.createdAt : undefined);
+  }).pipe(Effect.provide(Layer.merge(harness.layer, files)));
 });
 
 it.effect("returns a visible preparing message while provisioning is still blocked", () =>
@@ -1735,6 +1758,76 @@ it.effect.each(["worktree", "setup"] as const)(
         );
       }).pipe(Effect.provide(harness.layer));
     }),
+);
+
+it.effect("starts nothing in the main checkout after the requested worktree fails", () =>
+  Effect.gen(function* () {
+    const entered = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    const harness = makeHarness({
+      createWorktree: () =>
+        Deferred.succeed(entered, undefined).pipe(
+          Effect.andThen(Deferred.await(release)),
+          Effect.andThen(Effect.fail(new Error("disk full") as never)),
+        ),
+    });
+    yield* Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const { threadId } = yield* launches.launch(
+        launchInput({
+          command: "command:launch:no-worktree",
+          thread: "thread:launch:no-worktree",
+          message: "Keep out of my checkout",
+          workspace: { type: "worktree", baseRef: "main" },
+        }),
+      );
+      yield* Deferred.await(entered);
+      const send = (suffix: string, fields: Record<string, unknown>) =>
+        threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`command:no-worktree:${suffix}`),
+          threadId,
+          messageId: MessageId.make(`message:no-worktree:${suffix}`),
+          text: suffix,
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "user",
+          creationSource: "web",
+          ...fields,
+        });
+      yield* send("queued", {});
+      yield* Deferred.succeed(release, undefined);
+      yield* waitUntil(() =>
+        threads
+          .getThreadProjection(threadId)
+          .pipe(Effect.map((projection) => projection.runs[1]?.queueHeld === true)),
+      );
+
+      const [failed, queued] = (yield* threads.getThreadProjection(threadId)).runs;
+      assert.equal(failed?.status, "failed");
+      assert.equal(queued?.status, "queued");
+      const continued = yield* send("continue", {
+        manualContinuationOfRunId: failed!.id,
+        dispatchMode: { type: "start_immediately" },
+      }).pipe(Effect.exit);
+      assert.equal(continued._tag, "Failure");
+      const resumed = yield* threads
+        .dispatch({
+          type: "queue.resume",
+          commandId: CommandId.make("command:no-worktree:resume"),
+          threadId,
+        })
+        .pipe(Effect.exit);
+      assert.equal(resumed._tag, "Failure");
+      const after = yield* threads.getThreadProjection(threadId);
+      assert.deepEqual(
+        after.runs.map((run) => run.status),
+        ["failed", "queued"],
+      );
+      assert.isNull(after.thread.worktreePath);
+    }).pipe(Effect.provide(harness.layer));
+  }),
 );
 
 it.effect("replays a server-allocated launch", () =>

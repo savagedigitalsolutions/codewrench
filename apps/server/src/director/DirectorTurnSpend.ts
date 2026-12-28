@@ -13,6 +13,7 @@ import * as Stream from "effect/Stream";
 import * as AgentWorkspace from "../agents/AgentWorkspace.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { forkParked } from "../serverActivation.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
 import * as UsageService from "../usage/UsageService.ts";
 import { DIRECTOR_PLANNER_MESSAGE_PREFIX } from "./DirectorDispatch.ts";
 import * as DirectorStore from "./DirectorStore.ts";
@@ -40,7 +41,8 @@ const make = Effect.gen(function* () {
   const agents = yield* AgentWorkspace.AgentWorkspace;
   const store = yield* DirectorStore.DirectorStore;
   const usage = yield* Effect.serviceOption(UsageService.UsageService);
-  const runCostUsd = estimateRunCostUsd(threads, usage);
+  const settings = yield* Effect.serviceOption(ServerSettingsService);
+  const runCostUsd = estimateRunCostUsd(threads, usage, settings);
   const seen = new Set<string>();
 
   /** Who pays for a run, or null when it is neither a goal wake nor a planner turn. */

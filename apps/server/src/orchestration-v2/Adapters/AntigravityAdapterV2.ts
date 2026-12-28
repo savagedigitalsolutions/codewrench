@@ -14,6 +14,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Exit from "effect/Exit";
+import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as EffectAcpErrors from "effect-acp/errors";
 
@@ -319,12 +320,20 @@ const extractAntigravitySubagentUpdate: NonNullable<AcpAdapterV2Flavor["extractS
  * follows "no checkpoint found, truncating conversation" near the token limit and repeats on
  * every later prompt in that session (thread 8a743156, 2026-11-26).
  */
+const isAcpRequestError = Schema.is(EffectAcpErrors.AcpRequestError);
 const ANTIGRAVITY_AGENT_ERROR_PREFIX = "Agent execution error:";
+const ANTIGRAVITY_CONNECTION_LOST_PREFIX =
+  "Agent connection was lost and could not be re-established:";
 // Only errors seen to break every later turn in the same session. Anchored to the exact
 // standalone error line so ordinary assistant prose discussing the error is never misclassified.
 // A context overflow is left to compaction recovery, which keeps the native session.
 const ANTIGRAVITY_DEAD_SESSION_REPLY =
   /^Agent execution error:\s*could not find doneCh for checkpoint\.?$/i;
+// When agy_acp_server loses its upstream agent websocket and cannot rebuild the agent,
+// it emits this standalone line as assistant text and leaves the ACP process poisoned
+// so every later prompt fails immediately with AcpRequestError.
+const ANTIGRAVITY_CONNECTION_LOST_REPLY =
+  /^Agent connection was lost and could not be re-established:\s*\S[^\r\n]*$/i;
 // When the checkpoint session breaks while a tool call is in flight, Antigravity can fail
 // the tool with this error and end the prompt with no assistant reply at all.
 const ANTIGRAVITY_DEAD_SESSION_TOOL_OUTPUT =
@@ -339,14 +348,21 @@ export function antigravitySessionFailureFromAgentText(
   text: string,
 ): OrchestrationV2ProviderFailure | undefined {
   const trimmed = text.trim();
-  if (!ANTIGRAVITY_DEAD_SESSION_REPLY.test(trimmed)) {
-    return undefined;
+  if (ANTIGRAVITY_DEAD_SESSION_REPLY.test(trimmed)) {
+    return makeProviderFailure({
+      message: `Antigravity could not continue its saved conversation (${trimmed}).`,
+      code: NATIVE_SESSION_MISSING_CODE,
+      class: "provider_error",
+    });
   }
-  return makeProviderFailure({
-    message: `Antigravity could not continue its saved conversation (${trimmed}).`,
-    code: NATIVE_SESSION_MISSING_CODE,
-    class: "provider_error",
-  });
+  if (ANTIGRAVITY_CONNECTION_LOST_REPLY.test(trimmed)) {
+    return makeProviderFailure({
+      message: `Antigravity lost its agent connection (${trimmed}).`,
+      code: NATIVE_SESSION_MISSING_CODE,
+      class: "provider_error",
+    });
+  }
+  return undefined;
 }
 
 /**
@@ -368,8 +384,10 @@ export function antigravitySessionFailureFromToolOutput(
   });
 }
 
-export const antigravitySessionFailureReply = {
-  prefix: ANTIGRAVITY_AGENT_ERROR_PREFIX,
+export const antigravitySessionFailureReply: NonNullable<
+  AcpAdapterV2Flavor["sessionFailureReply"]
+> = {
+  prefixes: [ANTIGRAVITY_AGENT_ERROR_PREFIX, ANTIGRAVITY_CONNECTION_LOST_PREFIX],
   classify: antigravitySessionFailureFromAgentText,
   classifyFailedToolOutput: antigravitySessionFailureFromToolOutput,
 };
@@ -542,6 +560,17 @@ export function makeAntigravityAcpAdapterFlavor(
     supportsCompaction: true,
     getModelContextWindow: (modelSelection) => antigravityContextWindow(modelSelection),
     canReuseContextUsage: canReuseAntigravityContextUsage,
+    promptFailure: (cause) =>
+      makeProviderFailure({
+        cause,
+        ...(isAcpRequestError(cause)
+          ? {
+              message: cause.errorMessage,
+              code: String(cause.code),
+            }
+          : {}),
+        class: "provider_error",
+      }),
     sessionFailureReply: antigravitySessionFailureReply,
   };
 }

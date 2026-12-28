@@ -10,6 +10,11 @@ it("counts a Claude sign-in that expired as a sign-in failure, not an infrastruc
   expect(isSignInFailureCode("claude_access_denied")).toBe(true);
 });
 
+it("counts repeated_tool_call as a task quality failure, not an infrastructure failure", () => {
+  expect(failed("provider_error", "repeated_tool_call")).toBe("task_quality_failure");
+  expect(failed("unknown", "repeated_tool_call")).toBe("task_quality_failure");
+});
+
 it("keeps other refusals and plain errors where they were", () => {
   expect(failed("permission_error", "tool_denied")).toBe("infrastructure_failure");
   expect(failed("provider_error", "api_error_400")).toBe("infrastructure_failure");

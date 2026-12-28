@@ -168,3 +168,7 @@ export const splitChildMessageId = (commandId: string, index: number) =>
 
 /** The id every command of "Keep together" for the message `messageId` is derived from. */
 export const keepTogetherKey = (messageId: string) => `keep-together:${messageId}`;
+
+/** Whether a message is the server's copy that "Keep together" sent, not one a person typed. */
+export const isKeepTogetherMessageId = (messageId: string) =>
+  messageId.startsWith(keepTogetherKey(""));

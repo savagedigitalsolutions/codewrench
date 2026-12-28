@@ -339,7 +339,25 @@ export const make = Effect.fn("RelayEnvironmentDiscovery.make")(function* () {
             // clean empty state.
             yield* refresh.pipe(Effect.forkScoped);
           })
-        : Effect.void,
+        : ConnectionWakeups.isApplicationActiveWakeup(reason)
+          ? Effect.gen(function* () {
+              const shouldRefresh = yield* Ref.get(hasRefreshed);
+              if (!shouldRefresh) return;
+              const current = yield* SubscriptionRef.get(state);
+              const hasEnvironmentError = [...current.environments.values()].some(
+                (entry) => entry.availability === "error",
+              );
+              if (
+                !current.refreshing &&
+                (current.offline ||
+                  Option.isSome(current.error) ||
+                  current.environments.size === 0 ||
+                  hasEnvironmentError)
+              ) {
+                yield* refresh.pipe(Effect.forkScoped);
+              }
+            })
+          : Effect.void,
     ),
     Effect.forkScoped,
   );

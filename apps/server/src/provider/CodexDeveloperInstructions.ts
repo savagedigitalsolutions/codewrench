@@ -203,6 +203,15 @@ export function buildCodexDeveloperInstructions(interactionMode: ProviderInterac
  * its own text for a mode, as newer models do, Codex uses that text and drops
  * the client's `developer_instructions` entirely.
  */
+const CODEX_SUBSCRIPTION_SHARING_INSTRUCTIONS =
+  "This turn runs under ChatGPT subscription sharing, which accepts only text, image, and file inputs. " +
+  "Never call the code-mode audio(...) helper or emit input_audio / data:audio/* items — doing so poisons the session history and causes every subsequent request to fail with HTTP 400. " +
+  "To inspect audio or video files, use shell or Python tools (such as ffprobe, ffmpeg, or Whisper transcription) and return text or waveform/spectrogram images instead.";
+
+export interface CodexAdditionalContextOptions {
+  readonly subscriptionSharing?: boolean | undefined;
+}
+
 export function buildCodexAdditionalContext(
   runtime: CodexRuntimeInfo,
   /**
@@ -211,6 +220,7 @@ export function buildCodexAdditionalContext(
    * setting, so the prompt cannot claim tools the turn doesn't have.
    */
   toolsAvailable: boolean | T3CodeToolAvailability = true,
+  options?: CodexAdditionalContextOptions,
 ): Record<string, V2TurnStartParams__AdditionalContextEntry> {
   const tools = toolInstructions(toolsAvailable);
   // Separate keys keep each value under Codex's per-entry token cap.
@@ -221,5 +231,13 @@ export function buildCodexAdditionalContext(
       value: buildRuntimeInstructions({ harness: "Codex", ...runtime }),
     },
     ...(tools ? { t3_code_tools: { kind: "application", value: tools } } : {}),
+    ...(options?.subscriptionSharing === true
+      ? {
+          t3_code_subscription_sharing: {
+            kind: "application",
+            value: CODEX_SUBSCRIPTION_SHARING_INSTRUCTIONS,
+          },
+        }
+      : {}),
   };
 }

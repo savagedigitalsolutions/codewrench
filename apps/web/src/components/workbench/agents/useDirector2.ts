@@ -9,11 +9,16 @@ import { useCallback, useState } from "react";
 
 import { useAtomValue } from "@effect/atom-react";
 
-import { useEnvironments } from "../../../state/environments";
+import {
+  useConnectedEnvironmentIds,
+  useEnvironments,
+  usePrimaryEnvironmentId,
+} from "../../../state/environments";
 import { useEnvironmentQuery } from "../../../state/query";
 import { primaryServerSettingsAtom, serverEnvironment } from "../../../state/server";
 import { useAtomCommand } from "../../../state/use-atom-command";
 import { stackedThreadToast, toastManager } from "../../ui/toast";
+import { useWorkbenchPreferences } from "../workbenchPreferences";
 
 /** Every switch off: what a server without the switches, or before settings load, means. */
 const DIRECTOR2_OFF: Director2Settings = {
@@ -23,7 +28,15 @@ const DIRECTOR2_OFF: Director2Settings = {
   sharedBrowser: false,
   hostControlMac: false,
   hostControlWindows: false,
+  voiceComputer: false,
   voiceDirectorCall: false,
+  voiceDirectorConversation: false,
+  voiceDirectorNaturalVoice: false,
+  voiceDirectorHandsFree: false,
+  voiceDirectorRing: false,
+  voiceDirectorMemory: false,
+  voiceDirectorBusinessFacts: false,
+  voiceDirectorReportsBack: false,
   scoutThreads: false,
   scoutLeads: false,
   scoutHealth: false,
@@ -59,6 +72,25 @@ export function useDirector2Settings(environmentId: EnvironmentId | null): {
     supported: ready,
     ready: serverConfig !== undefined && (!supported || server != null),
   };
+}
+
+/** The environment the Agents tab works against, and whether its Director is on. */
+export function useDirectorEnvironment(): {
+  readonly environmentId: EnvironmentId | null;
+  readonly connected: boolean;
+  readonly directorOn: boolean;
+} {
+  const agentEnvironmentId = useWorkbenchPreferences((state) => state.agentEnvironmentId);
+  const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const { environments } = useEnvironments();
+  const environmentId = (
+    environments.some((environment) => environment.environmentId === agentEnvironmentId)
+      ? agentEnvironmentId
+      : primaryEnvironmentId
+  ) as EnvironmentId | null;
+  const connected = useConnectedEnvironmentIds().some((id) => id === environmentId);
+  const director2 = useDirector2Settings(environmentId);
+  return { environmentId, connected, directorOn: director2.supported && director2.value.enabled };
 }
 
 /**

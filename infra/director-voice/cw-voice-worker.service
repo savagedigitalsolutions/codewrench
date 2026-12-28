@@ -1,0 +1,20 @@
+[Unit]
+Description=Offline Director Speech Worker
+After=docker.service
+Requires=docker.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+DynamicUser=yes
+User=cw-voice
+RuntimeDirectory=cw-voice
+RuntimeDirectoryMode=0700
+ExecStart=+/opt/cw-voice/run-worker
+Restart=always
+RestartSec=10
+TimeoutStopSec=40
+ExecStop=+/usr/bin/docker stop --time 25 cw-director-voice
+
+[Install]
+WantedBy=multi-user.target

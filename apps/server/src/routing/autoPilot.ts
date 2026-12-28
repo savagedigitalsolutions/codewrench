@@ -537,27 +537,42 @@ export function roomierAccount(input: {
   readonly endpointOrder?: ReadonlyArray<string>;
 }): AccountPick | null {
   const what = input.what ?? "this scheduled run";
+  const held = input.held === true;
   const current = input.accounts.find(
     (account) => account.provider.instanceId === input.current.instanceId,
   );
-  if (!current || current.settings.billing !== "subscription") return null;
+  if (!current) return null;
+  if (current.settings.billing !== "subscription") {
+    return current.settings.billing === "free" && held
+      ? overflow(input.accounts, input.current, input.fallback, what, true)
+      : null;
+  }
   const offers = (account: PoolAccount) =>
     account.provider.models.some((model) => model.slug === input.current.model) &&
     account.limited?.(input.current.model) !== true;
   const left = (account: PoolAccount) => account.remainingPercent ?? 0;
-  const best = input.accounts
+  const candidates = input.accounts
     .filter(
       (account) =>
         account !== current &&
         account.provider.driver === current.provider.driver &&
-        hasRoom(account) &&
-        offers(account),
+        offers(account) &&
+        (held
+          ? account.settings.billing === "subscription" &&
+            account.settings.use &&
+            (account.reason === "available" || isUnmeteredHealthy(account))
+          : hasRoom(account)),
     )
-    .sort((a, b) => compareSubscriptions(a, b, input.endpointOrder))[0];
-  const currentFits =
-    input.held !== true && (hasRoom(current) || isUnmeteredHealthy(current)) && offers(current);
+    .sort(
+      (a, b) =>
+        Number(b.reason === "available") - Number(a.reason === "available") ||
+        compareSubscriptions(a, b, input.endpointOrder),
+    );
+  // A held run takes an available or unmetered healthy sibling running ahead of its pace over waiting.
+  const best = held ? (candidates.find(hasRoom) ?? candidates[0]) : candidates[0];
+  const currentFits = !held && (hasRoom(current) || isUnmeteredHealthy(current)) && offers(current);
   if (!best)
-    return currentFits ? null : overflow(input.accounts, input.current, input.fallback, what);
+    return currentFits ? null : overflow(input.accounts, input.current, input.fallback, what, held);
   const requiredLead = left(current) >= STICKY_COMFORTABLE_REMAINING ? STICKY_ROOM_MARGIN : 1;
   if (currentFits && left(best) - left(current) < requiredLead) return null;
   return {
@@ -626,13 +641,21 @@ function overflow(
   current: ModelSelection,
   fallback: ModelSelection | null | undefined,
   what: string,
+  held = false,
 ): AccountPick | null {
   if (!fallback) return null;
   const account = accounts.find((item) => item.provider.instanceId === fallback.instanceId);
   // Both hold only for subscriptions, so overflow never starts paid use.
+  const eligible =
+    account !== undefined &&
+    (held
+      ? account.settings.billing === "subscription" &&
+        account.settings.use &&
+        (account.reason === "available" || isUnmeteredHealthy(account))
+      : hasRoom(account) || isUnmeteredHealthy(account));
   if (
     !account ||
-    !(hasRoom(account) || isUnmeteredHealthy(account)) ||
+    !eligible ||
     account.limited?.(fallback.model) === true ||
     !account.provider.models.some((model) => model.slug === fallback.model)
   )
@@ -642,6 +665,100 @@ function overflow(
     billing: "subscription",
     reason: `No account has room for ${current.model}, so ${what} started on ${fallback.model} on ${nameOf(account)}.`,
   };
+}
+
+/**
+ * Candidate non-metered subscription selections to probe via `admitTurn` when `scheduledRunAccount`
+ * returns null and the primary account fails `admitTurn`. Preserves same-driver, same-model
+ * siblings before falling back to an explicit cross-driver fallback, and skips disabled, unready,
+ * switched-off, or paid accounts.
+ */
+export function collectAdmitFailoverCandidates(input: {
+  readonly providers: ReadonlyArray<ServerProvider>;
+  readonly primary: ModelSelection;
+  readonly fallback: ModelSelection | null;
+  readonly providerInstances?: Readonly<Record<string, ProviderInstanceConfig>>;
+  readonly autoPilotAccounts?: Readonly<Record<string, AutoPilotAccountSetting>>;
+  readonly allowInstance?: (instanceId: string) => boolean;
+  /**
+   * When true, an explicitly configured `fallback` remains eligible even when its
+   * interactive Auto-Pilot pool toggle (`autoPilotAccounts[id].use`) is false.
+   * Unsolicited same-driver siblings still require `acct.use`.
+   */
+  readonly allowOptedOutFallback?: boolean;
+}): ReadonlyArray<ModelSelection> {
+  const candidates: Array<ModelSelection> = [];
+  const seen = new Set<string>([`${input.primary.instanceId}\0${input.primary.model}`]);
+  const currentProvider = input.providers.find(
+    (provider) => provider.instanceId === input.primary.instanceId,
+  );
+  const isEligibleProvider = (
+    target: ServerProvider | undefined,
+    explicitFallback = false,
+  ): target is ServerProvider => {
+    if (target === undefined || !target.enabled || target.status !== "ready") return false;
+    if (input.allowInstance && !input.allowInstance(target.instanceId)) return false;
+    const instance = input.providerInstances?.[target.instanceId];
+    if (instance?.enabled === false || instance?.removed) return false;
+    const acct = accountSettings(target, instance, input.autoPilotAccounts?.[target.instanceId]);
+    return (
+      acct.billing === "subscription" &&
+      (acct.use || (explicitFallback && input.allowOptedOutFallback === true))
+    );
+  };
+  const offersSameModel = (target: ServerProvider): boolean =>
+    target.models.length > 0
+      ? target.models.some((model) => model.slug === input.primary.model)
+      : target.instanceId !== "local" && input.primary.instanceId !== "local";
+  const offersFallbackModel = (target: ServerProvider, modelSlug: string): boolean =>
+    target.models.length === 0 || target.models.some((model) => model.slug === modelSlug);
+  const add = (selection: ModelSelection) => {
+    const key = `${selection.instanceId}\0${selection.model}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    candidates.push(selection);
+  };
+
+  // 1. Prefer the explicit fallback first when it is a ready same-driver, same-model sibling.
+  if (input.fallback !== null && currentProvider !== undefined) {
+    const fallbackProvider = input.providers.find(
+      (provider) => provider.instanceId === input.fallback!.instanceId,
+    );
+    if (
+      isEligibleProvider(fallbackProvider, true) &&
+      fallbackProvider.driver === currentProvider.driver &&
+      input.fallback.model === input.primary.model &&
+      offersSameModel(fallbackProvider)
+    ) {
+      add(input.fallback);
+    }
+  }
+
+  // 2. Remaining ready same-driver siblings offering the exact same model.
+  if (currentProvider !== undefined) {
+    for (const provider of input.providers) {
+      if (provider.instanceId === input.primary.instanceId) continue;
+      if (provider.driver !== currentProvider.driver) continue;
+      if (!isEligibleProvider(provider)) continue;
+      if (!offersSameModel(provider)) continue;
+      add({ ...input.primary, instanceId: provider.instanceId });
+    }
+  }
+
+  // 3. Explicit fallback (including cross-driver / cross-model fallbacks).
+  if (input.fallback !== null) {
+    const fallbackProvider = input.providers.find(
+      (provider) => provider.instanceId === input.fallback!.instanceId,
+    );
+    if (
+      isEligibleProvider(fallbackProvider, true) &&
+      offersFallbackModel(fallbackProvider, input.fallback.model)
+    ) {
+      add(input.fallback);
+    }
+  }
+
+  return candidates;
 }
 
 export interface JudgeModelInput {

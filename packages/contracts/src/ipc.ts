@@ -1168,11 +1168,96 @@ export interface DesktopHostControlAuditEvent {
   readonly entries: ReadonlyArray<HostControlAuditEntry>;
 }
 
+export const DesktopLocalDirectorPermissionKind = Schema.Literals([
+  "accessibility",
+  "screen-recording",
+  "microphone",
+]);
+export type DesktopLocalDirectorPermissionKind = typeof DesktopLocalDirectorPermissionKind.Type;
+
+export const DesktopLocalDirectorStatusSchema = Schema.Struct({
+  supported: Schema.Boolean,
+  enabled: Schema.Boolean,
+  active: Schema.Boolean,
+  shortcutRegistered: Schema.Boolean,
+  shortcutLabel: Schema.String,
+  os: Schema.NullOr(Schema.Literals(["mac", "windows"])),
+  permissions: Schema.Struct({
+    accessibility: Schema.Boolean,
+    screenRecording: Schema.Boolean,
+    microphone: Schema.Boolean,
+  }),
+});
+export type DesktopLocalDirectorStatus = typeof DesktopLocalDirectorStatusSchema.Type;
+
+/**
+ * Trust This Computer for one server. `suspended`: saved, but nobody is signed in on this computer.
+ * `unavailable`: this computer cannot store it safely, cannot tell which server this is, or cannot use
+ * it for the reason in `needs` or `helper`, so it keeps asking.
+ */
+export const DesktopComputerTrustStatusSchema = Schema.Struct({
+  state: Schema.Literals(["on", "off", "suspended", "unavailable"]),
+  /** Somebody is signed in; without an account there is nothing to tie trust to. */
+  signedIn: Schema.Boolean,
+  /**
+   * Trust is saved under this server's id but does not count here: always while `unavailable`, and
+   * while `off` when it was saved for another connection to it. It can be turned off.
+   */
+  saved: Schema.optional(Schema.Boolean),
+  /** How many other servers this computer has saved trust for. */
+  others: Schema.Int,
+  /** What trust needs here first. Anything saved is kept, and counts again once it is there. */
+  needs: Schema.optional(Schema.Literals(["newer_controls", "macos_14"])),
+  /** Why it is not known yet what the computer controls can do. Never set together with `needs`. */
+  helper: Schema.optional(Schema.Literals(["checking", "no_answer", "not_running"])),
+  /** The owner chose Not Now a moment ago, so asking again shows nothing yet. */
+  coolingDown: Schema.optional(Schema.Boolean),
+});
+export type DesktopComputerTrustStatus = typeof DesktopComputerTrustStatusSchema.Type;
+
+export const DesktopComputerTrustInputSchema = Schema.Struct({ environmentId: EnvironmentId });
+
+export const DesktopComputerTrustRequestSchema = Schema.Struct({
+  environmentId: EnvironmentId,
+  /** The server's name as the owner knows it, shown in the dialog. */
+  label: Schema.String.check(Schema.isMaxLength(200)),
+});
+export type DesktopComputerTrustRequest = typeof DesktopComputerTrustRequestSchema.Type;
+
+export const DesktopComputerTrustRevokeSchema = Schema.Struct({
+  /** Missing: every server. */
+  environmentId: Schema.optional(EnvironmentId),
+});
+export type DesktopComputerTrustRevoke = typeof DesktopComputerTrustRevokeSchema.Type;
+
 export interface DesktopHostControlBridge {
   /** This computer as `host_computer` sees it, or null when it cannot be driven (no helper, other window). */
   describe: () => Promise<HostComputerDescriptor | null>;
   invoke: (input: DesktopHostControlInvokeInput) => Promise<HostComputerReply>;
   onAudit: (listener: (event: DesktopHostControlAuditEvent) => void) => () => void;
+  /** Local Director voice-editing status and setup actions (main window only). */
+  getLocalDirectorStatus?: () => Promise<DesktopLocalDirectorStatus>;
+  openLocalDirectorPermission?: (kind: DesktopLocalDirectorPermissionKind) => Promise<void>;
+  startLocalDirector?: () => Promise<void>;
+  revokeLocalDirectorTrust?: () => Promise<void>;
+  /** Null when this computer cannot be controlled at all. */
+  getComputerTrust?: (input: {
+    environmentId: EnvironmentId;
+  }) => Promise<DesktopComputerTrustStatus | null>;
+  /** Only opens the question on this computer; the owner's click there decides. */
+  requestComputerTrust?: (
+    input: DesktopComputerTrustRequest,
+  ) => Promise<DesktopComputerTrustStatus | null>;
+  /**
+   * Says that computer control is on here for this server, so the app may bring up the question by
+   * itself when the owner is at it with nothing else to answer. It stops once they answered.
+   */
+  offerComputerTrust?: (input: { environmentId: EnvironmentId }) => Promise<void>;
+  revokeComputerTrust?: (
+    input: DesktopComputerTrustRevoke,
+  ) => Promise<DesktopComputerTrustStatus | null>;
+  /** The status may read differently now, for example because the computer controls answered. */
+  onComputerTrustChanged?: (listener: () => void) => () => void;
 }
 
 export type DesktopNativeDictationEvent =
@@ -1193,6 +1278,28 @@ export const DesktopVoiceOverlayState = Schema.Struct({
   sound: Schema.optional(Schema.Literals(["start", "stop"])),
 });
 export type DesktopVoiceOverlayState = typeof DesktopVoiceOverlayState.Type;
+
+/** Only live call status crosses into the floating Mac control. No conversation history. */
+export const DesktopDirectorOverlayState = Schema.Struct({
+  callId: TrimmedNonEmptyString,
+  phase: Schema.Literals(["listening", "hearing", "transcribing", "working", "speaking"]),
+  muted: Schema.Boolean,
+  awaitingConfirmation: Schema.Boolean,
+  /** The call goes on by typing, because it has no sound or microphone. */
+  textOnly: Schema.optional(Schema.Boolean),
+  /** What is wrong and what to do about it, in plain words. */
+  problem: Schema.optional(Schema.Struct({ title: Schema.String, text: Schema.String })),
+});
+export type DesktopDirectorOverlayState = typeof DesktopDirectorOverlayState.Type;
+
+export const DirectorCallAction = Schema.Union([
+  Schema.TaggedStruct("end", {}),
+  Schema.TaggedStruct("mute", { muted: Schema.Boolean }),
+  Schema.TaggedStruct("message", {
+    text: Schema.String.check(Schema.isTrimmed(), Schema.isNonEmpty(), Schema.isMaxLength(4000)),
+  }),
+]);
+export type DirectorCallAction = typeof DirectorCallAction.Type;
 
 /** What macOS does by itself when Fn (Globe) is pressed alone. */
 export type DesktopGlobeKeyAction = "nothing" | "input-source" | "emoji" | "dictation" | "unknown";
@@ -1215,11 +1322,28 @@ export const OpenThreadWindowInput = Schema.Struct({
 });
 export type OpenThreadWindowInput = typeof OpenThreadWindowInput.Type;
 
+export type DesktopClipboardContent =
+  | { readonly kind: "empty" }
+  | { readonly kind: "text"; readonly text: string }
+  | {
+      readonly kind: "image";
+      readonly mimeType: "image/png";
+      readonly imagePngBase64: string;
+    };
+
+export type DesktopClipboardWriteInput =
+  | { readonly kind: "text"; readonly text: string }
+  | { readonly kind: "image"; readonly imagePngBase64: string };
+
 export interface DesktopBridge {
   claimThreadNotification?: (key: string) => Promise<boolean>;
   openThreadWindow: (input: OpenThreadWindowInput) => Promise<void>;
   /** Shows or updates the voice pill; null hides it. */
   setVoiceOverlay?: (state: DesktopVoiceOverlayState | null) => Promise<void>;
+  setDirectorOverlay?: (state: DesktopDirectorOverlayState | null) => Promise<void>;
+  onDirectorOverlayAction?: (
+    listener: (callId: string, action: DirectorCallAction) => void,
+  ) => () => void;
   getVoiceKeyStatus?: () => Promise<DesktopVoiceKeyStatus>;
   /** Opens the macOS Keyboard settings, where the Globe key's own action is chosen. */
   openKeyboardSettings?: () => Promise<boolean>;
@@ -1235,6 +1359,12 @@ export interface DesktopBridge {
   onDictationModelProgress?: (
     listener: (progress: DesktopDictationModelProgress) => void,
   ) => () => void;
+  /** One already-authorized on-device Mac call utterance. Null means use the existing fallback. */
+  startNativeCallSpeech?: () => Promise<string | null>;
+  /** Append ordered 16 kHz mono PCM16LE (up to 64 KiB). Returns the latest partial, initially empty. */
+  appendNativeCallSpeech?: (sessionId: string, pcm: Uint8Array) => Promise<string | null>;
+  finishNativeCallSpeech?: (sessionId: string) => Promise<string | null>;
+  cancelNativeCallSpeech?: (sessionId: string) => Promise<void>;
   /** Starts listening with Apple's engine. Resolves once it is hearing; a failure's message starts with the helper's error code in brackets, such as `[permission_denied]`. */
   startNativeDictation?: () => Promise<void>;
   /** Stops listening and resolves with everything heard. */
@@ -1359,6 +1489,16 @@ export interface DesktopBridge {
   probeRemoteEditors?: () => Promise<readonly EditorId[]>;
   /** Present when the desktop shell can perform an ordered plain-text paste. */
   pasteAsText?: () => Promise<void>;
+  /**
+   * Read the native OS clipboard (UTF-8 text or PNG image) without browser permission prompts.
+   * Optional: older desktop builds lack it and callers fall back to Web Clipboard APIs.
+   */
+  readClipboard?: () => Promise<DesktopClipboardContent>;
+  /**
+   * Write UTF-8 text or a PNG image to the native OS clipboard.
+   * Optional: older desktop builds lack it and callers fall back to Web Clipboard APIs.
+   */
+  writeClipboard?: (input: DesktopClipboardWriteInput) => Promise<void>;
   onMenuAction: (listener: (action: string) => void) => () => void;
   onSnapShotEvent?: (listener: (event: DesktopSnapShotEvent) => void) => () => void;
   /**

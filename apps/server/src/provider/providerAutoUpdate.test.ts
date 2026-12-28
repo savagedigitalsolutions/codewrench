@@ -9,6 +9,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
+import * as Statement from "effect/unstable/sql/Statement";
 
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 
@@ -408,9 +409,122 @@ describe("readBusyInstanceIdsFromProjections", () => {
       `;
       yield* session("session-1", "claude-work", "running");
       yield* session("session-2", "opencode", "ready");
+      // Populated provider_instance_id (covering partial index path) + malformed JSON with NULL fallback.
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_provider_sessions (
+          provider_session_id, thread_id, provider, driver, provider_instance_id,
+          status, model, updated_at, payload_json
+        ) VALUES
+          ('session-3', 'thread-1', 'gemini', 'gemini', 'gemini-pro', 'starting', NULL, '2026-11-10T00:00:00.000Z', '{not-json'),
+          ('session-4', 'thread-1', 'broken', 'broken', NULL, 'running', NULL, '2026-11-10T00:00:00.000Z', '{not-json')
+      `;
       const busy = yield* readBusyInstanceIdsFromProjections(sql);
-      assert.deepStrictEqual([...busy].toSorted(), ["claude-work", "claudeAgent", "cursor"]);
+      assert.deepStrictEqual([...busy].toSorted(), [
+        "claude-work",
+        "claudeAgent",
+        "cursor",
+        "gemini-pro",
+      ]);
     }).pipe(Effect.provide(SqlitePersistenceMemory)),
+  );
+
+  it.effect(
+    "uses the covering partial index on provider_sessions with zero table scans pre- and post-ANALYZE",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            for (let i = 0; i < 100; i += 1) {
+              const status = i % 2 === 0 ? "stopped" : "ready";
+              yield* sql`
+                INSERT INTO orchestration_v2_projection_provider_sessions (
+                  provider_session_id, thread_id, provider, driver, provider_instance_id,
+                  status, model, updated_at, payload_json
+                ) VALUES (
+                  ${`sess-idle-${i}`}, 'thread-1', 'codex', 'codex', 'codex',
+                  ${status}, NULL, '2026-11-10T00:00:00.000Z', '{"providerInstanceId":"codex"}'
+                )
+              `;
+            }
+            yield* sql`
+              INSERT INTO orchestration_v2_projection_provider_sessions (
+                provider_session_id, thread_id, provider, driver, provider_instance_id,
+                status, model, updated_at, payload_json
+              ) VALUES
+                ('sess-busy-1', 'thread-1', 'claudeAgent', 'claudeAgent', 'claudeAgent', 'running', NULL, '2026-11-10T00:01:00.000Z', '{"providerInstanceId":"claudeAgent"}'),
+                ('sess-busy-2', 'thread-1', 'claude-work', 'claudeAgent', NULL, 'starting', NULL, '2026-11-10T00:01:00.000Z', '{"providerInstanceId":"claude-work"}')
+            `;
+            for (let i = 0; i < 80; i += 1) {
+              yield* sql`
+                INSERT INTO orchestration_v2_projection_runs (
+                  run_id, thread_id, ordinal, provider, provider_instance_id, provider_thread_id,
+                  status, requested_at, completed_at, payload_json
+                ) VALUES (
+                  ${`run-done-${i}`}, 'thread-1', ${i + 1}, 'codex', 'codex', NULL,
+                  'completed', '2026-11-10T00:00:00.000Z', '2026-11-10T00:01:00.000Z', '{}'
+                )
+              `;
+            }
+            yield* sql`
+              INSERT INTO orchestration_v2_projection_runs (
+                run_id, thread_id, ordinal, provider, provider_instance_id, provider_thread_id,
+                status, requested_at, completed_at, payload_json
+              ) VALUES (
+                'run-busy-1', 'thread-1', 1000, 'cursor', 'cursor', NULL,
+                'running', '2026-11-10T00:02:00.000Z', NULL, '{}'
+              )
+            `;
+          }),
+        );
+
+        const queries: Array<readonly [string, ReadonlyArray<unknown>]> = [];
+        const record: Statement.Transformer = (statement) =>
+          Effect.sync(() => {
+            queries.push(statement.compile());
+            return statement;
+          });
+
+        const busy = yield* readBusyInstanceIdsFromProjections(sql).pipe(
+          Effect.provideService(Statement.CurrentTransformer, record),
+        );
+        assert.deepStrictEqual([...busy].toSorted(), ["claude-work", "claudeAgent", "cursor"]);
+
+        const busyQuery = queries.find(([query]) =>
+          query.includes("FROM orchestration_v2_projection_provider_sessions"),
+        );
+        assert.isDefined(busyQuery);
+
+        const assertIndexedPlan = (phase: "pre-ANALYZE" | "post-ANALYZE") =>
+          Effect.gen(function* () {
+            const plan = yield* sql.unsafe<{ readonly detail: string }>(
+              `EXPLAIN QUERY PLAN ${busyQuery![0]}`,
+              busyQuery![1],
+            );
+            const details = plan.map((row) => row.detail).join("\n");
+            assert.isTrue(
+              details.includes(
+                "USING COVERING INDEX orchestration_v2_projection_provider_sessions_busy_idx",
+              ),
+              `[${phase}] Expected covering partial index on provider_sessions, got:\n${details}`,
+            );
+            assert.isFalse(
+              plan.some((row) =>
+                row.detail.startsWith("SCAN orchestration_v2_projection_provider_sessions"),
+              ),
+              `[${phase}] Unexpected full table scan on provider_sessions:\n${details}`,
+            );
+            assert.isFalse(
+              plan.some((row) => row.detail.startsWith("SCAN orchestration_v2_projection_runs")),
+              `[${phase}] Unexpected full table scan on runs:\n${details}`,
+            );
+          });
+
+        yield* assertIndexedPlan("pre-ANALYZE");
+        yield* sql`ANALYZE`;
+        yield* assertIndexedPlan("post-ANALYZE");
+      }).pipe(Effect.provide(SqlitePersistenceMemory)),
   );
 });
 

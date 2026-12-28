@@ -163,6 +163,11 @@ interface WorkbenchState {
   customCodeTools: Record<string, CustomCodeTool[]>;
   saveCustomCodeTools: (environmentId: string, tools: CustomCodeTool[]) => void;
   selectCodeWorkspace: (key: string) => void;
+  /** The Code tab should open its Launch Team form as soon as it can. */
+  codeTeamRequested: boolean;
+  /** Asks for that form, in `workspace` when given. */
+  requestCodeTeam: (workspace: string | null) => void;
+  clearCodeTeamRequest: () => void;
   mode: WorkbenchMode;
   agentView: AgentView;
   /** Persisted, so the Agents tab reopens on the view it was left on. */
@@ -237,6 +242,10 @@ const storage = {
     }
   },
 };
+
+/** How a Code workspace is kept: one per project on each computer. */
+export const codeWorkspaceKey = (environmentId: string | null, projectId: string) =>
+  `${environmentId}:${projectId}`;
 
 export const useWorkbenchStore = create<WorkbenchState>()(
   persist(
@@ -403,7 +412,15 @@ export const useWorkbenchStore = create<WorkbenchState>()(
       customCodeTools: {},
       saveCustomCodeTools: (environmentId, tools) =>
         set((state) => ({ customCodeTools: { ...state.customCodeTools, [environmentId]: tools } })),
-      setMode: (mode) => set({ mode, watchedItem: null, agentPeek: null }),
+      codeTeamRequested: false,
+      requestCodeTeam: (workspace) =>
+        set({
+          codeTeamRequested: true,
+          ...(workspace === null ? {} : { selectedCodeWorkspace: workspace }),
+        }),
+      clearCodeTeamRequest: () => set({ codeTeamRequested: false }),
+      setMode: (mode) =>
+        set({ mode, watchedItem: null, agentPeek: null, codeTeamRequested: false }),
       saveLayout: (key, layout) =>
         set((state) => ({ layouts: { ...state.layouts, [key]: layout } })),
     }),

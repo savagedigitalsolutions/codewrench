@@ -9,6 +9,7 @@ import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 
 import * as ServerConfig from "../config.ts";
 
@@ -149,6 +150,15 @@ export class ServerSecretStore extends Context.Service<
       bytes: number,
     ) => Effect.Effect<Uint8Array, SecretStoreError>;
     readonly remove: (name: string) => Effect.Effect<void, SecretStoreError>;
+    /**
+     * Calls `listener` until the scope closes, right after this process has written or removed
+     * the secret and before the writer goes on. A write that failed counts too. An edit by another
+     * process is not noticed: `get` picks that one up within seconds.
+     */
+    readonly onChange?: (
+      name: string,
+      listener: () => void,
+    ) => Effect.Effect<void, never, Scope.Scope>;
   }
 >()("t3/auth/ServerSecretStore") {}
 
@@ -182,6 +192,7 @@ export const make = Effect.gen(function* () {
   const cache = new Map<string, CachedSecret>();
   const keyVersions = new Map<string, number>();
   const activeMutations = new Map<string, number>();
+  const listeners = new Set<{ readonly name: string; readonly listener: () => void }>();
 
   const cloneOptionBytes = (value: Option.Option<Uint8Array>): Option.Option<Uint8Array> =>
     Option.map(value, (bytes) => Uint8Array.from(bytes));
@@ -241,6 +252,7 @@ export const make = Effect.gen(function* () {
               if (!completed) {
                 invalidateKey(name);
               }
+              for (const each of listeners) if (each.name === name) each.listener();
             }),
           ),
         );
@@ -413,6 +425,16 @@ export const make = Effect.gen(function* () {
       Option.none(),
     ).pipe(Effect.withSpan("ServerSecretStore.remove"));
 
+  const onChange: ServerSecretStore["Service"]["onChange"] = (name, listener) =>
+    Effect.acquireRelease(
+      Effect.sync(() => {
+        const entry = { name, listener };
+        listeners.add(entry);
+        return entry;
+      }),
+      (entry) => Effect.sync(() => listeners.delete(entry)),
+    ).pipe(Effect.asVoid);
+
   return ServerSecretStore.of({
     directory: serverConfig.secretsDir,
     get,
@@ -420,6 +442,7 @@ export const make = Effect.gen(function* () {
     create,
     getOrCreateRandom,
     remove,
+    onChange,
   });
 });
 

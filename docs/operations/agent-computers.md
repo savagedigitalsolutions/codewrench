@@ -45,7 +45,7 @@ Environment=T3CODE_COMPUTERS_STORAGE_ROOT=/var/lib/codewrench-computers
 
 If the path is missing, Agents > Computers shows "Setup needed on the server" with the exact path the server wants.
 
-**Why the datasets are not mounted under `/mnt/agents-storage`.** On the host server, `/mnt/agents-storage` is an fstab bind mount of `/tank/home/developer-storage`, set to mount after `zfs-mount.service`. A dataset mounted inside it would be covered by the bind at the next boot. A dataset at `/var/lib/codewrench-computers` mounts with the rest of the pool.
+**Why the datasets are not mounted under `/mnt/storage`.** On the host server, `/mnt/storage` is an fstab bind mount of `/srv/storage`, set to mount after `zfs-mount.service`. A dataset mounted inside it would be covered by the bind at the next boot. A dataset at `/var/lib/codewrench-computers` mounts with the rest of the pool.
 
 **Why each agent's dataset needs root.** On Linux, `zfs allow` can delegate `create` but not `mount` to a non-root user, so every new dataset is a root step. An agent without a dataset of its own still works: its home is a plain folder under the parent dataset and shares the parent's quota. Its computer card then shows "Shared storage".
 

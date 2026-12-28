@@ -22,7 +22,7 @@ export const RESERVE_PERCENT = 10;
 
 // Credential homes and provider profile IDs are stronger than a display label.
 // Never expose these keys in a client recommendation.
-function identityKeys(provider: ServerProvider): string[] {
+export function identityKeys(provider: ServerProvider): string[] {
   const keys: string[] = [];
   const prefix = provider.driver;
   if (provider.usageLimits?.credentialFingerprint)

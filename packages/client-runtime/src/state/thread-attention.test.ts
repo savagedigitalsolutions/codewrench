@@ -10,6 +10,8 @@ import {
   hiddenAsAutomation,
   countOwnThreadsWaiting,
   normalizeThreadAttentionFilter,
+  isThreadActivelyShelvedAsSettled,
+  isThreadMarkedSettled,
   isThreadShelvedAsSettled,
   type AttentionThread,
 } from "./thread-attention.ts";
@@ -408,4 +410,94 @@ it("treats agent-spawned top-level threads as automation while keeping subagents
     countThreadsByAttentionFilter([agentThread, agentAsking, subagent, legacyImport], now)
       .automation,
   ).toBe(2);
+});
+
+it("treats auto-settled and v1-migrated settledAt threads identically to explicit settledOverride unless overridden to active", () => {
+  const now = Date.parse(recent);
+  const autoSettled: AttentionThread = {
+    id: "auto-settled",
+    settledAt: old,
+    settledOverride: null,
+    lastVisitedAt: read,
+    latestRun: { status: "completed", completedAt: recent },
+  };
+  const explicitActive: AttentionThread = {
+    ...autoSettled,
+    id: "explicit-active",
+    settledOverride: "active",
+  };
+  const waitingSettled: AttentionThread = {
+    ...autoSettled,
+    id: "waiting-settled",
+    runtime: { status: "waiting", updatedAt: recent },
+  };
+
+  expect(isThreadMarkedSettled(autoSettled)).toBe(true);
+  expect(isThreadShelvedAsSettled(autoSettled)).toBe(true);
+  expect(isThreadActivelyShelvedAsSettled(autoSettled)).toBe(true);
+  expect(matchesThreadAttentionFilter(autoSettled, "done", now)).toBe(true);
+  expect(
+    matchesThreadAttentionFilter(
+      { ...autoSettled, runtime: { status: "failed", updatedAt: old } },
+      "failed",
+      now,
+    ),
+  ).toBe(false);
+
+  expect(isThreadMarkedSettled(explicitActive)).toBe(false);
+  expect(isThreadShelvedAsSettled(explicitActive)).toBe(false);
+  expect(matchesThreadAttentionFilter(explicitActive, "done", now)).toBe(false);
+
+  expect(isThreadActivelyShelvedAsSettled(waitingSettled)).toBe(false);
+  expect(countThreadsByAttentionFilter([autoSettled, explicitActive], now).done).toBe(1);
+});
+
+it("aligns snooze filtering with pinned priority, post-snooze run completion wakes, and pre-existing snoozed failures", () => {
+  const now = Date.parse("2026-10-22T12:00:00Z");
+  const future = "2026-10-23T12:00:00Z";
+  const snoozedPin: AttentionThread = {
+    id: "snoozed-pin",
+    pinnedAt: recent,
+    snoozedAt: recent,
+    snoozedUntil: future,
+  };
+  const wokenByCompletion: AttentionThread = {
+    id: "woken-by-completion",
+    snoozedAt: "2026-10-22T10:00:00Z",
+    snoozedUntil: future,
+    latestRun: { status: "completed", completedAt: "2026-10-22T11:00:00Z" },
+  };
+  const snoozedOldFailure: AttentionThread = {
+    id: "snoozed-old-failure",
+    snoozedAt: "2026-10-22T11:00:00Z",
+    snoozedUntil: future,
+    runtime: { status: "failed", updatedAt: "2026-10-22T10:00:00Z" },
+    latestRun: { status: "failed", completedAt: "2026-10-22T10:00:00Z" },
+  };
+  const freshFailureAfterSnooze: AttentionThread = {
+    ...snoozedOldFailure,
+    id: "fresh-failure",
+    runtime: { status: "failed", updatedAt: "2026-10-22T11:30:00Z" },
+    latestRun: { status: "failed", completedAt: "2026-10-22T11:30:00Z" },
+  };
+
+  expect(matchesThreadAttentionFilter(snoozedPin, "all", now)).toBe(true);
+  expect(matchesThreadAttentionFilter(snoozedPin, "snoozed", now)).toBe(false);
+
+  expect(matchesThreadAttentionFilter(wokenByCompletion, "all", now)).toBe(true);
+  expect(matchesThreadAttentionFilter(wokenByCompletion, "snoozed", now)).toBe(false);
+
+  expect(matchesThreadAttentionFilter(snoozedOldFailure, "all", now)).toBe(false);
+  expect(matchesThreadAttentionFilter(snoozedOldFailure, "snoozed", now)).toBe(true);
+
+  expect(matchesThreadAttentionFilter(freshFailureAfterSnooze, "all", now)).toBe(true);
+  expect(matchesThreadAttentionFilter(freshFailureAfterSnooze, "needs-input", now)).toBe(true);
+
+  const counts = countThreadsByAttentionFilter(
+    [snoozedPin, wokenByCompletion, snoozedOldFailure, freshFailureAfterSnooze],
+    now,
+  );
+  expect(counts.all).toBe(3);
+  expect(counts.snoozed).toBe(1);
+  expect(counts.pinned).toBe(1);
 });

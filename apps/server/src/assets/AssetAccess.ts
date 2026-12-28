@@ -21,6 +21,7 @@ import {
   hostPreviewMimeTypeFromExtension,
   isWorkspaceImagePreviewPath,
   isWorkspacePreviewEntryPath,
+  mediaMimeTypeFromExtension,
   WORKSPACE_BROWSER_PREVIEW_EXTENSIONS,
   WORKSPACE_IMAGE_PREVIEW_EXTENSIONS,
 } from "@t3tools/shared/filePreview";
@@ -54,6 +55,7 @@ import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { parseAttachmentFileExtension, resolveAttachmentPathById } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ProjectFaviconResolver from "../project/ProjectFaviconResolver.ts";
+import type { ReviewImageLocation } from "../review/ReviewService.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import * as NativeAppIconResolver from "./NativeAppIconResolver.ts";
 import { openMediaFile, readMediaFileHeader, type OpenMediaFile } from "./MediaFile.ts";
@@ -85,6 +87,13 @@ const PREVIEW_ASSET_EXTENSIONS = new Set([
   ".woff",
   ".woff2",
 ]);
+// A page may also play the clips and recordings saved beside it. The type is stated so the
+// response supports byte ranges, which seeking and iPhone playback need.
+const pageMediaMimeType = (extension: string): string | null => {
+  const mimeType =
+    audioMimeTypeFromExtension(extension) ?? mediaMimeTypeFromExtension(extension) ?? "";
+  return /^(?:audio|video)\//.test(mimeType) ? mimeType : null;
+};
 
 const AssetClaimsSchema = Schema.Union([
   Schema.Struct({
@@ -151,6 +160,15 @@ const AssetClaimsSchema = Schema.Union([
     cwd: Schema.String,
     expiresAt: Schema.Number,
   }),
+  Schema.Struct({
+    version: Schema.Literal(1),
+    kind: Schema.Literal("git-blob"),
+    cwd: Schema.String,
+    /** Resolved from the diff's refs at mint time, so the URL grants one image and nothing else. */
+    objectId: Schema.String,
+    mimeType: Schema.String,
+    expiresAt: Schema.Number,
+  }),
 ]);
 type AssetClaims = typeof AssetClaimsSchema.Type;
 
@@ -173,6 +191,13 @@ export type ResolvedAsset =
       readonly cwd: string;
       /** When the signed URL that granted this stops working, which bounds how long a client
           may keep the bytes it fetched with it. */
+      readonly expiresAt: number;
+    }
+  | {
+      readonly kind: "git-blob";
+      readonly cwd: string;
+      readonly objectId: string;
+      readonly mimeType: string;
       readonly expiresAt: number;
     };
 
@@ -465,6 +490,8 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
   readonly projectFaviconPath?: string;
   /** The project's clone has not landed, so its icon is reported missing without a lookup. */
   readonly projectCheckoutPending?: boolean;
+  /** Where a `review-image` was found, resolved by the review service that checks its checkout. */
+  readonly reviewImage?: ReviewImageLocation;
 }) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -742,6 +769,34 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
       fileName = githubMediaFileName(fetchUrl);
       break;
     }
+    case "review-image": {
+      const location = input.reviewImage;
+      if (location === undefined) {
+        return yield* new AssetWorkspaceContextNotFoundError({ resource: input.resource });
+      }
+      if (location.kind === "git-blob") {
+        claims = {
+          version: 1,
+          kind: "git-blob",
+          cwd: location.cwd,
+          objectId: location.objectId,
+          mimeType: location.mimeType,
+          expiresAt,
+        };
+        fileName = path.basename(input.resource.path);
+        break;
+      }
+      const finalized = yield* finalizeWorkspaceFileAsset({
+        workspaceRoot: location.repositoryRoot,
+        requestedPath: input.resource.path,
+        resource: input.resource,
+        expiresAt,
+      });
+      claims = finalized.claims;
+      fileName = finalized.fileName;
+      imageDimensions = finalized.imageDimensions;
+      break;
+    }
   }
 
   const secretStore = yield* ServerSecretStore.ServerSecretStore;
@@ -851,6 +906,16 @@ export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
     } satisfies ResolvedAsset;
   }
 
+  if (claims.kind === "git-blob") {
+    return {
+      kind: "git-blob",
+      cwd: claims.cwd,
+      objectId: claims.objectId,
+      mimeType: claims.mimeType,
+      expiresAt: claims.expiresAt,
+    } satisfies ResolvedAsset;
+  }
+
   if (claims.kind === "native-app-icon") {
     const nativeAppIconResolver = yield* NativeAppIconResolver.NativeAppIconResolver;
     const iconPath = yield* nativeAppIconResolver.resolve(claims.app);
@@ -905,12 +970,14 @@ export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
       ),
     } satisfies ResolvedAsset;
   }
+  const extension = path.extname(decodedPath).toLowerCase();
+  const mimeType = pageMediaMimeType(extension);
   const segments = decodedPath.split(/[\\/]/);
   if (
     decodedPath.length === 0 ||
     decodedPath.includes("\0") ||
     segments.some((segment) => segment === "." || segment === ".." || segment.startsWith(".")) ||
-    !PREVIEW_ASSET_EXTENSIONS.has(path.extname(decodedPath).toLowerCase())
+    (mimeType === null && !PREVIEW_ASSET_EXTENSIONS.has(extension))
   ) {
     return null;
   }
@@ -920,5 +987,10 @@ export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
     workspaceRoot: claims.workspaceRoot,
     relativePath: joinedRelativePath,
   });
-  return workspaceFile ? ({ kind: "file", path: workspaceFile } satisfies ResolvedAsset) : null;
+  if (!workspaceFile) return null;
+  return {
+    kind: "file",
+    path: workspaceFile,
+    ...(mimeType === null ? {} : { mimeType }),
+  } satisfies ResolvedAsset;
 });

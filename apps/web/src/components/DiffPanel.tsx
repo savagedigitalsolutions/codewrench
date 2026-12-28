@@ -54,7 +54,13 @@ import { formatShortTimestamp } from "../timestampFormat";
 import { DiffFilePathCopyButton } from "./DiffFilePathCopyButton";
 import { DiffPanelLoadingState, DiffPanelShell, type DiffPanelMode } from "./DiffPanelShell";
 import { DiffStatLabel } from "./chat/DiffStatLabel";
-import { AnnotatableCodeView, type AnnotatableCodeViewHandle } from "./diffs/AnnotatableCodeView";
+import {
+  AnnotatableCodeView,
+  type AnnotatableCodeViewHandle,
+  unfinishedCommentFileKey,
+} from "./diffs/AnnotatableCodeView";
+import { imageComparisonFor } from "./diffs/CompareImages.logic";
+import { CompareImagesButton } from "./diffs/CompareImagesButton";
 import { DiffFileTree } from "./diffs/DiffFileTree";
 import { diffFileTreeEntries } from "./diffs/diffFileTree.logic";
 import { Button } from "./ui/button";
@@ -366,6 +372,12 @@ export default function DiffPanel({
     ...matchingBaseRefChoices.map(valueForBaseRefChoice),
   ];
   const gitDiff = selectedGitSource?.diff;
+  const workspaceInboxEnabled = useClientSettings((settings) => settings.workspaceInboxEnabled);
+  const gitPreviewCwd = branchDiffPreview.data?.cwd;
+  const imageDiffSource =
+    workspaceInboxEnabled && selectedRunId === null && selectedGitSource && gitPreviewCwd
+      ? { ...selectedGitSource, cwd: gitPreviewCwd }
+      : null;
 
   const selectedPatch = selectedTurn ? activeCheckpointDiff.data?.diff : gitDiff;
   const isSelectedPatchTruncated = !selectedTurn && selectedGitSource?.truncated === true;
@@ -435,13 +447,21 @@ export default function DiffPanel({
     () => renderableFiles.map(getCachedFileEntry),
     [renderableFiles],
   );
-  const defaultCollapsedDiffFileKeys = useMemo(
-    () =>
-      settings.diffFilesCollapsed
-        ? new Set(renderableFileEntries.map((file) => file.fileKey))
-        : EMPTY_COLLAPSED_DIFF_FILE_KEYS,
-    [renderableFileEntries, settings.diffFilesCollapsed],
-  );
+  const defaultCollapsedDiffFileKeys = useMemo(() => {
+    // Evidence opened beside a task shows a lone changed file instead of only its name.
+    const showLoneFile = settings.workspaceInboxEnabled && renderableFileEntries.length === 1;
+    if (!settings.diffFilesCollapsed || showLoneFile) return EMPTY_COLLAPSED_DIFF_FILE_KEYS;
+    const fileKeys = new Set(renderableFileEntries.map((file) => file.fileKey));
+    const unfinished = unfinishedCommentFileKey(composerDraftTarget, reviewSectionId);
+    if (unfinished) fileKeys.delete(unfinished);
+    return fileKeys;
+  }, [
+    composerDraftTarget,
+    renderableFileEntries,
+    reviewSectionId,
+    settings.diffFilesCollapsed,
+    settings.workspaceInboxEnabled,
+  ]);
   const collapsedDiffFileKeys =
     collapsedDiffFiles.scopeKey === collapseScopeKey
       ? collapsedDiffFiles.fileKeys
@@ -1067,9 +1087,26 @@ export default function DiffPanel({
                     renderHeaderFilenameSuffix={(fileDiff) => {
                       const path = resolveFileDiffPath(fileDiff);
                       const stat = fileStats.get(path);
+                      const comparison = imageDiffSource
+                        ? imageComparisonFor(fileDiff, imageDiffSource)
+                        : null;
                       return (
                         <>
                           <DiffFilePathCopyButton filePath={path} />
+                          {comparison && activeThread ? (
+                            <CompareImagesButton
+                              environmentId={activeThread.environmentId}
+                              comparison={comparison}
+                              versionLabels={
+                                selectedGitScope === "unstaged"
+                                  ? { before: "Last Commit", after: "Uncommitted" }
+                                  : {
+                                      before: selectedGitSource?.baseRef ?? "Base",
+                                      after: selectedGitSource?.headRef ?? "Branch",
+                                    }
+                              }
+                            />
+                          ) : null}
                           {stat ? (
                             <DiffFileStatus {...fileStates.get(path)} retry={() => retry(path)} />
                           ) : null}

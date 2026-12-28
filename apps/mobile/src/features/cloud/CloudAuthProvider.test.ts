@@ -2,12 +2,24 @@ import { managedRelaySessionAtom } from "@t3tools/client-runtime/relay";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { appAtomRegistry } from "../../state/atom-registry";
-import { activateCloudRelayAccount, deactivateCloudRelayAccount } from "./CloudAuthProvider";
+import {
+  activateCloudRelayAccount,
+  deactivateCloudRelayAccount,
+  shouldCleanUpAccountOnSignedOut,
+} from "./CloudAuthProvider";
 import { setAgentAwarenessRelayTokenProvider } from "../agent-awareness/remoteRegistration";
 
 vi.mock("./AccountSessionProvider", () => ({
   AccountSessionProvider: vi.fn(),
   useAccountSession: vi.fn(),
+}));
+
+vi.mock("./AccountCloudEnvironmentSyncHost", () => ({
+  AccountCloudEnvironmentSync: () => null,
+}));
+
+vi.mock("./AccountConnectionRenewalHost", () => ({
+  AccountConnectionRenewal: () => null,
 }));
 
 vi.mock("../../lib/runtime", () => ({
@@ -57,5 +69,11 @@ describe("CloudAuthProvider relay account isolation", () => {
     expect(appAtomRegistry.get(managedRelaySessionAtom)).toBeNull();
     expect(vi.mocked(setAgentAwarenessRelayTokenProvider)).toHaveBeenLastCalledWith(null);
     await cleanup;
+  });
+
+  it("does not wipe saved relay environments on cold start while signed out", () => {
+    expect(shouldCleanUpAccountOnSignedOut(undefined)).toBe(false);
+    expect(shouldCleanUpAccountOnSignedOut(null)).toBe(false);
+    expect(shouldCleanUpAccountOnSignedOut("account-1")).toBe(true);
   });
 });

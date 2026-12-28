@@ -34,8 +34,8 @@ const withEffort = (name: string, effort: string | null) =>
  * model and account the first message would start on, and why ("Auto: Opus 5.5 on Claude 2
  * (Claude at 84% this week)"). With a model picked by hand it speaks only when Auto is about to
  * change something: a new thread whose first message will run on a different model or effort
- * than the one showing in the picker. An existing thread keeps its model unless its current
- * account is depleted and Auto-Pilot will move the next turn to another account. Built-in rules
+ * than the one showing in the picker. An existing thread stays quiet while it keeps its model and
+ * account, and speaks only when Auto-Pilot will move the next turn somewhere else. Built-in rules
  * alone are a guess Jev may refine at send time, so they read "likely".
  */
 export function forecastLine(input: {
@@ -47,15 +47,17 @@ export function forecastLine(input: {
 }): string | null {
   if (input.mode !== "automatic") return null;
   if (!input.newThread) {
-    if (input.auto && input.predicted?.accountName) {
+    // The header already names this thread's account and model, so only a move is worth a line.
+    const staying =
+      input.predicted?.modelName === input.current?.name &&
+      input.predicted?.accountName === input.current?.account;
+    if (input.auto && input.predicted?.accountName && !staying) {
       const where = `${input.predicted.modelName} on ${input.predicted.accountName}`;
       return input.predicted.accountReason
         ? `Auto: ${where} (${input.predicted.accountReason})`
         : `Auto: ${where}`;
     }
-    return input.current?.account && input.auto
-      ? `Auto: ${input.current.name} on ${input.current.account} (Continuing This Thread)`
-      : null;
+    return null;
   }
   if (!input.predicted) return null;
   const { predicted, current } = input;

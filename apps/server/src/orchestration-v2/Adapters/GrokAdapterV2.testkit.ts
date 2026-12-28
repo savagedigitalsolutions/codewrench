@@ -42,7 +42,7 @@ function makeGrokProviderAdapterRegistryReplayLayer(
     makeReplayServerConfig(`grok-${transcript.scenario}`).pipe(Effect.orDie),
   ).pipe(Layer.provide(NodeServices.layer));
 
-  return ProviderAdapterRegistry.makeLayerEffect(
+  return Layer.unwrap(
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -55,7 +55,7 @@ function makeGrokProviderAdapterRegistryReplayLayer(
       const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
       const replayGate = options.replayGate;
       const replayDir = yield* fileSystem
-        .makeTempDirectory({
+        .makeTempDirectoryScoped({
           prefix: `t3-orchestration-v2-grok-replay-${transcript.scenario}-`,
         })
         .pipe(Effect.orDie);
@@ -99,7 +99,7 @@ function makeGrokProviderAdapterRegistryReplayLayer(
               },
             }),
       });
-      return [adapter];
+      return ProviderAdapterRegistry.makeLayer([adapter]);
     }),
   ).pipe(
     Layer.provide(Layer.mergeAll(serverConfigLayer, NodeServices.layer, IdAllocator.layer)),

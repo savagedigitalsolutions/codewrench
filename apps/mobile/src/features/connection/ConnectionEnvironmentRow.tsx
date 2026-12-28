@@ -21,9 +21,17 @@ import { serverEnvironment } from "../../state/server";
 import { ConnectionFormField } from "./ConnectionFormField";
 import { ConnectionStatusDot } from "./ConnectionStatusDot";
 
-function connectionStatusLabel(environment: ConnectedEnvironmentSummary): string | null {
+function connectionStatusLabel(
+  environment: ConnectedEnvironmentSummary,
+  opensDetails: boolean,
+): string | null {
   if (!environment.isEnabled && environment.connectionState !== "unsupported") {
     return "Off";
+  }
+  if (!environment.isRelayManaged && environment.credentialRejected === true) {
+    return opensDetails
+      ? "Pairing expired — tap to re-pair"
+      : "Pairing expired — enter a new pairing code or link below";
   }
   return connectionStatusText({
     phase: environment.connectionState,
@@ -37,6 +45,10 @@ export function ConnectionEnvironmentRow(props: {
   readonly expanded: boolean;
   readonly opensDetails?: boolean;
   readonly onToggle: () => void;
+  readonly onPairAgain?: (
+    environmentId: EnvironmentId,
+    pairingCode: string,
+  ) => Promise<AtomCommandResult<unknown, unknown>>;
   readonly onReconnect: (environmentId: EnvironmentId) => void;
   readonly onRemove: (environmentId: EnvironmentId) => void;
   readonly onSetEnabled: (environmentId: EnvironmentId, enabled: boolean) => void;
@@ -56,6 +68,8 @@ export function ConnectionEnvironmentRow(props: {
 }) {
   const [label, setLabel] = useState(props.environment.environmentLabel);
   const [url, setUrl] = useState(props.environment.displayUrl);
+  const [pairingCode, setPairingCode] = useState("");
+  const [pairingPending, setPairingPending] = useState(false);
   const [accessClientId, setAccessClientId] = useState("");
   const [accessClientSecret, setAccessClientSecret] = useState("");
   const [accessSecretIsSaved, setAccessSecretIsSaved] = useState(false);
@@ -64,10 +78,17 @@ export function ConnectionEnvironmentRow(props: {
   );
   const unsupported = props.environment.connectionState === "unsupported";
   const enabled = props.environment.isEnabled && !unsupported;
-  const statusLabel = connectionStatusLabel(props.environment);
+  const needsPairAgain =
+    enabled &&
+    !props.environment.isRelayManaged &&
+    props.environment.credentialRejected === true &&
+    props.onPairAgain !== undefined;
+  const statusLabel = connectionStatusLabel(props.environment, Boolean(props.opensDetails));
   const statusTraceId = enabled ? props.environment.connectionErrorTraceId : null;
   // Unsupported is a compatibility note, not a failure, so it stays muted.
-  const hasConnectionFailure = enabled && props.environment.connectionError !== null;
+  const hasConnectionFailure =
+    enabled &&
+    (props.environment.connectionError !== null || props.environment.credentialRejected === true);
   const isRetrying =
     enabled &&
     (props.environment.connectionState === "connecting" ||
@@ -96,6 +117,28 @@ export function ConnectionEnvironmentRow(props: {
     props.expanded,
     props.onLoadAccessServiceToken,
   ]);
+
+  const handlePairAgain = useCallback(async () => {
+    const trimmed = pairingCode.trim();
+    if (!trimmed || !props.onPairAgain || pairingPending) {
+      return;
+    }
+    setPairingPending(true);
+    try {
+      const result = await props.onPairAgain(props.environment.environmentId, trimmed);
+      if (AsyncResult.isFailure(result)) {
+        const error = Cause.squash(result.cause);
+        Alert.alert(
+          "Could not re-pair environment",
+          error instanceof Error ? error.message : "The pairing code or link was not accepted.",
+        );
+        return;
+      }
+      setPairingCode("");
+    } finally {
+      setPairingPending(false);
+    }
+  }, [pairingCode, pairingPending, props]);
 
   const handleSave = useCallback(async () => {
     const result = await props.onUpdate(props.environment.environmentId, {
@@ -211,6 +254,51 @@ export function ConnectionEnvironmentRow(props: {
           exiting={FadeOut.duration(150)}
           className="gap-3 px-4 pb-4"
         >
+          {needsPairAgain ? (
+            <View className="gap-2.5 rounded-[16px] border border-danger-border bg-subtle p-3">
+              <ConnectionFormField
+                label="New pairing code or link"
+                autoCapitalize="none"
+                autoCorrect={false}
+                placeholder="Paste pairing code or link"
+                value={pairingCode}
+                onChangeText={setPairingCode}
+                onSubmitEditing={() => {
+                  void handlePairAgain();
+                }}
+              />
+              {Platform.OS === "android" ? (
+                <MaterialButton
+                  label={pairingPending ? "Pairing…" : "Pair Again"}
+                  tone="primary"
+                  fullWidth
+                  disabled={!pairingCode.trim() || pairingPending}
+                  onPress={() => {
+                    void handlePairAgain();
+                  }}
+                />
+              ) : (
+                <Pressable
+                  className="min-h-[42px] flex-row items-center justify-center gap-1.5 rounded-[14px] bg-primary px-3.5 py-2.5 active:opacity-70 disabled:opacity-40"
+                  disabled={!pairingCode.trim() || pairingPending}
+                  onPress={() => {
+                    void handlePairAgain();
+                  }}
+                >
+                  <SymbolView
+                    name="key.fill"
+                    size={13}
+                    tintColorClassName="accent-primary-foreground"
+                    type="monochrome"
+                  />
+                  <Text className="text-xs font-t3-bold tracking-[0.8px] uppercase text-primary-foreground">
+                    {pairingPending ? "Pairing…" : "Pair Again"}
+                  </Text>
+                </Pressable>
+              )}
+            </View>
+          ) : null}
+
           {props.environment.isRelayManaged ? (
             <Text className="text-sm text-foreground-muted">
               Managed by CodeWrench Connect. Tunnel details update automatically.

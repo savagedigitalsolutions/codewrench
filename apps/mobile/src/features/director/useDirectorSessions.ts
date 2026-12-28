@@ -1,3 +1,4 @@
+import { createSessionRefresh } from "@t3tools/client-runtime/state/shell";
 import {
   createEnvironmentRpcCommand,
   createEnvironmentRpcQueryAtomFamily,
@@ -11,7 +12,11 @@ import {
 } from "@t3tools/contracts";
 import { calmText } from "@t3tools/shared/calmInbox";
 import * as Cause from "effect/Cause";
-import { useRef, useState } from "react";
+import { useIsFocused } from "@react-navigation/native";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { AppState } from "react-native";
+import { appAtomRegistry } from "../../state/atom-registry";
+import { environmentSnapshotAtom } from "../../state/shell";
 
 import { connectionAtomRuntime } from "../../connection/runtime";
 import { useEnvironmentQuery } from "../../state/query";
@@ -21,8 +26,7 @@ import { useAtomCommand } from "../../state/use-atom-command";
 const listSessions = createEnvironmentRpcQueryAtomFamily(connectionAtomRuntime, {
   label: "mobile:director:sessions:list",
   tag: WS_METHODS.directorSessionsList,
-  staleTimeMs: 5_000,
-  refreshIntervalMs: 10_000,
+  staleTimeMs: 0,
 });
 const actOnSession = createEnvironmentRpcCommand(connectionAtomRuntime, {
   label: "mobile:director:sessions:act",
@@ -51,6 +55,48 @@ export function useDirectorSessions(
   scope: typeof DirectorSessionsScope.Type = "agents",
 ) {
   const query = useEnvironmentQuery(listSessions({ environmentId, input: { scope } }));
+  const refreshIfIdle = useEffectEvent(() => {
+    if (query.isPending) return false;
+    query.refresh();
+    return true;
+  });
+  const focused = useIsFocused();
+  const wasHidden = useRef(false);
+  useEffect(() => {
+    if (!focused) {
+      wasHidden.current = true;
+      return;
+    }
+    const scheduler = createSessionRefresh(
+      () => refreshIfIdle(),
+      !wasHidden.current && AppState.currentState === "active",
+      {
+        now: Date.now,
+        defer: (read, delay) => {
+          const timer = setTimeout(read, delay);
+          return () => clearTimeout(timer);
+        },
+      },
+    );
+    wasHidden.current = false;
+    scheduler.setActive(AppState.currentState === "active");
+    const listener = AppState.addEventListener("change", (state) =>
+      scheduler.setActive(state === "active"),
+    );
+    const snapshot = environmentSnapshotAtom(environmentId);
+    let threads = appAtomRegistry.get(snapshot)?.threads;
+    const unsubscribe = appAtomRegistry.subscribe(snapshot, () => {
+      const next = appAtomRegistry.get(snapshot)?.threads;
+      if (next === threads) return;
+      threads = next;
+      if (next) scheduler.changed();
+    });
+    return () => {
+      unsubscribe();
+      scheduler.dispose();
+      listener.remove();
+    };
+  }, [environmentId, focused]);
   const send = useAtomCommand(actOnSession, { reportFailure: false, reportDefect: false });
   const interrupt = useAtomCommand(threadEnvironment.interruptTurn, { reportFailure: false });
   const inFlight = useRef(false);

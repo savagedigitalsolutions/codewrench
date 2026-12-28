@@ -38,7 +38,9 @@ internal class CodeWrapLayout(
   private val linesByRowId: Map<String, CodeLines>
 ) {
   fun lines(rowId: String): CodeLines = linesByRowId[rowId] ?: SINGLE_LINE
+
   fun extraHeight(rowId: String): Int = lines(rowId).extraHeight
+
   fun rowHeight(rowId: String, base: Int): Int = lines(rowId).let {
     it.firstHeight(base) +
       it.extraHeight
@@ -74,6 +76,7 @@ internal fun createCodeLines(text: CharSequence, paint: TextPaint, width: Int): 
 
 internal class CodeLayoutCache {
   private data class Entry(val row: DiffRow, val tokens: List<DiffToken>?, val lines: CodeLines)
+
   private var entries = emptyMap<String, Entry>()
   private var previousStyle: DiffStyle? = null
   private var previousTheme: DiffTheme? = null

@@ -99,6 +99,7 @@ function awaitThreadState(
 }
 
 const makeHarness = Effect.fn("TestEnvironmentThreads.makeHarness")(function* (options?: {
+  readonly connected?: boolean;
   readonly cached?: OrchestrationV2ThreadProjection;
   readonly cachedHistory?: {
     readonly historyCursor: string | null;
@@ -127,7 +128,18 @@ const makeHarness = Effect.fn("TestEnvironmentThreads.makeHarness")(function* (o
   const savedThreads = yield* Ref.make<ReadonlyArray<OrchestrationV2ThreadDetailSnapshot>>([]);
   const removedThreads = yield* Ref.make<ReadonlyArray<ThreadId>>([]);
   const supervisorState = yield* SubscriptionRef.make<SupervisorConnectionState>(
-    AVAILABLE_CONNECTION_STATE,
+    options?.connected
+      ? {
+          desired: true,
+          network: "online",
+          phase: "connected",
+          stage: null,
+          attempt: 1,
+          generation: 1,
+          lastFailure: null,
+          retryAt: null,
+        }
+      : AVAILABLE_CONNECTION_STATE,
   );
   const streamFrom = (queue: Queue.Queue<TestThreadInput>) =>
     Stream.fromQueue(queue).pipe(
@@ -1741,6 +1753,40 @@ describe("EnvironmentThreads", () => {
     }),
   );
 
+  it.effect(
+    "does not reuse a previous subscription's completion while displaying its live view",
+    () =>
+      Effect.gen(function* () {
+        const resumeCache: NonNullable<Parameters<typeof makeEnvironmentThreadState>[1]> = {
+          snapshot: undefined,
+          owner: undefined,
+        };
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const first = yield* makeHarness({
+              cached: BASE_PROJECTION,
+              resumeCache,
+              completionMarker: true,
+            });
+            yield* Queue.offer(first.inputs, synchronized());
+            yield* awaitThreadState(
+              first.observed,
+              (value) => value.resumeCompletion === "confirmed",
+            );
+          }),
+        );
+        expect(resumeCache.snapshot?.state.resumeCompletion).toBe("confirmed");
+        const next = yield* makeHarness({ resumeCache, completionMarker: true, connected: true });
+        const retained = yield* awaitThreadState(next.observed, (value) => value.status === "live");
+        expect(retained.resumeCompletion).toBe("pending");
+        yield* Queue.offer(next.inputs, synchronized());
+        const live = yield* awaitThreadState(
+          next.observed,
+          (value) => value.resumeCompletion === "confirmed",
+        );
+        expect(live.status).toBe("live");
+      }),
+  );
   it.effect("keeps replayed updates synchronizing until the completion marker arrives", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness({ cached: BASE_PROJECTION, completionMarker: true });
@@ -1762,6 +1808,7 @@ describe("EnvironmentThreads", () => {
           value.data.value.thread.title === "Caught-up title",
       );
       expect(catchingUp.status).toBe("synchronizing");
+      expect(catchingUp.resumeCompletion).toBe("pending");
 
       yield* Queue.offer(harness.inputs, synchronized());
       const live = yield* awaitThreadState(
@@ -1890,6 +1937,7 @@ describe("EnvironmentThreads", () => {
       }
 
       expect(synchronizing.status).toBe("synchronizing");
+      expect(synchronizing.resumeCompletion).toBe("pending");
       expect(yield* Ref.get(harness.subscriptionCount)).toBe(2);
       expect(yield* Ref.get(harness.lastSubscribeAfterSequence)).toBe(CACHED_SNAPSHOT_SEQUENCE + 1);
       expect(yield* Ref.get(harness.lastRequestCompletionMarker)).toBe(true);

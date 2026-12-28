@@ -9,6 +9,7 @@ import * as Layer from "effect/Layer";
 import * as Metric from "effect/Metric";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import {
   increment,
@@ -27,7 +28,7 @@ import * as RuntimeRequestService from "./RuntimeRequestService.ts";
 import * as ThreadTitleRegenerationService from "./ThreadTitleRegenerationService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { continueRestartedRun } from "./RestartContinuation.ts";
+import { continueRestartedRun, RestartResumePacer } from "./RestartContinuation.ts";
 import * as RunAdmission from "./RunAdmission.ts";
 import { createSplitChildren } from "./ThreadSplit.ts";
 
@@ -37,9 +38,12 @@ export class OrchestrationEffectExecutionError extends Schema.TaggedError<Orches
     effectId: Schema.String,
     effectType: Schema.String,
     timedOut: Schema.optional(Schema.Boolean),
+    deferDelayMs: Schema.optional(Schema.Number),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {}
+
+const isOrchestrationEffectExecutionError = Schema.is(OrchestrationEffectExecutionError);
 
 /**
  * Pure interrupt races with hard process teardown or a dead session produce
@@ -108,6 +112,8 @@ export const executorLayer: Layer.Layer<
       yield* ThreadTitleRegenerationService.ThreadTitleRegenerationService;
     const threads = yield* ThreadManagementService.ThreadManagementService;
     const settings = yield* ServerSettings.ServerSettingsService;
+    const restartResumePacer = yield* RestartResumePacer;
+    const sql = yield* Effect.serviceOption(SqlClient.SqlClient);
     return OrchestrationEffectExecutorV2.of({
       reportTimeout: (effect) =>
         threads
@@ -130,22 +136,45 @@ export const executorLayer: Layer.Layer<
       execute: (effect, options) => {
         const willRetry = options?.willRetry ?? false;
         switch (effect.request.type) {
-          case "provider-runtime.continue":
-            return continueRestartedRun({
+          case "provider-runtime.continue": {
+            const continueEffect = continueRestartedRun({
               threadId: effect.threadId,
               sourceRunId: effect.request.sourceRunId,
             }).pipe(
               Effect.provideService(ThreadManagementService.ThreadManagementService, threads),
               Effect.provideService(ServerSettings.ServerSettingsService, settings),
-              Effect.mapError(
-                (cause) =>
-                  new OrchestrationEffectExecutionError({
-                    effectId: effect.id,
-                    effectType: effect.request.type,
-                    cause,
-                  }),
-              ),
             );
+            return restartResumePacer
+              .tryRunPaced(
+                Option.isSome(sql)
+                  ? Effect.provideService(continueEffect, SqlClient.SqlClient, sql.value)
+                  : continueEffect,
+                (outcome) => outcome === "dispatched" || outcome === "queued_started",
+              )
+              .pipe(
+                Effect.flatMap((result) =>
+                  result.status === "defer"
+                    ? Effect.fail(
+                        new OrchestrationEffectExecutionError({
+                          effectId: effect.id,
+                          effectType: effect.request.type,
+                          deferDelayMs: result.delayMs,
+                          cause: "Deferred by restart continuation stagger.",
+                        }),
+                      )
+                    : Effect.void,
+                ),
+                Effect.mapError((cause) =>
+                  isOrchestrationEffectExecutionError(cause)
+                    ? cause
+                    : new OrchestrationEffectExecutionError({
+                        effectId: effect.id,
+                        effectType: effect.request.type,
+                        cause,
+                      }),
+                ),
+              );
+          }
           case "provider-session.detach":
             return providerSessions
               .detach({
@@ -704,7 +733,7 @@ export const layerWithOptions = (
                   effectId: effect.id,
                   workerId,
                   error: decision.reason,
-                  delayMs: RunAdmission.RUN_ADMISSION_RETRY_MS,
+                  delayMs: decision.retryMs ?? RunAdmission.RUN_ADMISSION_RETRY_MS,
                   notAttempted: true,
                 })
                 .pipe(Effect.onError((cause) => requeueClaim(effect, cause)));
@@ -767,8 +796,31 @@ export const layerWithOptions = (
 
           const error = Cause.pretty(exit.cause);
           const failure = Cause.squash(exit.cause);
+          const deferDelayMs = isOrchestrationEffectExecutionError(failure)
+            ? failure.deferDelayMs
+            : undefined;
+          if (deferDelayMs !== undefined) {
+            const updated = yield* outbox
+              .retry({
+                effectId: effect.id,
+                workerId,
+                error: "Deferred by restart continuation stagger.",
+                delayMs: Math.max(1, Math.ceil(deferDelayMs)),
+                notAttempted: true,
+              })
+              .pipe(Effect.onError((cause) => requeueClaim(effect, cause)));
+            if (!updated) {
+              if (yield* wasCancelled(effect.id)) return true;
+              return yield* new OrchestrationEffectWorkerError({
+                operation: "reschedule",
+                effectId: effect.id,
+                cause: "The worker no longer owns the effect lease.",
+              });
+            }
+            return true;
+          }
           const timedOut =
-            Schema.is(OrchestrationEffectExecutionError)(failure) && failure.timedOut === true;
+            isOrchestrationEffectExecutionError(failure) && failure.timedOut === true;
           const nonRetryable = isNonRetryableProviderTurnControlFailure(effect.request.type, error);
           yield* Effect.logWarning("Orchestration effect execution failed", {
             effectId: effect.id,
@@ -852,17 +904,17 @@ export interface OrchestrationEffectDaemonOptions {
   readonly livenessPollIntervalMs?: number;
 }
 
-const DEFAULT_EFFECT_WORKER_CONCURRENCY = 4;
 const DEFAULT_EFFECT_WORKER_LIVENESS_POLL_INTERVAL_MS = 30_000;
 
 export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions = {}) =>
   Effect.scoped(
     Effect.gen(function* () {
       const worker = yield* OrchestrationEffectWorkerV2;
-      const requestedConcurrency = options.concurrency ?? DEFAULT_EFFECT_WORKER_CONCURRENCY;
+      const defaultConcurrency = yield* EffectOutbox.DispatchConcurrency;
+      const requestedConcurrency = options.concurrency ?? defaultConcurrency;
       const concurrency = Number.isFinite(requestedConcurrency)
         ? Math.max(1, Math.floor(requestedConcurrency))
-        : DEFAULT_EFFECT_WORKER_CONCURRENCY;
+        : defaultConcurrency;
       const requestedLivenessPollIntervalMs =
         options.livenessPollIntervalMs ?? DEFAULT_EFFECT_WORKER_LIVENESS_POLL_INTERVAL_MS;
       const livenessPollIntervalMs = Number.isFinite(requestedLivenessPollIntervalMs)
@@ -922,7 +974,7 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
           concurrency: "unbounded",
           discard: true,
         },
-      );
+      ).pipe(Effect.provideService(EffectOutbox.DispatchConcurrency, concurrency));
     }),
   );
 

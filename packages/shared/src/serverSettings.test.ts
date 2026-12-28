@@ -440,6 +440,24 @@ describe("serverSettings helpers", () => {
     });
   });
 
+  it("replaces and clears the model picked for Director calls", () => {
+    const current = {
+      ...DEFAULT_SERVER_SETTINGS,
+      directorCallModel: createModelSelection(ProviderInstanceId.make("codex"), "gpt-5.4-mini", [
+        { id: "reasoningEffort", value: "low" },
+      ]),
+    };
+    const next = { instanceId: ProviderInstanceId.make("claudeAgent"), model: "haiku" };
+
+    expect(DEFAULT_SERVER_SETTINGS.directorCallModel).toBeNull();
+    expect(
+      applyServerSettingsPatch(current, { directorCallModel: next }).directorCallModel,
+    ).toEqual(next);
+    expect(
+      applyServerSettingsPatch(current, { directorCallModel: null }).directorCallModel,
+    ).toBeNull();
+  });
+
   it("clears source control writer selection with null", () => {
     const current = {
       ...DEFAULT_SERVER_SETTINGS,

@@ -83,7 +83,11 @@ const harness = Effect.gen(function* () {
       ),
   });
   const agentsLayer = Layer.mock(AgentWorkspace.AgentWorkspace)({
-    list: Effect.succeed([ownerAgent, otherAgent]),
+    list: Effect.succeed([
+      ownerAgent,
+      otherAgent,
+      makeAgent("org:finance-admin", "private", [goal("private")]),
+    ]),
   });
   const threadsLayer = Layer.mock(ThreadManagementService.ThreadManagementService)({
     getThreadRecords: () =>
@@ -240,5 +244,18 @@ it.effect("goal tools and check-ins still work when Other Conversations is switc
     // A credential that never held orchestration is still refused, switch or no switch.
     const never = yield* Effect.flip(service.list(restrictScope(scopeFor("thread-own", []), [])));
     assert.equal(never.code, "capability_denied");
+  }),
+);
+
+it.effect("allows local private goal access only with the owner's active binding", () =>
+  Effect.gen(function* () {
+    const { service, calls } = yield* harness;
+    const remote = scopeFor("private");
+    const local = { ...remote, providerInstanceId: ProviderInstanceId.make("local") };
+    assert.equal((yield* service.list(local)).goals[0]?.id, "private");
+    assert.equal((yield* Effect.flip(service.list(remote))).code, "capability_denied");
+    yield* Effect.flip(service.setStatus(remote, { goalId: "private", status: "paused" }));
+    yield* Effect.flip(service.reportCheckIn(remote, { goalId: "private", summary: "fixture" }));
+    assert.isEmpty(yield* Ref.get(calls));
   }),
 );

@@ -580,13 +580,20 @@ export const parsePromptTooLongRecoveryMessageId = (
     : null;
 };
 
+const UNSUPPORTED_HISTORY_RECOVERY_MESSAGE_ID_PREFIX = "message:unsupported-history-recovery:";
+
 /** A single fresh-session attempt after the provider rejects native history items. */
 export const unsupportedHistoryRecoveryMessageId = (rootRunId: string): string =>
-  `message:unsupported-history-recovery:${rootRunId}`;
+  `${UNSUPPORTED_HISTORY_RECOVERY_MESSAGE_ID_PREFIX}${rootRunId}`;
+
+export const parseUnsupportedHistoryRecoveryMessageId = (messageId: string): string | null =>
+  messageId.startsWith(UNSUPPORTED_HISTORY_RECOVERY_MESSAGE_ID_PREFIX) &&
+  messageId.length > UNSUPPORTED_HISTORY_RECOVERY_MESSAGE_ID_PREFIX.length
+    ? messageId.slice(UNSUPPORTED_HISTORY_RECOVERY_MESSAGE_ID_PREFIX.length)
+    : null;
 
 export const isUnsupportedHistoryRecoveryMessageId = (messageId: string): boolean =>
-  messageId.startsWith("message:unsupported-history-recovery:") &&
-  messageId.length > "message:unsupported-history-recovery:".length;
+  parseUnsupportedHistoryRecoveryMessageId(messageId) !== null;
 
 /**
  * The one follow-up the server sends when a run ends saying work is still under way while nothing
@@ -612,9 +619,14 @@ const WAKE_RETRY_MESSAGE_ID_PREFIX = "message:wake-retry:";
 export const wakeRetryMessageId = (runId: string): string =>
   `${WAKE_RETRY_MESSAGE_ID_PREFIX}${runId}`;
 
-export const isWakeRetryMessageId = (messageId: string): boolean =>
+export const parseWakeRetryMessageId = (messageId: string): string | null =>
   messageId.startsWith(WAKE_RETRY_MESSAGE_ID_PREFIX) &&
-  messageId.length > WAKE_RETRY_MESSAGE_ID_PREFIX.length;
+  messageId.length > WAKE_RETRY_MESSAGE_ID_PREFIX.length
+    ? messageId.slice(WAKE_RETRY_MESSAGE_ID_PREFIX.length)
+    : null;
+
+export const isWakeRetryMessageId = (messageId: string): boolean =>
+  parseWakeRetryMessageId(messageId) !== null;
 
 export const OrchestrationV2Run = Schema.Struct({
   id: RunId,
@@ -644,6 +656,14 @@ export const OrchestrationV2Run = Schema.Struct({
   contextHandoffId: Schema.NullOr(ContextHandoffId),
   /** Links server-generated restart continuations to the interrupted run. */
   restartContinuationOfRunId: Schema.optional(RunId),
+  /** Links usage-limit, manual, or conversation-recovery continuations to the run they continue. */
+  continuationOfRunId: Schema.optional(RunId),
+  /**
+   * True for maintenance commands (`/compact`, `/logout`, `/clear`) and background deliveries
+   * (`delegatedCompletion`, `notification`, `scheduledTaskId`) that must not supersede or cancel
+   * held queued runs across restarts.
+   */
+  preservesHeldQueue: Schema.optional(Schema.Boolean),
   /** Cancelled by restart recovery: the server stopped while this run was working. */
   stoppedByRestart: Schema.optional(Schema.Boolean),
   /**
@@ -1006,6 +1026,11 @@ export const OrchestrationV2ContextHandoff = Schema.Struct({
     }),
   ),
   detailInTurnItem: Schema.optional(Schema.Literal(true)),
+  // Fields preserved from the previously persisted handoff record during projection replay
+  // so status/delivery transitions avoid re-writing unchanged summary/history blobs.
+  preservedFromPrior: Schema.optional(
+    Schema.Array(Schema.Literals(["summaryText", "history", "deliveryOmittedItemIds"])),
+  ),
   createdByProviderInstanceId: Schema.NullOr(ProviderInstanceId),
   createdAt: Schema.DateTimeUtc,
   updatedAt: Schema.DateTimeUtc,
@@ -1165,6 +1190,14 @@ export const OrchestrationV2ConversationMessage = Schema.Struct({
   scheduledTaskId: Schema.optional(ScheduledTaskId),
   // The sending agent's thread in this environment, separate from the receiving thread.
   senderThreadId: Schema.optional(ThreadId),
+  /** An agent rewrote this queued message, so its words are no longer proof of what a person asked. */
+  editedByAgent: Schema.optional(Schema.Literal(true)),
+  /**
+   * When the environment owner's own session wrote these words. Queueing, steering and promoting
+   * keep the first time. Missing means a paired guest, an agent or a server job wrote, changed or
+   * moved the message, or it is older than this field.
+   */
+  ownerWroteAt: Schema.optional(Schema.DateTimeUtc),
   id: MessageId,
   threadId: ThreadId,
   runId: Schema.NullOr(RunId),
@@ -1955,11 +1988,30 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
 });
 export type OrchestrationV2ThreadShell = typeof OrchestrationV2ThreadShell.Type;
 
+export const OrchestrationV2ProjectSettledCounts = Schema.Struct({
+  total: NonNegativeInt,
+  automation: NonNegativeInt,
+});
+export type OrchestrationV2ProjectSettledCounts = typeof OrchestrationV2ProjectSettledCounts.Type;
+
+export const OrchestrationV2SettledCountsByProject = Schema.Record(
+  ProjectId,
+  OrchestrationV2ProjectSettledCounts,
+);
+export type OrchestrationV2SettledCountsByProject =
+  typeof OrchestrationV2SettledCountsByProject.Type;
+
 export const OrchestrationV2ThreadShellSnapshot = Schema.Struct({
   schemaVersion: PositiveInt,
   snapshotSequence: NonNegativeInt,
   threads: Schema.Array(OrchestrationV2ThreadShell),
   archivedThreads: Schema.Array(OrchestrationV2ThreadShell),
+  /**
+   * Per-project counts of active top-level list-visible settled threads omitted
+   * when the snapshot was loaded with `unsettledOnly: true`. Omitted on full or
+   * archive snapshots and on older servers.
+   */
+  settledCountsByProject: Schema.optionalKey(OrchestrationV2SettledCountsByProject),
 });
 export type OrchestrationV2ThreadShellSnapshot = typeof OrchestrationV2ThreadShellSnapshot.Type;
 
@@ -1968,6 +2020,13 @@ export const OrchestrationV2ShellSnapshot = Schema.Struct({
   projects: Schema.Array(OrchestrationProjectShell),
 });
 export type OrchestrationV2ShellSnapshot = typeof OrchestrationV2ShellSnapshot.Type;
+
+export const OrchestrationV2RemovedSettledShellSummary = Schema.Struct({
+  projectId: ProjectId,
+  isAutomation: Schema.Boolean,
+});
+export type OrchestrationV2RemovedSettledShellSummary =
+  typeof OrchestrationV2RemovedSettledShellSummary.Type;
 
 export const OrchestrationV2ShellStreamItem = Schema.Union([
   Schema.Struct({
@@ -1998,12 +2057,25 @@ export const OrchestrationV2ShellStreamItem = Schema.Union([
     sequence: NonNegativeInt,
     location: Schema.Literals(["active", "archive"]),
     thread: OrchestrationV2ThreadShell,
+    /**
+     * True when this update transitioned the thread into the active shell list
+     * from outside it (brand-new creation or unarchive), so `unsettledOnly`
+     * clients do not treat it as an omitted active settled thread waking up.
+     */
+    enteredActive: Schema.optionalKey(Schema.Boolean),
   }),
   Schema.Struct({
     kind: Schema.Literal("thread.removed"),
     sequence: NonNegativeInt,
     location: Schema.Literals(["active", "archive"]),
     threadId: ThreadId,
+    /**
+     * Present when an active top-level list-visible settled thread omitted by
+     * `unsettledOnly: true` leaves the active shell list (archived or deleted),
+     * so `unsettledOnly` clients can decrement `settledCountsByProject` when
+     * the thread was not loaded locally.
+     */
+    removedSettled: Schema.optionalKey(OrchestrationV2RemovedSettledShellSummary),
   }),
 ]);
 export type OrchestrationV2ShellStreamItem = typeof OrchestrationV2ShellStreamItem.Type;
@@ -2148,6 +2220,7 @@ export type OrchestrationV2RuntimeRequestJson = typeof OrchestrationV2RuntimeReq
 export const OrchestrationV2ConversationMessageJson = OrchestrationV2ConversationMessage.mapFields(
   (fields) => ({
     ...fields,
+    ownerWroteAt: Schema.optional(Schema.DateTimeUtcFromString),
     createdAt: Schema.DateTimeUtcFromString,
     updatedAt: Schema.DateTimeUtcFromString,
   }),
@@ -2775,6 +2848,8 @@ export const OrchestrationV2Command = Schema.Union([
     type: Schema.Literal("thread.metadata.update"),
     commandId: CommandId,
     threadId: ThreadId,
+    /** Reassign the thread to another non-deleted project in the same environment. */
+    projectId: Schema.optional(ProjectId),
     title: Schema.optional(TrimmedNonEmptyString),
     /** Kick off (true) or abandon (false) an async title regeneration. */
     regenerateTitle: Schema.optional(Schema.Boolean),
@@ -2881,6 +2956,7 @@ export const OrchestrationV2Command = Schema.Union([
     noSplit: Schema.optional(Schema.Boolean),
     sourcePlanRef: Schema.optional(Schema.Struct({ threadId: ThreadId, planId: PlanId })),
     restartContinuationOfRunId: Schema.optional(RunId),
+    continuationOfRunId: Schema.optional(RunId),
     usageLimitContinuationOfRunId: Schema.optional(RunId),
     usageLimitMoveOfRunId: Schema.optional(RunId),
     manualContinuationOfRunId: Schema.optional(RunId),
@@ -2971,6 +3047,8 @@ export const OrchestrationV2Command = Schema.Union([
     threadId: ThreadId,
     runId: RunId,
     text: Schema.String,
+    /** Set by agent tools. The message keeps the mark through later edits. */
+    editedByAgent: Schema.optional(Schema.Literal(true)),
     // Full replacement list. Absent = leave the message's attachments as-is,
     // so pre-attachment clients editing text keep the original attachments.
     attachments: Schema.optional(Schema.Array(ChatAttachment)),
@@ -3150,8 +3228,26 @@ const OrchestrationV2InternalCommand = Schema.Union([
 ]);
 export type OrchestrationV2InternalCommand = typeof OrchestrationV2InternalCommand.Type;
 
+type UserMessageCommandType =
+  | "message.dispatch"
+  | "queued-message.promote-to-steer"
+  | "queued-run.edit";
+
+/**
+ * A command that writes, changes or moves a user message, as the server passes it on.
+ * `ownerSession` says it came from the environment owner's own session (see `ownerWroteAt`). It is
+ * not in the client's schema, so decoding drops it from anything a client sends.
+ */
+export type OrchestrationV2UserMessageCommand = Extract<
+  OrchestrationV2Command,
+  { readonly type: UserMessageCommandType }
+> & { readonly ownerSession?: true };
+
 /** Everything the server's orchestrator accepts: client commands plus internal ones. */
-export type OrchestrationV2ServerCommand = OrchestrationV2Command | OrchestrationV2InternalCommand;
+export type OrchestrationV2ServerCommand =
+  | Exclude<OrchestrationV2Command, { readonly type: UserMessageCommandType }>
+  | OrchestrationV2UserMessageCommand
+  | OrchestrationV2InternalCommand;
 
 export const ORCHESTRATION_V2_WS_METHODS = {
   dispatchCommand: "orchestration.dispatchCommand",

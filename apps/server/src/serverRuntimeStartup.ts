@@ -20,10 +20,12 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import * as ServerConfig from "./config.ts";
 import * as ServiceLauncherClient from "./cloud/serviceLauncherClient.ts";
@@ -372,6 +374,18 @@ interface StartupOptions {
   readonly abort?: (error: ServerRuntimeStartupError) => Effect.Effect<void>;
 }
 
+export const startRestartResumeInBackground = Effect.fn(
+  "ServerRuntimeStartup.startRestartResumeInBackground",
+)(function* <ResumeContext, GateContext>(input: {
+  readonly resume: Effect.Effect<void, never, ResumeContext>;
+  readonly openGates: Effect.Effect<void, never, GateContext>;
+  readonly resumeFiberRef: Ref.Ref<Fiber.Fiber<void, never> | null>;
+}) {
+  const resumeFiber = yield* forkParkedFiber(input.resume.pipe(Effect.andThen(input.openGates)));
+  yield* Ref.set(input.resumeFiberRef, resumeFiber);
+  return resumeFiber;
+});
+
 export const startEffectWorkerWithRelay = Effect.fn(
   "ServerRuntimeStartup.startEffectWorkerWithRelay",
 )(function* <WorkerContext, RelayContext>(input: {
@@ -442,10 +456,13 @@ const make = (options?: StartupOptions) =>
     const launcher = yield* ServiceLauncherClient.ServiceLauncherClient;
     const scheduler = yield* Scheduler.Scheduler;
     const continuationGate = yield* ProviderContinuationRequests.ProviderContinuationGate;
+    const restartResumePacer = yield* RestartContinuation.RestartResumePacer;
+    const sql = yield* Effect.serviceOption(SqlClient.SqlClient);
 
     const commandGate = yield* makeCommandGate;
     const httpListening = yield* Deferred.make<void>();
     const effectWorkerFiber = yield* Ref.make<Fiber.Fiber<void, never> | null>(null);
+    const restartResumeFiber = yield* Ref.make<Fiber.Fiber<void, never> | null>(null);
 
     yield* Effect.addFinalizer(() =>
       Effect.gen(function* () {
@@ -457,6 +474,12 @@ const make = (options?: StartupOptions) =>
             cause: "Server runtime is shutting down.",
           }),
         );
+        // Stop any in-flight paced restart resume before closing gates so it
+        // cannot reopen them or dispatch new runs during shutdown reconciliation.
+        const resumeFiber = yield* Ref.getAndSet(restartResumeFiber, null);
+        if (resumeFiber !== null) {
+          yield* Fiber.interrupt(resumeFiber).pipe(Effect.ignore);
+        }
         // Close scheduled/continuation dispatch gates before shutdown
         // reconciliation so background workers cannot dispatch new starting
         // runs after prepareForShutdown / reconcile("shutdown") finishes.
@@ -555,28 +578,56 @@ const make = (options?: StartupOptions) =>
         ).pipe(Effect.map((targets): AutoBootstrapWelcomeTargets => targets)),
       });
       yield* Effect.logInfo("V2 orchestration recovery completed", recovery);
-      // The effect worker is running, so restart continuations recovery queued
-      // can deliver; queued messages start behind them or on their own.
-      yield* runStartupPhase(
-        "orchestration-v2.resume-after-restart",
+      // Snapshot restart-resume candidates before opening command readiness so
+      // newly arriving commands do not alter the recovery set, then drain the
+      // paced resume in the background so command readiness is not delayed by
+      // restart stagger sleeps. Scheduled work and deferred continuations still
+      // wait until restart continuations and queued resumes finish dispatching.
+      const resumeCandidates = yield* runStartupPhase(
+        "orchestration-v2.resume-after-restart.snapshot",
         providerRuntimeRecovery.restartResumeCandidates.pipe(
-          Effect.flatMap(RestartContinuation.resumeAfterRestart),
-          Effect.provideService(ThreadManagement.ThreadManagementService, threadManagement),
-          Effect.provideService(ServerSettings.ServerSettingsService, serverSettings),
-          Effect.tap((summary) =>
-            Effect.logInfo("V2 orchestration resumed work after restart", summary),
-          ),
           Effect.catchCause((cause) =>
-            Effect.logWarning("V2 orchestration resume after restart failed", {
-              cause: Cause.pretty(cause),
-            }),
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.interrupt
+              : Effect.logWarning("V2 orchestration failed to load restart resume candidates", {
+                  cause: Cause.pretty(cause),
+                }).pipe(
+                  Effect.as({
+                    restartStopped: [],
+                    queued: [],
+                    behindContinuation: [],
+                  } satisfies RestartContinuation.RestartResumeCandidates),
+                ),
           ),
         ),
       );
-      // Scheduled work and deferred continuations fired before recovery would be
-      // cancelled by it, and restart continuations go first.
-      yield* scheduler.open;
-      yield* continuationGate.open;
+      yield* startRestartResumeInBackground({
+        resumeFiberRef: restartResumeFiber,
+        resume: runStartupPhase(
+          "orchestration-v2.resume-after-restart",
+          RestartContinuation.resumeAfterRestart(resumeCandidates).pipe(
+            Effect.provideService(ThreadManagement.ThreadManagementService, threadManagement),
+            Effect.provideService(ServerSettings.ServerSettingsService, serverSettings),
+            Effect.provideService(RestartContinuation.RestartResumePacer, restartResumePacer),
+            (effect) =>
+              Option.isSome(sql)
+                ? Effect.provideService(effect, SqlClient.SqlClient, sql.value)
+                : effect,
+            Effect.tap((summary) =>
+              Effect.logInfo("V2 orchestration resumed work after restart", summary),
+            ),
+            Effect.asVoid,
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.interrupt
+                : Effect.logWarning("V2 orchestration resume after restart failed", {
+                    cause: Cause.pretty(cause),
+                  }),
+            ),
+          ),
+        ),
+        openGates: scheduler.open.pipe(Effect.andThen(continuationGate.open)),
+      });
       yield* runStartupPhase(
         "projects.auto-pull",
         Effect.gen(function* () {

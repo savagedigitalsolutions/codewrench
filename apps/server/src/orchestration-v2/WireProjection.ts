@@ -112,7 +112,12 @@ export function projectTurnItemForWire(item: OrchestrationV2TurnItem): Orchestra
 export function projectContextHandoffForWire(
   handoff: OrchestrationV2ContextHandoff,
 ): OrchestrationV2ContextHandoff {
-  const { history: _history, delivery: _delivery, ...projected } = handoff;
+  const {
+    history: _history,
+    delivery: _delivery,
+    preservedFromPrior: _preservedFromPrior,
+    ...projected
+  } = handoff;
   return { ...projected, summaryText: "" };
 }
 

@@ -6,6 +6,7 @@ import * as Schema from "effect/Schema";
 import * as DesktopClientSettings from "../../settings/DesktopClientSettings.ts";
 import * as DesktopSnapShot from "../../snapShot/DesktopSnapShot.ts";
 import * as VoiceKey from "../../voice/voiceKey.ts";
+import * as HostControl from "./hostControl.ts";
 import * as IpcChannels from "../channels.ts";
 import * as DesktopIpc from "../DesktopIpc.ts";
 
@@ -29,5 +30,6 @@ export const setClientSettings = DesktopIpc.makeIpcMethod({
     yield* clientSettings.set(settings);
     yield* snapShot.configure(settings);
     yield* VoiceKey.configure(settings);
+    yield* HostControl.configureLocalDirector(settings);
   }),
 });

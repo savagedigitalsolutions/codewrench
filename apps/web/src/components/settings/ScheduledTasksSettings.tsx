@@ -9,8 +9,10 @@ import {
   Trash2Icon,
 } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type {
-  EnvironmentId,
+import {
+  describeScheduledTaskRunNow,
+  isScheduledTaskWaitingForCapacity,
+  type EnvironmentId,
   ModelSelection,
   OrchestrationV2ThreadLaunchWorkspaceStrategy,
   ProjectId,
@@ -366,12 +368,39 @@ function ScheduledTaskRow({
   const act = async (action: "toggle" | "run" | "delete") => {
     if (busy) return;
     setBusy(true);
+    if (action === "run") {
+      const result = await run({ environmentId, input: { id: task.id } });
+      setBusy(false);
+      if (result._tag === "Failure") {
+        if (!isAtomCommandInterrupted(result)) {
+          toastManager.add(
+            stackedThreadToast({
+              type: "error",
+              title: "Could not run scheduled task",
+              description: String(squashAtomCommandFailure(result)),
+            }),
+          );
+        }
+        return;
+      }
+      const waiting =
+        result.value.waitingForCapacity ?? isScheduledTaskWaitingForCapacity(result.value.task);
+      if (waiting) {
+        toastManager.add(
+          stackedThreadToast({
+            type: "info",
+            title: "Waiting for capacity",
+            description:
+              result.value.message ?? describeScheduledTaskRunNow(result.value.task).message,
+          }),
+        );
+      }
+      return;
+    }
     const result =
       action === "toggle"
         ? await toggle({ environmentId, input: { id: task.id, enabled: !task.enabled } })
-        : action === "run"
-          ? await run({ environmentId, input: { id: task.id } })
-          : await remove({ environmentId, input: { id: task.id } });
+        : await remove({ environmentId, input: { id: task.id } });
     setBusy(false);
     if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
       toastManager.add(

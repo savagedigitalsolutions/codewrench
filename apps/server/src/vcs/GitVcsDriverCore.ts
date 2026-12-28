@@ -35,6 +35,7 @@ import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
 import { resolveProjectFileBackedSetting } from "@t3tools/shared/projectSettings";
 import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
+import { withDisabledGitAutoMaintenanceEnv } from "./gitProcessEnv.ts";
 import {
   parseRemoteNames,
   parseRemoteNamesInGitOrder,
@@ -860,7 +861,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               cwd: commandInput.cwd,
               env: {
                 ...process.env,
-                ...input.env,
+                ...withDisabledGitAutoMaintenanceEnv(input.env),
                 ...trace2Monitor.env,
               },
             }),

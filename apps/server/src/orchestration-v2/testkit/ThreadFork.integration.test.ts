@@ -90,7 +90,7 @@ function runGit(
 const makeCheckpointWorkspace = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const cwd = yield* fs.makeTempDirectory({ prefix: "t3-orchestrator-v2-thread-fork-" });
+  const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-orchestrator-v2-thread-fork-" });
   yield* runGit(cwd, ["init"]);
   yield* runGit(cwd, ["config", "user.name", "T3 Code Test"]);
   yield* runGit(cwd, ["config", "user.email", "t3code-test@example.com"]);
@@ -144,12 +144,7 @@ describe("orchestration V2 thread fork", () => {
     () =>
       Effect.gen(function* () {
         const rawTranscript = yield* readTranscript();
-        const cwd = yield* Effect.acquireRelease(makeCheckpointWorkspace, (directory) =>
-          Effect.service(FileSystem.FileSystem).pipe(
-            Effect.flatMap((fs) => fs.remove(directory, { recursive: true, force: true })),
-            Effect.orDie,
-          ),
-        );
+        const cwd = yield* makeCheckpointWorkspace;
         const transcript = yield* CodexOrchestratorReplayHarness.decodeTranscript(
           materializeReplayTranscriptWorkspace(rawTranscript, cwd),
         );
@@ -323,12 +318,7 @@ describe("orchestration V2 thread fork", () => {
         const rawTranscript = yield* readTranscript(CLAUDE_TRANSCRIPT_PATH);
         const transcript = yield* ClaudeOrchestratorReplayHarness.decodeTranscript(rawTranscript);
         const forkedNativeSessionId = metadataString(transcript, "forkedNativeSessionId");
-        const cwd = yield* Effect.acquireRelease(makeCheckpointWorkspace, (directory) =>
-          Effect.service(FileSystem.FileSystem).pipe(
-            Effect.flatMap((fs) => fs.remove(directory, { recursive: true, force: true })),
-            Effect.orDie,
-          ),
-        );
+        const cwd = yield* makeCheckpointWorkspace;
 
         const materialized = yield* Effect.gen(function* () {
           const ids = yield* IdAllocator.IdAllocatorV2;
@@ -458,12 +448,7 @@ describe("orchestration V2 thread fork", () => {
   it.effect("forks a Codex native thread at the selected native turn boundary", () =>
     Effect.gen(function* () {
       const rawTranscript = yield* readTranscript(PRIOR_TURN_TRANSCRIPT_PATH);
-      const cwd = yield* Effect.acquireRelease(makeCheckpointWorkspace, (directory) =>
-        Effect.service(FileSystem.FileSystem).pipe(
-          Effect.flatMap((fs) => fs.remove(directory, { recursive: true, force: true })),
-          Effect.orDie,
-        ),
-      );
+      const cwd = yield* makeCheckpointWorkspace;
       const transcript = yield* CodexOrchestratorReplayHarness.decodeTranscript(
         materializeReplayTranscriptWorkspace(rawTranscript, cwd),
       );
@@ -640,12 +625,7 @@ describe("orchestration V2 thread fork", () => {
       const rawTranscript = yield* readTranscript(CLAUDE_PRIOR_TURN_TRANSCRIPT_PATH);
       const transcript = yield* ClaudeOrchestratorReplayHarness.decodeTranscript(rawTranscript);
       const forkedNativeSessionId = metadataString(transcript, "forkedNativeSessionId");
-      const cwd = yield* Effect.acquireRelease(makeCheckpointWorkspace, (directory) =>
-        Effect.service(FileSystem.FileSystem).pipe(
-          Effect.flatMap((fs) => fs.remove(directory, { recursive: true, force: true })),
-          Effect.orDie,
-        ),
-      );
+      const cwd = yield* makeCheckpointWorkspace;
 
       const materialized = yield* Effect.gen(function* () {
         const ids = yield* IdAllocator.IdAllocatorV2;
@@ -792,12 +772,7 @@ describe("orchestration V2 thread fork", () => {
         transcript,
         "sourceAssistantMessageUuids",
       );
-      const cwd = yield* Effect.acquireRelease(makeCheckpointWorkspace, (directory) =>
-        Effect.service(FileSystem.FileSystem).pipe(
-          Effect.flatMap((fs) => fs.remove(directory, { recursive: true, force: true })),
-          Effect.orDie,
-        ),
-      );
+      const cwd = yield* makeCheckpointWorkspace;
 
       const materialized = yield* Effect.gen(function* () {
         const ids = yield* IdAllocator.IdAllocatorV2;
@@ -1001,12 +976,7 @@ describe("orchestration V2 thread fork", () => {
         throw new Error("Claude fork-local rollback transcript is missing expected prompts.");
       }
 
-      const cwd = yield* Effect.acquireRelease(makeCheckpointWorkspace, (directory) =>
-        Effect.service(FileSystem.FileSystem).pipe(
-          Effect.flatMap((fs) => fs.remove(directory, { recursive: true, force: true })),
-          Effect.orDie,
-        ),
-      );
+      const cwd = yield* makeCheckpointWorkspace;
 
       const materialized = yield* Effect.gen(function* () {
         const ids = yield* IdAllocator.IdAllocatorV2;

@@ -14,6 +14,17 @@ const transport = vi.hoisted(() => ({
   refresh: vi.fn(),
   rows: [] as DirectorSessionRow[],
   scope: "all",
+  changed: vi.fn<() => void>(),
+}));
+vi.mock("../../../state/shell", () => ({ environmentSnapshotAtom: (id: string) => id }));
+vi.mock("../../../rpc/atomRegistry", () => ({
+  appAtomRegistry: {
+    get: () => ({ threads: transport.rows }),
+    subscribe: (_id: string, cb: () => void) => {
+      transport.changed.mockImplementation(cb);
+      return () => transport.changed.mockReset();
+    },
+  },
 }));
 vi.mock("../../../connection/runtime", () => ({ connectionAtomRuntime: {} }));
 vi.mock("@t3tools/client-runtime/state/runtime", () => ({
@@ -111,19 +122,19 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("groups every starter in mockup order and opens questions and live watches", () => {
+it("puts decisions before ongoing and stopped work and opens questions and live watches", () => {
   render();
   expect([...container.querySelectorAll("h2")].map((heading) => heading.textContent)).toEqual([
-    "Stopped Mid-Work",
     "Waiting on You",
     "Running",
-    "Finished Today",
+    "Stopped Mid-Work",
+    "Recently Finished",
   ]);
   expect(
     [...container.querySelectorAll(".calm-section-head .calm-count")].map(
       (count) => count.textContent,
     ),
-  ).toEqual(["1", "1", "3", "1"]);
+  ).toEqual(["1", "3", "1", "1"]);
   act(() => buttonNamed(container, "Answer")!.click());
   expect(onOpen).toHaveBeenCalledWith({ environmentId, threadId: "An Answer" }, "sales");
   act(() => buttonNamed(container, "Watch")!.click());
@@ -229,7 +240,7 @@ it("archives only visible finished sessions and preserves partial refusals", asy
     "Archive Requested for 1 Session. 1 Session Could Not Be Archived.",
   );
   expect(container.textContent).toContain("Protected Work");
-  expect(container.querySelectorAll(".calm-row button")).toHaveLength(2);
+  expect(container.querySelectorAll(".calm-row .calm-actions button")).toHaveLength(2);
   expect(transport.refresh).toHaveBeenCalledOnce();
 });
 
@@ -299,4 +310,51 @@ it("does not show another environment's data when there is no connection", () =>
   render(null, null);
   expect(container.querySelectorAll(".calm-row")).toHaveLength(0);
   expect(container.textContent).toContain("Connect an environment");
+});
+
+it("responds to thread updates only in a visible window and catches up on return", () => {
+  vi.useFakeTimers();
+  try {
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+    render();
+    transport.rows = [...transport.rows];
+    transport.changed();
+    vi.advanceTimersByTime(200);
+    expect(transport.refresh).toHaveBeenCalledOnce();
+    hidden.mockReturnValue(true);
+    document.dispatchEvent(new Event("visibilitychange"));
+    transport.rows = [];
+    transport.changed();
+    vi.advanceTimersByTime(11000);
+    expect(transport.refresh).toHaveBeenCalledOnce();
+    hidden.mockReturnValue(false);
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(transport.refresh).toHaveBeenCalledTimes(2);
+    render(null, null);
+    vi.advanceTimersByTime(11000);
+    expect(transport.refresh).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  }
+});
+
+it("opens the running conversation directly without interrupting it", () => {
+  render();
+  act(() => buttonNamed(container, /^Live Work/)!.click());
+  expect(onOpen).toHaveBeenCalledWith({ environmentId, threadId: "Live Work" }, "sales");
+  expect(transport.send).not.toHaveBeenCalled();
+});
+
+it("bounds completed history without concealing decisions or changing archive scope", () => {
+  transport.rows = [
+    ...Array.from({ length: 35 }, (_, i) => session("Report " + i, "finished")),
+    session("Review This", "waiting"),
+  ];
+  render();
+  expect(container.querySelectorAll(".calm-row")).toHaveLength(13);
+  expect(container.textContent).toContain("Review This");
+  expect(buttonNamed(container, "Archive All 35")).toBeDefined();
+  act(() => buttonNamed(container, "Show More Finished Sessions")!.click());
+  expect(container.querySelectorAll(".calm-row")).toHaveLength(25);
 });

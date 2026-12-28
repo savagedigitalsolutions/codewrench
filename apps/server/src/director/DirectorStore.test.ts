@@ -9,12 +9,14 @@ import {
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
+import * as Statement from "effect/unstable/sql/Statement";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as AgentWorkspace from "../agents/AgentWorkspace.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
-import { decide, LEASE_MS } from "./DirectorDecide.ts";
+import { boardHold, decide, LEASE_MS } from "./DirectorDecide.ts";
 import { directorRunKey } from "./DirectorDispatch.ts";
 import { STOP_CHECK_ROUND_3 } from "./DirectorPolicy.fixtures.ts";
 import { stopTextHash } from "./DirectorPolicy.ts";
@@ -56,7 +58,323 @@ const setup = Effect.gen(function* () {
   return yield* DirectorStore.DirectorStore;
 });
 
+const routine = {
+  _tag: "item.create",
+  title: "Check",
+  spec: "Check",
+  laneAgentId: "writer",
+} as const;
+
+const seedQuestions = (count: number) =>
+  Effect.gen(function* () {
+    const store = yield* DirectorStore.DirectorStore;
+    yield* (yield* AgentWorkspace.AgentWorkspace).save({
+      agent: agent("other"),
+      expectedRevision: 0,
+    });
+    for (let i = 0; i < count; i++) {
+      const { itemId } = yield* store.command(
+        { ...routine, laneAgentId: i % 2 ? "other" : "writer" },
+        "owner",
+      );
+      yield* store.escalate({
+        itemId: itemId!,
+        actor: "director",
+        kind: i % 2 ? "allow" : "run_again",
+        question: "Proceed?",
+      });
+    }
+  });
+
 describe("DirectorStore", () => {
+  it.effect("reuses a persisted merge objective across filers without resetting a hold", () =>
+    Effect.gen(function* () {
+      const store = yield* setup;
+      const target = "https://github.com/Org/Repo/pull/42";
+      const merge = { kind: "pr_merged", target } as const;
+      const request = { ...routine, acceptance: [merge] };
+      const { itemId } = yield* store.command(request, "owner");
+      yield* store.escalate({
+        itemId: itemId!,
+        actor: "owner",
+        kind: "allow",
+        question: "Proceed?",
+      });
+      yield* TestClock.adjust("4 days");
+      const again = yield* Effect.gen(function* () {
+        const restarted = yield* DirectorStore.DirectorStore;
+        return yield* restarted.command(
+          {
+            ...routine,
+            title: "Finish this PR",
+            laneAgentId: null,
+            acceptance: [
+              { ...merge, target: "https://github.com/org/repo/pull/42/files?diff=split" },
+            ],
+          },
+          "director",
+        );
+      }).pipe(Effect.provide(DirectorStore.layer));
+      assert.equal(again.itemId, itemId);
+      assert.lengthOf(again.board.items, 1);
+      assert.equal(again.board.items[0]?.questionKind, "allow");
+      assert.lengthOf((yield* store.eventsPage({ kindPrefix: "item.created" })).events, 1);
+
+      const other = yield* store.command(
+        { ...routine, acceptance: [{ ...merge, target: target + "0" }] },
+        "director",
+      );
+      assert.notEqual(other.itemId, itemId);
+      const extra = yield* store.command(
+        { ...routine, acceptance: [merge, { kind: "owner_approval", target: "Owner" }] },
+        "director",
+      );
+      assert.notEqual(extra.itemId, itemId);
+      const conflict = yield* store
+        .command({ _tag: "item.update", itemId: other.itemId!, acceptance: [merge] }, "director")
+        .pipe(Effect.flip);
+      assert.equal(conflict.reason, "invalid_state");
+      yield* store.command({ _tag: "item.answer", itemId: itemId!, decision: "cancel" }, "owner");
+      const blocked = yield* store.command(request, "director").pipe(Effect.flip);
+      assert.equal(blocked.reason, "invalid_state");
+      const retry = yield* store.command({ _tag: "item.retry", itemId: itemId! }, "owner");
+      assert.equal(retry.board.items.find((i) => i.id === itemId)?.state, "queued");
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("does not let a late planner or retry revive a cancelled outcome", () =>
+    Effect.gen(function* () {
+      const store = yield* setup;
+      const initiativeId = (yield* store.command(
+        { _tag: "initiative.create", title: "Outcome" },
+        "owner",
+      )).initiativeId!;
+      const request = { ...routine, initiativeId };
+      const { itemId } = yield* store.command(request, "director");
+      yield* store.command(
+        { _tag: "initiative.update", initiativeId, status: "cancelled" },
+        "owner",
+      );
+      assert.equal(
+        (yield* store.command(request, "director").pipe(Effect.flip)).reason,
+        "invalid_state",
+      );
+      assert.equal(
+        (yield* store.command({ _tag: "item.retry", itemId: itemId! }, "owner").pipe(Effect.flip))
+          .reason,
+        "invalid_state",
+      );
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("rejects a stale planner request after a board pause", () =>
+    Effect.gen(function* () {
+      const store = yield* setup;
+      yield* store.command({ ...routine, laneAgentId: null }, "owner");
+      const state = yield* store.kernelState({ hostMemoryUsedPercent: null });
+      const now = Date.parse(time);
+      const actions = decide(state, { type: "changed" }, now);
+      assert.isTrue(actions.some((a) => a.type === "planner"));
+      yield* store.command({ _tag: "pause" }, "owner");
+      assert.equal(
+        (yield* store.applyActions(state, actions, now).pipe(Effect.flip)).reason,
+        "conflict",
+      );
+      assert.isEmpty((yield* store.eventsPage({ kindPrefix: "planner.requested" })).events);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("keeps parked retries on replay of the same model, job and dependencies", () =>
+    Effect.gen(function* () {
+      const store = yield* setup;
+      const sql = yield* SqlClient.SqlClient;
+      const dep = (yield* store.command(routine, "owner")).itemId!;
+      const pin = { instanceId: ProviderInstanceId.make("claudeAgent"), model: "claude-opus-5-5" };
+      for (const model of [null, pin]) {
+        const itemId = (yield* store.command(
+          { ...routine, model, jobKind: "review", dependsOn: [dep] },
+          "owner",
+        )).itemId!;
+        yield* sql`UPDATE director_items SET attempts=2, handling_reason='final_failure' WHERE id=${itemId}`;
+        for (const patch of [
+          { model },
+          { jobKind: "review" as const },
+          { dependsOn: [dep, dep] },
+        ]) {
+          yield* store.command({ _tag: "item.update", itemId, ...patch }, "director");
+          const item = (yield* store.inspectItem(itemId)).item;
+          assert.equal(item.handlingReason, "final_failure");
+          assert.equal(item.attempts, 2);
+          if (model) assert.equal(item.model?.reason, "Owner chose this model for the item.");
+        }
+        yield* store.command(
+          { _tag: "item.update", itemId, model: model ? null : pin },
+          "director",
+        );
+        assert.equal((yield* store.inspectItem(itemId)).item.attempts, 0);
+      }
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("requires current merge evidence and never withdraws an allow question", () =>
+    Effect.gen(function* () {
+      const store = yield* setup;
+      const sql = yield* SqlClient.SqlClient;
+      const itemId = (yield* store.command(
+        {
+          ...routine,
+          acceptance: [{ kind: "pr_merged", target: "https://github.com/org/repo/pull/12" }],
+        },
+        "owner",
+      )).itemId!;
+      yield* sql`UPDATE director_items SET attempts=1 WHERE id=${itemId}`;
+      const source = { itemId, reason: "Cleared" };
+      const asked = yield* store.escalate({
+        itemId,
+        question: "Continue?",
+        kind: "run_again",
+        actor: "kernel",
+      });
+      assert.isFalse(yield* store.closeFromSource(source));
+      assert.isFalse(
+        yield* store.closeFromSource({ ...source, verifiedRevision: asked.revision - 1 }),
+      );
+      assert.isTrue(yield* store.closeFromSource({ ...source, verifiedRevision: asked.revision }));
+      const other = (yield* store.command(routine, "owner")).itemId!;
+      const gate = yield* store.escalate({
+        itemId: other,
+        question: "Permit?",
+        kind: "allow",
+        actor: "owner",
+      });
+      assert.isFalse(
+        yield* store.closeFromSource({ ...source, itemId: other, verifiedRevision: gate.revision }),
+      );
+      assert.isFalse(yield* store.closeFromSource({ ...source, itemId: other }));
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("does not expose another lane's private objective through duplicate filing", () =>
+    Effect.gen(function* () {
+      const store = yield* setup;
+      const request = {
+        ...routine,
+        acceptance: [{ kind: "pr_merged", target: "https://github.com/org/repo/pull/9" }],
+      } as const;
+      const { itemId } = yield* store.command({ ...request, laneAgentId: null }, "owner");
+      const denied = yield* store
+        .command(request, "director", { agentId: "writer", threadId: "wake" })
+        .pipe(Effect.flip);
+      assert.equal(denied.reason, "invalid_state");
+      assert.notInclude(denied.message, itemId!);
+      assert.lengthOf((yield* store.board).items, 1);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("rejects a stale dispatch after the owner pauses the board", () =>
+    Effect.gen(function* () {
+      const store = yield* setup;
+      const { itemId } = yield* store.command(routine, "owner");
+      const ready = yield* store.kernelState({ hostMemoryUsedPercent: null });
+      const now = Date.parse(time);
+      const actions = decide(ready, { type: "changed" }, now);
+      assert.equal(actions[0]?.type, "dispatch");
+      yield* store.command({ _tag: "pause" }, "owner");
+      assert.equal(
+        (yield* store.applyActions(ready, actions, now).pipe(Effect.flip)).reason,
+        "conflict",
+      );
+      assert.equal((yield* store.inspectItem(itemId!)).item.state, "queued");
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("replays 21528, 21530 and 21531 without creating routine items at fourteen", () =>
+    Effect.gen(function* () {
+      const store = yield* setup;
+      yield* seedQuestions(14);
+      const filer = { agentId: "writer", threadId: "wake" };
+      const before = yield* store.board;
+      for (const [title, laneAgentId, priority] of [
+        ["Review", "writer", "high"],
+        ["Restore CI", "other", "high"],
+        ["Follow up", "writer", "normal"],
+      ] as const) {
+        yield* store
+          .command({ ...routine, title, laneAgentId, priority }, "director", filer)
+          .pipe(Effect.result);
+      }
+      const after = yield* store.board;
+      assert.equal(after.items.length - before.items.length, 0);
+      assert.deepEqual(after.recentEvents, before.recentEvents);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect.each([9, 10, 11, 14])(
+    "checks own, cross and scout intake with %i open questions",
+    (count) =>
+      Effect.gen(function* () {
+        const store = yield* setup;
+        yield* seedQuestions(count);
+        const filer = { agentId: "writer", threadId: "wake" };
+        const filings = [
+          store.command(routine, "director", filer),
+          store.command({ ...routine, laneAgentId: "other" }, "director", filer),
+          store.command(routine, "system"),
+        ];
+        for (const filing of filings) {
+          if (count <= 10) assert.isOk((yield* filing).itemId);
+          else assert.match((yield* filing.pipe(Effect.flip)).detail ?? "", /questions/);
+        }
+        assert.equal((yield* store.board).items.length, count + (count <= 10 ? 3 : 0));
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("serializes intake with escalation and releases at ten without bypassing budget", () =>
+    Effect.gen(function* () {
+      const store = yield* setup;
+      yield* seedQuestions(10);
+      const id = (yield* store.command(routine, "owner")).itemId!;
+      yield* store.command({ _tag: "board.update", dailyBudgetUsd: 1 }, "owner");
+      yield* store.chargeTurn({
+        runId: "wake",
+        agentId: "writer",
+        threadId: "wake",
+        kind: "goal",
+        usd: 1,
+      });
+      const [, filing] = yield* Effect.all(
+        [
+          store.escalate({
+            itemId: id,
+            actor: "director",
+            kind: "run_again",
+            question: "Proceed?",
+          }),
+          store.command(routine, "director").pipe(Effect.result),
+        ],
+        { concurrency: "unbounded" },
+      );
+      const board = yield* store.board;
+      assert.equal(board.items.length, filing._tag === "Success" ? 12 : 11);
+      if (filing._tag === "Success") {
+        const events = board.recentEvents.toReversed();
+        assert.isBelow(
+          events.findIndex((e) => e.itemId === filing.success.itemId),
+          events.findIndex((e) => e.kind === "item.escalated" && e.itemId === id),
+        );
+      } else assert.match(filing.failure.detail ?? "", /questions/);
+      yield* store.command(routine, "system").pipe(Effect.flip);
+      yield* store.command({ ...routine, priority: "urgent" }, "director");
+      yield* store.command(routine, "system", undefined, "probe:site");
+      yield* store.command({ _tag: "item.answer", itemId: id, decision: "retry" }, "owner");
+      yield* store.command(routine, "system");
+      assert.equal(
+        boardHold(yield* store.kernelState({ hostMemoryUsedPercent: null })),
+        "daily_budget",
+      );
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.effect(
     "closes folded Team Inbox questions on a dismissal only when the card was replied to",
     () =>
@@ -709,6 +1027,52 @@ describe("DirectorStore", () => {
   );
 
   it.effect(
+    "observes review report 26366 only after commit without attributing a provider tool or renewing the lease",
+    () => {
+      const observations: unknown[] = [];
+      const logger = Logger.make(({ message }) => {
+        if (Array.isArray(message) && message[0] === "director.review-tool")
+          observations.push(message[1]);
+      });
+      return Effect.gen(function* () {
+        const store = yield* setup;
+        const { itemId } = yield* store.command(routine, "director");
+        const report = store.workerReport({
+          itemId: itemId!,
+          summary: "private summary",
+          needsOwner: null,
+        });
+        yield* report.pipe(Effect.flip);
+        assert.deepEqual(observations, []);
+        const state = store.kernelState({ hostMemoryUsedPercent: 40 });
+        const queued = yield* state;
+        const now = Date.parse(time);
+        yield* store.applyActions(queued, decide(queued, { type: "changed" }, now), now);
+        yield* store.attachRun({ itemId: itemId!, threadId: "thread", runId: "run-control" });
+        const before = (yield* state).items;
+        yield* TestClock.adjust("1 minute");
+        yield* report;
+        assert.deepEqual((yield* state).items, before);
+        const events = (yield* store.eventsPage({ itemId: itemId! })).events;
+        assert.lengthOf(
+          events.filter((event) => event.kind === "item.reported"),
+          1,
+        );
+        assert.deepEqual(observations, [
+          {
+            stage: "item.reported",
+            itemId,
+            boardRunId: "run-control",
+            boardAttempt: 1,
+            attemptId: null,
+            toolUseId: null,
+          },
+        ]);
+      }).pipe(Effect.provide(Layer.merge(layer, Logger.layer([logger]))));
+    },
+  );
+
+  it.effect(
     "keeps a worker's question until Owner answers, and gives the next run his answer",
     () =>
       Effect.gen(function* () {
@@ -846,6 +1210,75 @@ describe("DirectorStore", () => {
         SELECT hold_reason, questions_hold FROM director_items WHERE id = ${itemId!}`;
       assert.deepEqual(cleared[0], { hold_reason: null, questions_hold: 0 });
     }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "persists usage_limit_hold only for usage-limit provider_limit holds and clears it when holds end",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* setup;
+        const { itemId } = yield* store.command(
+          { _tag: "item.create", title: "Usage hold item", spec: "Run it.", laneAgentId: "writer" },
+          "director",
+        );
+        const now = Date.parse(time);
+        const sql = yield* SqlClient.SqlClient;
+        const readRow = () =>
+          sql<{ hold_reason: string | null; usage_limit_hold: number }>`
+          SELECT hold_reason, usage_limit_hold FROM director_items WHERE id = ${itemId!}`;
+
+        // Non-usage provider_limit requeue records usage_limit_hold = 0.
+        const s0 = yield* store.kernelState({ hostMemoryUsedPercent: null });
+        yield* store.applyActions(
+          s0,
+          [
+            {
+              type: "requeue",
+              reason: "provider_limit",
+              itemId: itemId!,
+              nextAttemptAt: "2026-10-30T13:00:00.000Z",
+              error: "Local inference is busy.",
+              providerLimit: true,
+              usageLimit: false,
+            },
+          ],
+          now,
+        );
+        assert.deepEqual((yield* readRow())[0], {
+          hold_reason: "provider_limit",
+          usage_limit_hold: 0,
+        });
+        const s1 = yield* store.kernelState({ hostMemoryUsedPercent: null });
+        assert.isUndefined(s1.items[0]?.usageLimitHold);
+
+        // True usage_limit requeue records usage_limit_hold = 1 and stays out of publicItem.
+        yield* store.applyActions(
+          s1,
+          [
+            {
+              type: "requeue",
+              reason: "provider_limit",
+              itemId: itemId!,
+              nextAttemptAt: "2026-10-30T14:00:00.000Z",
+              error: "Usage limit reached.",
+              providerLimit: true,
+              usageLimit: true,
+            },
+          ],
+          now,
+        );
+        assert.deepEqual((yield* readRow())[0], {
+          hold_reason: "provider_limit",
+          usage_limit_hold: 1,
+        });
+        const s2 = yield* store.kernelState({ hostMemoryUsedPercent: null });
+        assert.isTrue(s2.items[0]?.usageLimitHold);
+        assert.isFalse("usageLimitHold" in ((yield* store.board).items[0] ?? {}));
+
+        // Clearing the hold clears usage_limit_hold back to 0.
+        yield* store.applyActions(s2, [{ type: "hold", itemId: itemId!, reason: null }], now);
+        assert.deepEqual((yield* readRow())[0], { hold_reason: null, usage_limit_hold: 0 });
+      }).pipe(Effect.provide(layer)),
   );
 
   describe("stale stop checks (2026-11-27)", () => {
@@ -1274,7 +1707,7 @@ describe("DirectorStore", () => {
           itemId: itemId!,
           decision: "retry",
           note: "Use US spelling.",
-          rememberRule: "Always use US spelling for Acme Studios copy.",
+          rememberRule: "Always use US spelling for Acme Studio copy.",
         },
         "owner",
       );
@@ -1486,6 +1919,105 @@ const guide: OrgModelGuide = {
 const guidedLayer = layer.pipe(Layer.provideMerge(ModelGuide.layer));
 
 describe("DirectorStore item models", () => {
+  it.effect("counts only recent Director dispatches after the board guide opts in", () =>
+    Effect.gen(function* () {
+      const store = yield* setup;
+      const models = yield* ModelGuide.ModelGuide;
+      yield* models.set(guide);
+      const view = store.kernelState({ hostMemoryUsedPercent: 40 });
+      yield* (yield* AgentWorkspace.AgentWorkspace).save({
+        agent: agent("other"),
+        expectedRevision: 0,
+      });
+      const owner = yield* store.command(
+        { ...routine, title: "Owner request", jobKind: "review", laneAgentId: "other" },
+        "owner",
+      );
+      // Dispatch breaks equal creation times by random item ID. Make the intended
+      // owner and build order explicit before testing the history aggregation.
+      yield* TestClock.adjust(1);
+      const first = yield* store.command(
+        { ...routine, title: "Build first", jobKind: "build" },
+        "director",
+      );
+      yield* TestClock.adjust(1);
+      yield* store.command({ ...routine, title: "Build next", jobKind: "build" }, "director");
+      yield* store.command(
+        { ...routine, title: "Check products", jobKind: "research" },
+        "director",
+      );
+      const now = Date.parse(time) + 2;
+      const ready = yield* view;
+      assert.isUndefined(ready.recentDispatches);
+      const actions = decide(ready, { type: "changed" }, now);
+      assert.sameMembers(
+        actions.filter((a) => a.type === "dispatch").map((a) => a.itemId),
+        [owner.itemId!, first.itemId!],
+      );
+      yield* store.applyActions(ready, actions, now);
+      yield* models.set({ ...guide, boardJobs: { build: guide.jobs.build } });
+      assert.deepEqual((yield* view).recentDispatches, {
+        revenue: 0,
+        engineering: 1,
+        operations: 0,
+        quality: 0,
+        growth: 0,
+      });
+      yield* TestClock.adjust("8 days");
+      assert.equal((yield* view).recentDispatches?.engineering, 0);
+    }).pipe(Effect.provide(guidedLayer)),
+  );
+  it.effect("counts a launch under a sales department's outcome as revenue", () =>
+    Effect.gen(function* () {
+      const store = yield* setup;
+      const sql = yield* SqlClient.SqlClient;
+      yield* (yield* ModelGuide.ModelGuide).set({
+        ...guide,
+        boardJobs: { build: guide.jobs.build },
+      });
+      yield* (yield* AgentWorkspace.AgentWorkspace).saveGoals({
+        agent: {
+          ...agent("org:growth-sales"),
+          goals: [
+            {
+              id: "leads",
+              title: "Leads",
+              outcome: "Clients",
+              schedule: { type: "interval", everyMs: 3_600_000 },
+              autonomy: "propose",
+              status: "active",
+              scheduledTaskId: null,
+              createdAt: time,
+              updatedAt: time,
+            },
+          ],
+        },
+        expectedRevision: 0,
+      });
+      const { initiativeId } = yield* store.command(
+        { _tag: "initiative.create", goalId: "leads", title: "Leads", detail: "x" },
+        "system",
+      );
+      const file = (title: string, extra: object) =>
+        store
+          .command({ ...routine, title, jobKind: "review", ...extra }, "director")
+          .pipe(Effect.map((result) => result.itemId!));
+      const work = yield* file("Compare estimates", { initiativeId });
+      yield* file("Check that work", { initiativeId, dependsOn: [work] });
+      yield* file("Check something else", {});
+      yield* sql`INSERT INTO director_events (kind, actor, item_id, at, summary)
+        SELECT 'item.dispatch', 'kernel', id, ${time}, 'x' FROM director_items`;
+      const state = yield* store.kernelState({ hostMemoryUsedPercent: 40 });
+      assert.deepEqual(state.recentDispatches, {
+        revenue: 1,
+        engineering: 0,
+        operations: 0,
+        quality: 2,
+        growth: 0,
+      });
+      assert.equal(state.initiatives[0]?.ownerAgentId, "org:growth-sales");
+    }).pipe(Effect.provide(guidedLayer)),
+  );
   it.effect(
     "resolves the job kind through the guide, a pin wins, and a run records its model",
     () =>
@@ -1618,7 +2150,7 @@ describe("DirectorStore item models", () => {
   );
 });
 
-describe("DirectorStore in a Claude-only lane", () => {
+describe("DirectorStore in a local-only lane", () => {
   const finance = "org:finance-admin";
   const onChatGpt = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6.2-astra" };
   const reviewOnChatGpt: OrgModelGuide = {
@@ -1653,7 +2185,7 @@ describe("DirectorStore in a Claude-only lane", () => {
         )
         .pipe(Effect.flip);
       assert.equal(refused.reason, "model_not_allowed");
-      assert.include(refused.message, "runs only on on-prem Local (local) or the Claude accounts");
+      assert.include(refused.message, "runs only on the on-premises local account");
       assert.include(refused.message, "codex is not an allowed private account");
 
       const { itemId, board } = yield* store.command(
@@ -1666,26 +2198,16 @@ describe("DirectorStore in a Claude-only lane", () => {
         },
         "director",
       );
-      // The guide gives review to ChatGPT; this lane gets the guide's build pick on Claude.
+      // With no local guide choice the card must defer to its own local seat.
       const created = board.items.find((i) => i.id === itemId);
-      assert.equal(created?.model?.selection.instanceId, "claudeAgent");
-      assert.equal(created?.model?.selection.model, "claude-opus-5-5");
-
-      const update = yield* store
-        .command({ _tag: "item.update", itemId: itemId!, model: onChatGpt }, "owner")
-        .pipe(Effect.flip);
-      assert.equal(update.reason, "model_not_allowed");
-      // A Claude model is still allowed.
-      const claude2 = {
-        instanceId: ProviderInstanceId.make("claude-2"),
-        model: "claude-sonnet-5-5",
-      };
-      const kept = yield* store.command(
-        { _tag: "item.update", itemId: itemId!, model: claude2 },
-        "owner",
-      );
-      assert.deepEqual(kept.board.items.find((i) => i.id === itemId)?.model?.selection, claude2);
-      // On-prem local Qwen4 is also allowed.
+      assert.isNull(created?.model);
+      for (const id of ["codex", "claudeAgent", "claude-2", "antigravity"]) {
+        const model = { instanceId: ProviderInstanceId.make(id), model: "cloud" };
+        const update = yield* store
+          .command({ _tag: "item.update", itemId: itemId!, model }, "owner")
+          .pipe(Effect.flip);
+        assert.equal(update.reason, "model_not_allowed");
+      }
       const localQwen = {
         instanceId: ProviderInstanceId.make("local"),
         model: "qwen4-35b-a3b-think",
@@ -1773,6 +2295,428 @@ describe("DirectorStore inline thread context", () => {
         item?.latestAssistantPreview,
         "Drafted the v2.4 changelog — ready to publish once you approve.",
       );
+    }).pipe(Effect.provide(layer)),
+  );
+});
+
+describe("DirectorStore closed items query and partial index", () => {
+  it.effect(
+    "returns recent done, failed, and cancelled items ordered by updated_at DESC capped at 50 using director_items_closed_updated without temp B-tree sort",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* setup;
+        const sql = yield* SqlClient.SqlClient;
+
+        // Seed 60 closed rows (mixing done, failed, cancelled) and 4 open rows (all open states).
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            const openStates = ["queued", "running", "verifying", "needs_owner"] as const;
+            for (let i = 0; i < openStates.length; i += 1) {
+              const ts = `2026-10-30T08:00:0${i}.000Z`;
+              yield* sql`
+                INSERT INTO director_items (
+                  id, title, spec, state, priority, origin, created_at, updated_at
+                ) VALUES (
+                  ${`open-${i}`}, ${`Open ${i}`}, 'Spec', ${openStates[i]}, 'normal', 'director',
+                  ${ts}, ${ts}
+                )
+              `;
+            }
+
+            const closedStates = ["done", "failed", "cancelled"] as const;
+            for (let i = 0; i < 60; i += 1) {
+              const state = closedStates[i % closedStates.length]!;
+              const minute = String(Math.floor(i / 60)).padStart(2, "0");
+              const second = String(i % 60).padStart(2, "0");
+              const ts = `2026-10-30T08:${minute}:${second}.000Z`;
+              yield* sql`
+                INSERT INTO director_items (
+                  id, title, spec, state, priority, origin, created_at, updated_at
+                ) VALUES (
+                  ${`closed-${String(i).padStart(2, "0")}`}, ${`Closed ${i}`}, 'Spec', ${state},
+                  'normal', 'director', ${ts}, ${ts}
+                )
+              `;
+            }
+          }),
+        );
+
+        const queries: Array<readonly [string, ReadonlyArray<unknown>]> = [];
+        const record: Statement.Transformer = (statement) =>
+          Effect.sync(() => {
+            queries.push(statement.compile());
+            return statement;
+          });
+
+        const board = yield* store.board.pipe(
+          Effect.provideService(Statement.CurrentTransformer, record),
+        );
+
+        const openIds = board.items
+          .filter((item) => ["queued", "running", "verifying", "needs_owner"].includes(item.state))
+          .map((item) => item.id);
+        assert.deepEqual(openIds, ["open-0", "open-1", "open-2", "open-3"]);
+
+        const finished = board.items.filter((item) =>
+          ["done", "failed", "cancelled"].includes(item.state),
+        );
+        // Capped at RECENT_FINISHED_ITEMS (50), newest updated_at DESC first.
+        assert.equal(finished.length, 50);
+        const expectedFinishedIds = Array.from(
+          { length: 50 },
+          (_, offset) => `closed-${String(59 - offset).padStart(2, "0")}`,
+        );
+        assert.deepEqual(
+          finished.map((item) => item.id),
+          expectedFinishedIds,
+        );
+        // Confirms all three closed states (done, failed, cancelled) are represented.
+        assert.deepEqual([...new Set(finished.map((item) => item.state))].toSorted(), [
+          "cancelled",
+          "done",
+          "failed",
+        ]);
+
+        const finishedQuery = queries.find(
+          ([query]) =>
+            query.includes("FROM director_items") &&
+            query.includes("ORDER BY updated_at DESC LIMIT"),
+        );
+        assert.isDefined(finishedQuery);
+        assert.isFalse(finishedQuery![0].includes("NOT IN"));
+
+        const assertIndexedPlan = Effect.gen(function* () {
+          const plan = yield* sql.unsafe<{ readonly detail: string }>(
+            `EXPLAIN QUERY PLAN ${finishedQuery![0]}`,
+            finishedQuery![1],
+          );
+          const details = plan.map((row) => row.detail).join("\n");
+          assert.isTrue(
+            details.includes("USING INDEX director_items_closed_updated"),
+            `Expected board finished query to use director_items_closed_updated, got: ${details}`,
+          );
+          assert.isFalse(
+            details.includes("USE TEMP B-TREE FOR ORDER BY"),
+            `Expected board finished query to avoid temp B-tree sort, got: ${details}`,
+          );
+          assert.isFalse(
+            /\bSCAN director_items\b(?! USING INDEX director_items_closed_updated)/.test(details),
+            `Expected board finished query to avoid full-table scan, got: ${details}`,
+          );
+        });
+
+        // Verify both without sqlite_stat1 (production default) and after ANALYZE.
+        yield* assertIndexedPlan;
+        yield* sql`ANALYZE`;
+        yield* assertIndexedPlan;
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "resolves closed dependencies (done, failed, cancelled) in kernelState without NOT IN or table scan",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* setup;
+        const sql = yield* SqlClient.SqlClient;
+
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            const deps = [
+              ["dep-done", "done"],
+              ["dep-failed", "failed"],
+              ["dep-cancelled", "cancelled"],
+              ["dep-open", "queued"],
+            ] as const;
+            for (const [id, state] of deps) {
+              yield* sql`
+                INSERT INTO director_items (
+                  id, title, spec, state, priority, origin, created_at, updated_at
+                ) VALUES (
+                  ${id}, ${id}, 'Spec', ${state}, 'normal', 'director', ${time}, ${time}
+                )
+              `;
+            }
+            yield* sql`
+              INSERT INTO director_items (
+                id, title, spec, state, priority, origin, depends_on_json, created_at, updated_at
+              ) VALUES (
+                'blocked-item', 'Blocked', 'Spec', 'queued', 'normal', 'director',
+                '["dep-done","dep-failed","dep-cancelled","dep-open"]',
+                ${time}, ${time}
+              )
+            `;
+          }),
+        );
+
+        const queries: Array<readonly [string, ReadonlyArray<unknown>]> = [];
+        const record: Statement.Transformer = (statement) =>
+          Effect.sync(() => {
+            queries.push(statement.compile());
+            return statement;
+          });
+
+        const state = yield* store
+          .kernelState({ hostMemoryUsedPercent: 40 })
+          .pipe(Effect.provideService(Statement.CurrentTransformer, record));
+
+        assert.equal(state.finished.get("dep-done" as DirectorItemId), "done");
+        assert.equal(state.finished.get("dep-failed" as DirectorItemId), "failed");
+        assert.equal(state.finished.get("dep-cancelled" as DirectorItemId), "cancelled");
+        assert.isFalse(state.finished.has("dep-open" as DirectorItemId));
+
+        const depQuery = queries.find(
+          ([query]) =>
+            query.includes("SELECT id, state FROM director_items") && query.includes("WHERE id IN"),
+        );
+        assert.isDefined(depQuery);
+        assert.isFalse(depQuery![0].includes("NOT IN"));
+
+        const plan = yield* sql.unsafe<{ readonly detail: string }>(
+          `EXPLAIN QUERY PLAN ${depQuery![0]}`,
+          depQuery![1],
+        );
+        const details = plan.map((row) => row.detail).join("\n");
+        assert.isTrue(
+          details.includes("SEARCH director_items USING INDEX"),
+          `Expected dependency query to use indexed lookup, got: ${details}`,
+        );
+        assert.isFalse(
+          /\bSCAN director_items\b/.test(details),
+          `Expected dependency query to avoid table scan, got: ${details}`,
+        );
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("defaults expectedMinutes by jobKind when omitted and preserves explicit values", () =>
+    Effect.gen(function* () {
+      const store = yield* DirectorStore.DirectorStore;
+      const { itemId: buildId } = yield* store.command(
+        {
+          _tag: "item.create",
+          title: "Build feature",
+          spec: "Build it.",
+          jobKind: "build",
+        },
+        "owner",
+      );
+      const { itemId: reviewId } = yield* store.command(
+        {
+          _tag: "item.create",
+          title: "Review PR",
+          spec: "Review it.",
+          jobKind: "review",
+        },
+        "owner",
+      );
+      const { itemId: researchId } = yield* store.command(
+        {
+          _tag: "item.create",
+          title: "Research topic",
+          spec: "Research it.",
+          jobKind: "research",
+        },
+        "owner",
+      );
+      const { itemId: defaultId } = yield* store.command(
+        {
+          _tag: "item.create",
+          title: "Default item",
+          spec: "Do it.",
+        },
+        "owner",
+      );
+      const { itemId: explicitId } = yield* store.command(
+        {
+          _tag: "item.create",
+          title: "Quick build",
+          spec: "Short build.",
+          jobKind: "build",
+          expectedMinutes: 15,
+        },
+        "owner",
+      );
+
+      const snapshot = yield* store.board;
+      const minutesOf = (id: DirectorItemId) =>
+        snapshot.items.find((entry) => entry.id === id)?.expectedMinutes;
+      assert.equal(minutesOf(buildId!), 45);
+      assert.equal(minutesOf(reviewId!), 45);
+      assert.equal(minutesOf(researchId!), 35);
+      assert.equal(minutesOf(defaultId!), 30);
+      assert.equal(minutesOf(explicitId!), 15);
+    }).pipe(Effect.provide(layer)),
+  );
+});
+
+it.effect(
+  "routes stale reviewer and merge asks once without granting approval or hiding owner gates",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* setup;
+      const models = yield* ModelGuide.ModelGuide;
+      yield* models.set(guide);
+      const file = (question: string, jobKind: "build" | "review", spec = "Check the branch.") =>
+        Effect.gen(function* () {
+          const result = yield* store.command(
+            {
+              _tag: "item.create",
+              title: "Review the change",
+              laneAgentId: "writer",
+              spec,
+              jobKind,
+            },
+            "director",
+          );
+          return yield* store.escalate({
+            itemId: result.itemId!,
+            question,
+            kind: "run_again",
+            actor: "director",
+          });
+        });
+      const review =
+        "May Director assign local Qwen4 to a one-time independent code review of Workbench #12 at abc1234?";
+      const merge =
+        "Approve squash-merging savagedigitalsolutions/codewrench#12 into main after passing review and green CI?";
+      const stale = yield* file(review, "review");
+      assert.equal(stale.state, "needs_owner");
+      yield* store.command({ _tag: "board.update", directorAgentId: "writer" }, "owner");
+      assert.deepEqual(yield* store.clearStaleStops, []);
+      yield* models.set({
+        ...guide,
+        accounts: { ...guide.accounts, local: { name: "Local" } },
+        jobs: {
+          ...guide.jobs,
+          review: { instanceId: "local", model: "qwen4-35b-a3b-think", why: "Review." },
+        },
+      });
+      assert.deepEqual(yield* store.clearStaleStops, [stale.id]);
+      assert.deepEqual(yield* store.clearStaleStops, []);
+      const routed = yield* file(merge, "build");
+      assert.equal(routed.handlingReason, "director_triage");
+      assert.equal(routed.state, "queued");
+      assert.equal(routed.question, merge);
+      const repeat = yield* store.escalate({
+        itemId: routed.id,
+        question: merge,
+        kind: "run_again",
+        actor: "director",
+      });
+      assert.equal(repeat.state, "needs_owner");
+      assert.equal((yield* file(review, "review", "Rotate the API key.")).state, "needs_owner");
+      assert.equal(
+        (yield* file("Approve a change to the client send gate?", "build")).state,
+        "needs_owner",
+      );
+      assert.deepEqual(yield* store.clearStaleStops, []);
+    }).pipe(Effect.provide(guidedLayer)),
+);
+
+describe("draft messages asked for on a call", () => {
+  const request = {
+    kind: "email",
+    who: "Jessica",
+    what: "her timeline",
+  } as const;
+  const drafted = Effect.gen(function* () {
+    const store = yield* setup;
+    const id = yield* store.createDraft(request, "writer");
+    const read = store.board.pipe(Effect.map((b) => b.items.find((entry) => entry.id === id)!));
+    return { store, id, read };
+  });
+
+  it.effect("are held from the start, and one approval queues them once", () =>
+    Effect.gen(function* () {
+      const { store, id, read } = yield* drafted;
+      const waiting = yield* read;
+      assert.equal(waiting.state, "needs_owner");
+      assert.equal(waiting.questionKind, "allow");
+      const approve = { _tag: "item.answer", itemId: id, decision: "approve" } as const;
+      yield* store.command(approve, "owner");
+      const approved = yield* read;
+      assert.equal(approved.state, "queued");
+      assert.equal(
+        (yield* store.command(approve, "owner").pipe(Effect.flip)).reason,
+        "invalid_state",
+      );
+      assert.lengthOf((yield* store.board).items, 1);
+      const accepted = (yield* store.eventsPage({ itemId: id })).events.filter(
+        (event) => event.kind === "item.accepted",
+      );
+      assert.lengthOf(accepted, 1);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("are approved by nobody but the owner on screen", () =>
+    Effect.gen(function* () {
+      const { store, id, read } = yield* drafted;
+      const waiting = yield* read;
+      const approve = { _tag: "item.answer", itemId: id, decision: "approve" } as const;
+      for (const actor of ["voice", "director", "kernel"] as const) {
+        assert.equal(
+          (yield* store.command(approve, actor).pipe(Effect.flip)).reason,
+          "invalid_state",
+        );
+        assert.deepEqual(yield* read, waiting);
+      }
+      yield* store.command(approve, "owner");
+      assert.equal((yield* read).state, "queued");
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("take no spoken words for the writer later on, and still a spoken no", () =>
+    Effect.gen(function* () {
+      const { store, id, read } = yield* drafted;
+      const answer = { _tag: "item.answer", itemId: id } as const;
+      yield* store.command({ ...answer, decision: "approve" }, "owner");
+      yield* store.escalate({ itemId: id, question: "Again?", kind: "run_again", actor: "kernel" });
+      const waiting = yield* read;
+      for (const decision of ["retry", "approve"] as const) {
+        yield* store
+          .command({ ...answer, decision, note: "Mention parking." }, "voice")
+          .pipe(Effect.flip);
+        assert.deepEqual(yield* read, waiting);
+      }
+      yield* store.command({ ...answer, decision: "cancel", note: "Declined by voice." }, "voice");
+      assert.equal((yield* read).state, "cancelled");
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("cannot be started or reworded any other way", () =>
+    Effect.gen(function* () {
+      const { store, id, read } = yield* drafted;
+      yield* (yield* AgentWorkspace.AgentWorkspace).save({
+        agent: agent("other"),
+        expectedRevision: 0,
+      });
+      const before = yield* read;
+      for (const command of [
+        { _tag: "item.retry", itemId: id },
+        { _tag: "item.update", itemId: id, spec: "Send it now." },
+        { _tag: "item.update", itemId: id, title: "Send it" },
+        { _tag: "item.reassign", itemId: id, laneAgentId: "other", handoffNote: "Send it." },
+      ] as const) {
+        yield* store.command(command, "owner").pipe(Effect.flip);
+        assert.deepEqual(yield* read, before);
+      }
+      yield* store.command({ _tag: "item.reassign", itemId: id, laneAgentId: "other" }, "owner");
+      const moved = yield* read;
+      assert.equal(moved.laneAgentId, "other");
+      assert.equal(moved.state, "needs_owner");
+      assert.equal(moved.questionKind, "allow");
+
+      yield* store.command({ _tag: "item.cancel", itemId: id }, "owner");
+      yield* store.command({ _tag: "item.retry", itemId: id }, "owner").pipe(Effect.flip);
+      assert.equal((yield* read).state, "cancelled");
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("keep what was said out of the board's history", () =>
+    Effect.gen(function* () {
+      const { store, id } = yield* drafted;
+      const { events } = yield* store.eventsPage({ itemId: id });
+      assert.isNotEmpty(events);
+      for (const event of events) assert.notInclude(event.summary, "her timeline");
     }).pipe(Effect.provide(layer)),
   );
 });

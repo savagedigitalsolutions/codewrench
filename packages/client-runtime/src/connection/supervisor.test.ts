@@ -860,6 +860,38 @@ describe("EnvironmentSupervisor", () => {
     }).pipe(Effect.provide(TestClock.layer())),
   );
 
+  it.effect(
+    "restarts the retry ladder when a short mobile resume interrupts connection setup",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({
+          prepare: (attempt) =>
+            attempt === 2 ? Effect.never : Effect.succeed(PREPARED_CONNECTION),
+        });
+        const supervisor = yield* EnvironmentSupervisor.make(TARGET_ENTRY, {
+          initiallyDesired: true,
+        }).pipe(Effect.provide(harness.dependencies));
+
+        yield* awaitState(supervisor.state, (state) => state.phase === "connected");
+        yield* harness.closeLatestSession();
+        yield* awaitState(
+          supervisor.state,
+          (state) => state.phase === "backoff" && state.attempt === 1,
+        );
+        yield* TestClock.adjust("3 seconds");
+        yield* awaitState(
+          supervisor.state,
+          (state) => state.phase === "connecting" && state.attempt === 2,
+        );
+
+        yield* harness.wake("application-active-probe");
+        yield* awaitState(
+          supervisor.state,
+          (state) => state.phase === "connected" && state.generation === 2 && state.attempt === 1,
+        );
+      }).pipe(Effect.provide(TestClock.layer())),
+  );
+
   it.effect("restarts the retry ladder when a long resume interrupts connection setup", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness({
@@ -1086,7 +1118,7 @@ describe("EnvironmentSupervisor", () => {
         Effect.forkChild,
       );
       yield* harness.wake("application-active-probe");
-      yield* TestClock.adjust("8 seconds");
+      yield* TestClock.adjust("4 seconds");
       yield* awaitState(supervisor.state, (state) => state.generation === 2);
       expect(later.pollUnsafe()).toBeUndefined();
     }).pipe(Effect.provide(TestClock.layer())),
@@ -1103,7 +1135,7 @@ describe("EnvironmentSupervisor", () => {
 
       yield* awaitState(supervisor.state, (state) => state.phase === "connected");
       yield* harness.wake("application-active-probe");
-      yield* TestClock.adjust("8 seconds");
+      yield* TestClock.adjust("4 seconds");
       // The timed-out wake probe reconnects immediately without a backoff
       // sleep: no further clock advance is needed.
       yield* awaitState(

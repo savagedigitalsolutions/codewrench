@@ -218,7 +218,7 @@ it.effect("preserves initialized capabilities when optional usage times out", ()
       decodeClaudeSettings({ binaryPath: "claude" }),
     ).pipe(Effect.forkChild);
     yield* Deferred.await(usageStarted);
-    yield* TestClock.adjust("4 seconds");
+    yield* TestClock.adjust("15 seconds");
     const capabilities = yield* Fiber.join(probe);
     assert.equal(capabilities?.email, "dev@example.com");
     assert.equal(capabilities?.subscriptionType, "pro");
@@ -228,5 +228,41 @@ it.effect("preserves initialized capabilities when optional usage times out", ()
     ]);
     assert.equal(capabilities?.usage, undefined);
     assert.equal(abortSignal?.aborted, true);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("keeps a usage reading that takes six seconds", () =>
+  Effect.gen(function* () {
+    const usageStarted = yield* Deferred.make<void>();
+    const usage = {
+      rate_limits_available: true,
+      rate_limits: { seven_day: { utilization: 40, resets_at: "2026-12-25T05:00:00Z" } },
+    };
+    let finishUsage: (value: unknown) => void = () => {};
+    const query = vi.spyOn(ClaudeSdk, "query").mockImplementation(
+      () =>
+        ({
+          initializationResult: async () => ({
+            account: { email: "dev@example.com", subscriptionType: "max", tokenSource: "oauth" },
+            commands: [],
+          }),
+          usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: () => {
+            const reading = new Promise((resolve) => {
+              finishUsage = resolve;
+            });
+            Deferred.doneUnsafe(usageStarted, Effect.void);
+            return reading;
+          },
+        }) as unknown as ReturnType<typeof ClaudeSdk.query>,
+    );
+    yield* Effect.addFinalizer(() => Effect.sync(() => query.mockRestore()));
+    const probe = yield* probeClaudeCapabilities(
+      decodeClaudeSettings({ binaryPath: "claude" }),
+    ).pipe(Effect.forkChild);
+    yield* Deferred.await(usageStarted);
+    yield* TestClock.adjust("6 seconds");
+    finishUsage(usage);
+    const capabilities = yield* Fiber.join(probe);
+    assert.deepEqual(capabilities?.usage, usage);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

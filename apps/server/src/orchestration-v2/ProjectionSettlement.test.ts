@@ -490,6 +490,126 @@ it.effect.each([
       );
       assert.isFalse(shell.threads.some((thread) => thread.id === authRefreshOnly));
       assert.isFalse(shell.threads.some((thread) => thread.id === reviewedFailure));
+      assert.deepEqual(shell.settledCountsByProject, {
+        [ProjectId.make("project:settlement")]: { total: 3, automation: 0 },
+      });
+    }).pipe(Effect.provide(testLayer)),
+);
+
+it.effect.each([
+  ["sql", SqlLayer],
+  ["memory", ProjectionStore.layerMemory],
+] as const)(
+  "%s: reports per-project omitted settled counts and automation breakdown for unsettledOnly reads",
+  ([, testLayer]) =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const projectA = ProjectId.make("project:counts:a");
+      const projectB = ProjectId.make("project:counts:b");
+
+      const emptyUnsettled = yield* store.getShellSnapshot({
+        location: "active",
+        unsettledOnly: true,
+      });
+      assert.deepEqual(emptyUnsettled.settledCountsByProject, {});
+
+      yield* createThread("open-a", { projectId: projectA });
+      yield* createThread("settled-human-a", {
+        projectId: projectA,
+        settledOverride: "settled",
+        settledAt: old,
+      });
+      yield* createThread("settled-scheduled-a", {
+        projectId: projectA,
+        origin: "scheduled",
+        settledAt: old,
+      });
+      yield* createThread("settled-mcp-b", {
+        projectId: projectB,
+        createdBy: "agent",
+        creationSource: "mcp",
+        settledAt: old,
+      });
+      yield* createThread("settled-reopened-a", {
+        projectId: projectA,
+        settledAt: old,
+        settledOverride: "active",
+      });
+      yield* createThread("settled-archived-a", {
+        projectId: projectA,
+        settledAt: old,
+        archivedAt: old,
+      });
+      const parentId = yield* createThread("parent-a", { projectId: projectA });
+      yield* createThread("settled-subagent-a", {
+        projectId: projectA,
+        settledAt: old,
+        lineage: {
+          parentThreadId: parentId,
+          relationshipToParent: "subagent",
+          rootThreadId: parentId,
+        },
+      });
+      yield* store.apply({
+        id: EventId.make("event:director-worker:settled"),
+        type: "thread.created",
+        threadId: ThreadId.make("director-worker:settled"),
+        occurredAt: old,
+        payload: {
+          createdBy: "agent",
+          creationSource: "server",
+          id: ThreadId.make("director-worker:settled"),
+          projectId: projectA,
+          title: "Director worker",
+          providerInstanceId,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: "feature",
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage: {
+            parentThreadId: null,
+            relationshipToParent: null,
+            rootThreadId: ThreadId.make("director-worker:settled"),
+          },
+          forkedFrom: null,
+          createdAt: old,
+          updatedAt: old,
+          archivedAt: null,
+          settledOverride: "settled",
+          settledAt: old,
+          lastVisitedAt: null,
+          deletedAt: null,
+        },
+      });
+
+      const activeUnsettled = yield* store.getShellSnapshot({
+        location: "active",
+        unsettledOnly: true,
+      });
+      assert.deepEqual(activeUnsettled.settledCountsByProject, {
+        [projectA]: { total: 2, automation: 1 },
+        [projectB]: { total: 1, automation: 1 },
+      });
+
+      const scopedProjectB = yield* store.getShellSnapshot({
+        location: "active",
+        projectId: projectB,
+        unsettledOnly: true,
+      });
+      assert.deepEqual(scopedProjectB.settledCountsByProject, {
+        [projectB]: { total: 1, automation: 1 },
+      });
+
+      const fullActive = yield* store.getShellSnapshot({ location: "active" });
+      assert.isUndefined(fullActive.settledCountsByProject);
+
+      const archiveUnsettled = yield* store.getShellSnapshot({
+        location: "archive",
+        unsettledOnly: true,
+      });
+      assert.isUndefined(archiveUnsettled.settledCountsByProject);
     }).pipe(Effect.provide(testLayer)),
 );
 

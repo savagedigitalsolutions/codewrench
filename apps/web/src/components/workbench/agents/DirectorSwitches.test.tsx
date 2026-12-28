@@ -15,7 +15,6 @@ vi.mock("./useDirector2", () => ({
       sharedBrowser: false,
       hostControlMac: false,
       hostControlWindows: false,
-      voiceDirectorCall: false,
       scoutThreads: false,
       scoutLeads: false,
       scoutHealth: false,
@@ -59,6 +58,8 @@ it("names every switch with what it costs, and saves a change on the whole group
     ),
   );
   expect(container.querySelectorAll("[role=switch]")).toHaveLength(15);
+  // Calls with the Director just work, so nothing about them is here to set.
+  expect(container.textContent).not.toMatch(/voice|call the director|hands-free|ring/i);
   expect(container.textContent).toContain("it asks you each time, and Esc stops it");
   expect(switchFor("New Director").getAttribute("aria-checked")).toBe("true");
   expect(switchFor("Move Owners Off Full Accounts").getAttribute("aria-checked")).toBe("true");
@@ -66,11 +67,6 @@ it("names every switch with what it costs, and saves a change on the whole group
 
   await act(async () => switchFor("Act on Session Findings").click());
   expect(save).toHaveBeenCalledWith(expect.anything(), { sessionSweep: { mode: "act" } });
-  await act(async () => switchFor("Call the Director").click());
-  expect(save).toHaveBeenCalledWith(
-    expect.objectContaining({ enabled: true, voiceDirectorCall: false }),
-    { voiceDirectorCall: true },
-  );
 });
 
 it("asks before letting agents control your Mac, and does nothing if you say no", async () => {

@@ -260,6 +260,11 @@ export interface GenerationServiceOptions {
     request: GenerationRequest,
     service: CampaignGeneratorService,
   ) => { readonly usd: number | null; readonly note: string };
+  /**
+   * When false, `startJob`/`approveJob` skip forking a background `runQueued` fiber so tests that
+   * drive execution explicitly via `tick` cannot race against an untracked background pass.
+   */
+  readonly dispatchQueuedOnEnqueue?: boolean;
 }
 
 const make = (serviceOptions: GenerationServiceOptions) =>
@@ -747,6 +752,9 @@ const make = (serviceOptions: GenerationServiceOptions) =>
       Effect.all([queuedPass, localQueuedPass], { concurrency: 2, discard: true }),
     );
 
+    const dispatchQueued: Effect.Effect<void> =
+      serviceOptions.dispatchQueuedOnEnqueue === false ? Effect.void : Effect.forkDetach(runQueued);
+
     /**
      * Swaps `firstFrameJobId` for the path of that job's picture. Only a finished image job of the
      * same client counts, and its file must sit in the same project folder the new job saves into.
@@ -902,11 +910,7 @@ const make = (serviceOptions: GenerationServiceOptions) =>
             });
           }),
         )
-        .pipe(
-          Effect.tap((job) =>
-            job.status === "queued" ? Effect.forkDetach(runQueued) : Effect.void,
-          ),
-        );
+        .pipe(Effect.tap((job) => (job.status === "queued" ? dispatchQueued : Effect.void)));
 
     const effectiveModeOf = (client: CampaignClient, campaign: Campaign | undefined) =>
       campaign === undefined ? client.approvalMode : effectiveMode(client, campaign);
@@ -925,7 +929,7 @@ const make = (serviceOptions: GenerationServiceOptions) =>
             return (yield* jobs.get(jobId)).job;
           }),
         )
-        .pipe(Effect.tap(() => Effect.forkDetach(runQueued)));
+        .pipe(Effect.tap(() => dispatchQueued));
 
     const reconcileJob: GenerationService["Service"]["reconcileJob"] = (input) =>
       spendLock.withPermit(

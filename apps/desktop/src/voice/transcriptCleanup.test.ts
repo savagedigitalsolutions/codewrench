@@ -49,3 +49,13 @@ it("treats an echoed prompt or a silence hallucination as no speech", () => {
     "Thank you for the review, I will merge it.",
   );
 });
+
+it("keeps dictated code, bracketed content and digits when filtering sound labels", () => {
+  expect(cleanTranscript("Use items[0] and call start(audio) [music] now.")).toBe(
+    "Use items[0] and call start(audio) now.",
+  );
+  expect(cleanTranscript("Keep [the first draft] (background color) and *typing speed*.")).toBe(
+    "Keep [the first draft] (background color) and *typing speed*.",
+  );
+  expect(cleanTranscript("You 2.")).toBe("You 2.");
+});

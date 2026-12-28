@@ -58,6 +58,8 @@ type VoiceSettings = Pick<
   | "voiceAutoStop"
   | "voiceSendDelay"
   | "voiceSounds"
+  | "localDirectorEnabled"
+  | "localDirectorShortcut"
 >;
 
 /** Whether any voice setting differs from its default, for "restore defaults". */
@@ -70,6 +72,10 @@ export function voiceSettingsChanged(settings: VoiceSettings, defaults: VoiceSet
     settings.voiceAutoStop !== defaults.voiceAutoStop ||
     settings.voiceSendDelay !== defaults.voiceSendDelay ||
     settings.voiceSounds !== defaults.voiceSounds ||
-    shortcutKeys.some((key) => settings.voiceKeyShortcut[key] !== defaults.voiceKeyShortcut[key])
+    settings.localDirectorEnabled !== defaults.localDirectorEnabled ||
+    shortcutKeys.some((key) => settings.voiceKeyShortcut[key] !== defaults.voiceKeyShortcut[key]) ||
+    shortcutKeys.some(
+      (key) => settings.localDirectorShortcut[key] !== defaults.localDirectorShortcut[key],
+    )
   );
 }

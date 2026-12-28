@@ -510,8 +510,7 @@ function scheduledTaskFromUpsert(input: ScheduledTaskUpsertInput): ScheduledTask
   };
 }
 
-// The goal tools only need these services to exist; no test here calls them. Kept
-// private to the toolkit layer: the orchestrator treats a present AgentWorkspace as live.
+// The schedule tools run as a generic thread with no agent ownership.
 const agentGoalStubsLayer = Layer.mergeAll(
   McpSessionRegistryTestkit.layer,
   Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
@@ -521,12 +520,16 @@ const agentGoalStubsLayer = Layer.mergeAll(
   Layer.mock(AgentReplies.AgentReplies)({}),
   Layer.mock(AgentSecrets.AgentSecrets)({}),
   Layer.mock(AgentApprovals.AgentApprovals)({}),
-  Layer.mock(AgentWorkspace.AgentWorkspace)({}),
+  Layer.mock(AgentWorkspace.AgentWorkspace)({
+    list: Effect.succeed([]),
+    threadAgent: () => Effect.succeed(null),
+  }),
 );
 
 const unusedScheduledTaskStubLayer = Layer.succeed(
   ScheduledTaskService.ScheduledTaskService,
   ScheduledTaskService.ScheduledTaskService.of({
+    privateResponsibilities: Effect.succeed(new Set<ScheduledTaskId>()),
     adoptResponsibility: () =>
       Effect.die("ScheduledTaskService.adoptResponsibility is unused in this test"),
     list: () => Effect.succeed({ tasks: [] }),
@@ -687,6 +690,7 @@ describe("orchestrator MCP toolkit", () => {
           const scheduledTaskStubLayer = Layer.succeed(
             ScheduledTaskService.ScheduledTaskService,
             ScheduledTaskService.ScheduledTaskService.of({
+              privateResponsibilities: Effect.succeed(new Set<ScheduledTaskId>()),
               adoptResponsibility: () =>
                 Effect.die("ScheduledTaskService.adoptResponsibility is unused in this test"),
               list: () => Ref.get(scheduledStore).pipe(Effect.map((tasks) => ({ tasks }))),
@@ -710,11 +714,10 @@ describe("orchestrator MCP toolkit", () => {
             }),
           );
           const testLayer = Layer.merge(
-            McpHttpServer.OrchestratorToolkitRegistrationLive.pipe(
-              Layer.provide(agentGoalStubsLayer),
-            ),
+            McpHttpServer.OrchestratorToolkitRegistrationLive,
             McpHttpServer.ThreadToolkitRegistrationLive,
           ).pipe(
+            Layer.provide(agentGoalStubsLayer),
             Layer.provideMerge(McpServer.McpServer.layer),
             Layer.provideMerge(orchestrationLayer),
             Layer.provide(registryLayer),

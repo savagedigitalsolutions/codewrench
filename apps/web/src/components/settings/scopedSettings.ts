@@ -1,6 +1,7 @@
 import {
   ClientSettingsSchema,
   type ClientSettingsPatch,
+  DEFAULT_CLIENT_SETTINGS,
   type EnvironmentId,
   isNullableProjectSettingsOverride,
   PROJECT_SCOPED_SERVER_SETTING_KEYS,
@@ -8,6 +9,7 @@ import {
   type ProjectScopedServerSettingKey,
   type ProjectSettingsOverrides,
   ServerSettings,
+  type SidebarProjectGroupingMode,
   type T3ProjectFile,
   type ServerSettingsPatch,
 } from "@t3tools/contracts";
@@ -21,6 +23,7 @@ import {
 } from "@t3tools/shared/projectSettings";
 import * as Equal from "effect/Equal";
 
+import { resolveSidebarProjectGroupingMode } from "../../hooks/useSettings";
 import type { ResolvedSettingsScope } from "./settingsScope";
 
 export type ScopedSettingsPatch = ServerSettingsPatch & ClientSettingsPatch;
@@ -36,6 +39,7 @@ interface ScopedSettingsEnvironment {
         readonly projectSettingsOverrides?: boolean | undefined;
         readonly sidebarTextSize?: boolean | undefined;
         readonly sidebarThreadOrder?: boolean | undefined;
+        readonly sidebarProjectGroupingMode?: boolean | undefined;
         readonly agentBrief?: boolean | undefined;
       };
     };
@@ -184,6 +188,51 @@ export function scopedSidebarTextSizeSupport(
   environments: readonly ScopedSettingsEnvironment[],
 ) {
   return scopedSharedKeySupport("sidebarTextSize", target, targets, environments);
+}
+
+export function scopedSidebarProjectGroupingModeSupport(
+  target: Pick<ScopedSettingsTarget, "environmentId"> | null,
+  targets: readonly Pick<ScopedSettingsTarget, "environmentId" | "label" | "settings">[],
+  environments: readonly ScopedSettingsEnvironment[],
+  localFallbackMode: SidebarProjectGroupingMode = DEFAULT_CLIENT_SETTINGS.sidebarProjectGroupingMode,
+) {
+  const base = scopedSharedKeySupport(
+    "sharedSidebarProjectGroupingMode",
+    target,
+    targets,
+    environments,
+  );
+  const capableTargets = targets.filter((candidate) =>
+    storesSharedKey(
+      environments.find((environment) => environment.environmentId === candidate.environmentId),
+      "sharedSidebarProjectGroupingMode",
+    ),
+  );
+  const hasUntouchedTarget = capableTargets.some(
+    (candidate) => candidate.settings.sharedSidebarProjectGroupingMode === undefined,
+  );
+  const firstCandidate = capableTargets[0];
+  const firstEffective = firstCandidate
+    ? resolveSidebarProjectGroupingMode(
+        {
+          sharedSidebarProjectGroupingMode:
+            firstCandidate.settings.sharedSidebarProjectGroupingMode,
+          sidebarProjectGroupingMode: localFallbackMode,
+        },
+        true,
+      )
+    : localFallbackMode;
+  const mixed = capableTargets.some(
+    (candidate) =>
+      resolveSidebarProjectGroupingMode(
+        {
+          sharedSidebarProjectGroupingMode: candidate.settings.sharedSidebarProjectGroupingMode,
+          sidebarProjectGroupingMode: localFallbackMode,
+        },
+        true,
+      ) !== firstEffective,
+  );
+  return { ...base, mixed, hasUntouchedTarget };
 }
 
 function scopedSharedKeySupport(

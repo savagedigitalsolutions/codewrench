@@ -1,3 +1,5 @@
+import { spokenSaveName, verifiedSaveTranscript } from "../hostControl/localEditor.ts";
+import { editorWave } from "./editorWave.ts";
 import * as NodeOS from "node:os";
 import { HostProcessEnvironment, HostProcessPlatform } from "@t3tools/shared/hostProcess";
 import { CommandResolutionCache, resolveCommandPath } from "@t3tools/shared/shell";
@@ -103,7 +105,7 @@ export const whisperThreads = (cpuCount: number) => Math.max(1, Math.min(8, cpuC
 export const whisperLanguage = (englishOnlyModel: boolean, systemLocale: string) =>
   englishOnlyModel || /^en(-|_|$)/i.test(systemLocale) ? "en" : "auto";
 export function validateRecording(bytes: Uint8Array): void {
-  if (bytes.length < 12 || bytes.length > MAX_AUDIO_BYTES)
+  if (!(bytes instanceof Uint8Array) || bytes.length < 12 || bytes.length > MAX_AUDIO_BYTES)
     throw new Error("Record between a moment and three minutes of audio.");
   const ascii = (start: number, end: number) => String.fromCharCode(...bytes.slice(start, end));
   const webm = bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3;
@@ -147,15 +149,17 @@ const run = Effect.fn(function* (file: string, args: string[], timeout: number, 
 });
 const queue = makeTranscriptionQueue();
 const transcribeNow = Effect.fn(function* (
-  bytes: Uint8Array,
+  bytes: Uint8Array | Float32Array,
   userDataDirectory?: string,
   bundledToolsDirectory?: string,
+  skipSaveVerification = false,
+  hints?: string,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const found = yield* inspectDictationTools(userDataDirectory, bundledToolsDirectory);
   const reason = missingToolsReason(found, yield* HostProcessPlatform);
-  if (reason || !found.ffmpeg || !found.whisper || !found.model)
+  if (!found.whisper || !found.model)
     return yield* new LocalDictationError({
       message: reason ?? "Local dictation tools are missing.",
     });
@@ -163,51 +167,73 @@ const transcribeNow = Effect.fn(function* (
   const input = path.join(directory, "recording.webm");
   const wav = path.join(directory, "recording.wav");
   const output = path.join(directory, "transcript");
-  yield* fs.writeFile(input, bytes, { mode: 0o600 });
-  yield* run(
-    found.ffmpeg,
-    [
-      "-nostdin",
-      "-hide_banner",
-      "-loglevel",
-      "error",
-      "-protocol_whitelist",
-      "file,pipe",
-      "-i",
-      input,
-      "-ar",
-      "16000",
-      "-ac",
-      "1",
-      "-y",
-      wav,
-    ],
-    30000,
-    "Audio conversion",
-  );
-  yield* run(
-    found.whisper,
-    [
-      "-m",
-      found.model.path,
-      "-f",
-      wav,
-      "-l",
-      whisperLanguage(found.model.info.english, Intl.DateTimeFormat().resolvedOptions().locale),
-      "-t",
-      String(whisperThreads(NodeOS.availableParallelism())),
-      "--prompt",
-      DICTATION_PROMPT,
-      "-otxt",
-      "-of",
-      output,
-      "-np",
-      "-nt",
-    ],
-    120000,
-    "Whisper transcription",
-  );
-  const transcript = cleanTranscript(yield* fs.readFileString(`${output}.txt`));
+  if (bytes instanceof Float32Array) {
+    yield* fs.writeFile(wav, editorWave(bytes), { mode: 0o600 });
+  } else {
+    if (!found.ffmpeg)
+      return yield* new LocalDictationError({ message: reason ?? "Missing audio converter." });
+    yield* fs.writeFile(input, bytes, { mode: 0o600 });
+    yield* run(
+      found.ffmpeg,
+      [
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-i",
+        input,
+        "-ar",
+        "16000",
+        "-ac",
+        "1",
+        "-y",
+        wav,
+      ],
+      30000,
+      "Audio conversion",
+    );
+  }
+  const { whisper, model } = found;
+  const decode = Effect.fn(function* (verify: boolean) {
+    const destination = verify ? path.join(directory, "verification") : output;
+    yield* run(
+      whisper,
+      [
+        "-m",
+        model.path,
+        "-f",
+        wav,
+        "-l",
+        whisperLanguage(model.info.english, Intl.DateTimeFormat().resolvedOptions().locale),
+        "-t",
+        String(whisperThreads(NodeOS.availableParallelism())),
+        // Use a single decoding path for short commands. No higher-temperature retries.
+        ...(bytes instanceof Float32Array
+          ? ["--no-fallback", "--beam-size", "1", "--best-of", "1"]
+          : []),
+        "--prompt",
+        verify
+          ? "Director, save note."
+          : bytes instanceof Float32Array
+            ? `Director, save note, load note, show saved note, ${hints ? `${hints}, ` : ""}actually. Director, please move to the top, change, undo, type exactly on separate lines. Stop. Cancel.`
+            : DICTATION_PROMPT,
+        "-otxt",
+        "-of",
+        destination,
+        "-np",
+        "-nt",
+      ],
+      120000,
+      "Whisper transcription",
+    );
+    return cleanTranscript(yield* fs.readFileString(`${destination}.txt`));
+  });
+  const transcript = yield* decode(false);
+  if (!skipSaveVerification && bytes instanceof Float32Array && spokenSaveName(transcript)) {
+    return verifiedSaveTranscript(transcript, yield* decode(true));
+  }
   if (!transcript)
     return yield* new LocalDictationError({
       message: "No speech was detected. Try speaking closer to the microphone.",
@@ -248,4 +274,29 @@ export const transcribeLocalRecording = Effect.fn(function* (
             }),
       ),
     );
+});
+
+export const transcribeEditorSamples = Effect.fn(function* (
+  samples: Float32Array,
+  options: {
+    readonly kind?: "preview" | "final";
+    readonly userDataDirectory?: string;
+    readonly bundledToolsDirectory?: string;
+    /** Commands with names in them that the caller listens for, as they would be said. */
+    readonly hints?: string;
+  },
+) {
+  if (!(samples instanceof Float32Array) || !samples.length || samples.length > 240000)
+    return yield* new LocalDictationError({ message: "Invalid editor recording." });
+  const kind = options.kind ?? "final";
+  return yield* queue.run(
+    kind,
+    transcribeNow(
+      samples,
+      options.userDataDirectory,
+      options.bundledToolsDirectory,
+      kind === "preview",
+      options.hints,
+    ).pipe(Effect.scoped),
+  );
 });

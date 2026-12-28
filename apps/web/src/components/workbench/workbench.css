@@ -76,7 +76,19 @@
   color: var(--foreground);
   background: var(--accent);
 }
+[data-wb-modes][hidden] {
+  display: none;
+}
+[data-wb-phone-inbox] {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 44px;
+  padding-right: 8px;
+  font-size: 14px;
+}
 [data-wb-topbar-end] {
+  grid-column: 3;
   justify-self: end;
   display: flex;
   align-items: center;
@@ -295,8 +307,33 @@
     display: none;
   }
   [data-wb-topbar] {
+    grid-template-columns: auto minmax(0, 1fr) auto;
     gap: 5px;
     padding: 0 8px;
+  }
+  [data-wb-modes] {
+    justify-self: center;
+  }
+}
+/* Phones: the mode names stay and their icons go, so usage and notifications keep their own room. */
+@media (max-width: 480px) {
+  [data-wb-modes] button {
+    padding: 5px 7px;
+  }
+  [data-wb-modes] button > svg {
+    display: none;
+  }
+  [data-wb-topbar-end] {
+    gap: 4px;
+  }
+  /* The tabs need this room; the button keeps its icon and its accessible name. */
+  [data-voice-trigger-label] {
+    display: none;
+  }
+}
+@media (max-width: 359px) {
+  [data-wb-brand] {
+    display: none;
   }
 }
 
@@ -839,6 +876,13 @@
   color: var(--foreground);
   background: var(--accent);
 }
+/* The chips after the title give way and shorten; without this they draw under the status text. */
+[data-wb-session-bar="identity"] {
+  flex-shrink: 1;
+}
+[data-wb-session-bar="identity"] button {
+  min-width: 0;
+}
 [data-wb-session-dot] {
   display: block;
   width: 7px;
@@ -1132,8 +1176,8 @@
 }
 [data-wb-continuation-boundary] {
   padding: 16px;
-  border-top: 1px solid #444;
-  color: var(--wb-muted, #999);
+  border-top: 1px solid var(--workbench-line);
+  color: var(--muted-foreground);
   font-size: 12px;
 }
 
@@ -2463,6 +2507,7 @@ details[data-wb-task-section] > summary {
 }
 [data-wb-code-bar] {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   padding: 7px 12px;
@@ -2470,7 +2515,8 @@ details[data-wb-task-section] > summary {
   font-size: 12px;
   flex-shrink: 0;
 }
-[data-wb-code-bar] > span {
+/* Only the folder path gives up width. Session launchers keep theirs and wrap. */
+[data-wb-code-bar] > span:not([data-wb-code-launch]) {
   flex: 1;
   min-width: 0;
   overflow: hidden;
@@ -2732,6 +2778,7 @@ details[data-wb-task-section] > summary {
 }
 [data-wb-code-launch] {
   display: inline-flex;
+  flex: none;
   align-items: center;
   gap: 2px;
 }
@@ -2767,6 +2814,17 @@ details[data-wb-task-section] > summary {
 }
 [data-wb-code-menu] {
   position: relative;
+}
+/* Toolbar menus share one anchor: opened from a wrapped row, a menu tied to its own
+   button would leave the window on the left. */
+[data-wb-code-menus] {
+  position: relative;
+  display: flex;
+  flex: none;
+  gap: 8px;
+}
+[data-wb-code-menus] > [data-wb-code-menu] {
+  position: static;
 }
 [data-wb-code-menu] summary {
   padding: 4px 8px;
@@ -2911,6 +2969,59 @@ details[data-wb-task-section] > summary {
   font-size: 11px;
   border-radius: 6px;
   background: var(--accent);
+}
+[data-wb-code-team] > div {
+  outline: none;
+  max-height: min(68dvh, 720px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+[data-wb-code-team] [data-wb-code-team-close] {
+  display: none;
+}
+@media (max-width: 760px) {
+  [data-wb-code-team] [data-wb-code-team-close] {
+    display: flex;
+    justify-content: center;
+  }
+  /* The wrapped toolbar can put a menu at either edge, so phones dock every one. */
+  [data-wb-code-menu] > div {
+    position: fixed;
+    inset: auto 12px max(12px, env(safe-area-inset-bottom));
+    width: auto;
+    max-height: min(80dvh, 720px);
+  }
+  [data-wb-code-team] :is(input:not([type="radio"]), select, summary) {
+    min-height: 44px;
+  }
+  [data-wb-code-team-member] {
+    min-width: 0;
+  }
+}
+[data-wb-code-team] [data-wb-team-mode] input {
+  flex: none;
+}
+[data-wb-code-team] :is(label, button) {
+  min-height: 44px;
+}
+[data-wb-code-team] [data-wb-code-team-launch] {
+  background: var(--wb-accent, #b8dcca);
+  color: #14231d;
+  justify-content: center;
+}
+[data-wb-team-plan] {
+  border-inline-start: 2px solid var(--border);
+  padding-inline-start: 8px;
+  font-variant-numeric: tabular-nums;
+}
+[data-wb-team-plan] code {
+  display: block;
+}
+[data-wb-team-plan] code:last-child {
+  color: var(--muted-foreground);
 }
 [data-wb-code-team] textarea {
   padding: 6px;
@@ -3584,13 +3695,20 @@ details[data-wb-task-section] > summary {
   }
 }
 
+/* Auto-Pilot's model line gives way first: capped beside the model picker, and gone once the row is
+   too narrow to also keep the send, submit or implement button inside the box. */
 [data-wb-routing-forecast] {
   min-width: 0;
+  max-width: 15rem;
   overflow: hidden;
   color: var(--muted-foreground);
   font-size: 12px;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+[data-chat-composer-footer-compact="true"] [data-wb-routing-forecast] {
+  display: none;
 }
 
 /* Dictation in progress: the controls stay on one line inside the composer row, and the
@@ -4667,19 +4785,6 @@ body:has([data-wb-voice][data-state]:not([data-state="idle"])) [data-wb-routing-
   outline-offset: 2px;
 }
 
-[data-wb-d2-member] > span {
-  display: grid;
-  min-width: 0;
-}
-[data-wb-d2-member] small {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-[data-wb-d2-member] small {
-  color: var(--muted-foreground);
-  font-size: 11px;
-}
 [data-wb-d2-step-actions],
 [data-wb-d2-outcome-tools],
 [data-wb-d2-header-actions] {
@@ -4818,9 +4923,37 @@ body:has([data-wb-voice][data-state]:not([data-state="idle"])) [data-wb-routing-
 }
 
 /* Team. */
+[data-wb-d2-team] {
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+[data-wb-d2-team] > [data-wb-view-heading] {
+  flex-wrap: wrap;
+}
+[data-wb-d2-team-settings] > summary,
+[data-wb-d2-team] > [data-wb-d2-archived] > summary {
+  cursor: pointer;
+  min-height: 44px;
+  padding-block: 12px;
+  font-weight: 600;
+}
+[data-wb-d2-team-settings] > summary:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+[data-wb-agents]
+  [data-wb-d2-team]
+  :is([data-wb-d2-header-actions], [data-wb-d2-team-settings], [data-wb-d2-archived])
+  :is(button, input, select) {
+  min-height: 44px;
+  min-width: 44px;
+}
+[data-wb-d2-team-settings] [data-wb-d2-capacity-fields] {
+  grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
+}
 [data-wb-d2-roster] {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(330px, 100%), 1fr));
   gap: 8px;
   margin: 0;
   padding: 0;
@@ -4828,13 +4961,33 @@ body:has([data-wb-voice][data-state]:not([data-state="idle"])) [data-wb-routing-
 }
 [data-wb-agents] button[data-wb-d2-member] {
   display: flex;
+  align-items: flex-start;
+  justify-content: flex-start;
+  gap: 10px;
+  height: 100%;
+  white-space: normal;
+  transition: background-color 140ms ease-out;
   width: 100%;
   padding: 10px;
   border: 1px solid var(--workbench-line);
   border-radius: 12px;
   text-align: left;
 }
+[data-wb-d2-member-body] {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  gap: 4px;
+  line-height: 1.45;
+  text-wrap: pretty;
+}
+[data-wb-d2-member-body] small {
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
 [data-wb-d2-member] strong {
+  text-wrap: balance;
+  font-size: 14px;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -4852,12 +5005,12 @@ body:has([data-wb-voice][data-state]:not([data-state="idle"])) [data-wb-routing-
   justify-content: center;
 }
 [data-wb-d2-org-top] > [data-wb-d2-member] {
-  max-width: 360px;
+  max-width: 480px;
 }
 [data-wb-d2-org-companies] {
   position: relative;
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
   gap: 16px;
   align-items: start;
 }
@@ -4887,18 +5040,34 @@ body:has([data-wb-voice][data-state]:not([data-state="idle"])) [data-wb-routing-
 [data-wb-d2-org-company] [data-wb-d2-roster] {
   grid-template-columns: 1fr;
 }
-[data-wb-d2-member-now] {
-  overflow: hidden;
+[data-wb-d2-member-status] {
+  margin-left: auto;
   font-size: 12px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  font-weight: 600;
+  color: var(--muted-foreground);
 }
-[data-wb-agents] button[data-wb-d2-member][data-wb-d2-member-state="running"],
-[data-wb-agents] button[data-wb-d2-member][data-wb-d2-member-state="verifying"] {
-  border-color: color-mix(in oklab, var(--primary) 45%, var(--workbench-line));
+[data-wb-d2-member-state="Working"] [data-wb-d2-member-status] {
+  color: var(--primary);
 }
-[data-wb-agents] button[data-wb-d2-member][data-wb-d2-member-state="needs_owner"] {
-  border-color: color-mix(in oklab, var(--warning) 55%, var(--workbench-line));
+[data-wb-d2-member-state]:not([data-wb-d2-member-state="Working"], [data-wb-d2-member-state="Idle"])
+  [data-wb-d2-member-status] {
+  color: var(--foreground);
+  background: var(--accent);
+  border-radius: 6px;
+  padding-inline: 6px;
+}
+[data-wb-d2-member-now],
+[data-wb-d2-member-note] {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+[data-wb-d2-member-times] {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 2px 12px;
+  font-variant-numeric: tabular-nums;
+  margin-top: 4px;
 }
 [data-wb-agents] button[data-wb-d2-member]:focus-visible {
   outline: 2px solid var(--ring);
@@ -4911,7 +5080,7 @@ body:has([data-wb-voice][data-state]:not([data-state="idle"])) [data-wb-routing-
   padding: 1px 6px;
   border-radius: 999px;
   background: var(--accent);
-  font-size: 10px;
+  font-size: 12px;
   font-weight: 600;
 }
 [data-wb-d2-department] {
@@ -4988,8 +5157,14 @@ body:has([data-wb-voice][data-state]:not([data-state="idle"])) [data-wb-routing-
 [data-wb-d2-archived] summary h3 {
   display: inline-flex;
 }
-[data-wb-d2-lane-settings],
-[data-wb-d2-board-spending] {
+[data-wb-d2-board-controls] {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
+  gap: 12px;
+  margin: 8px 0 20px;
+  align-items: start;
+}
+[data-wb-d2-lane-settings] {
   display: grid;
   gap: 10px;
   max-width: 420px;
@@ -4998,12 +5173,50 @@ body:has([data-wb-voice][data-state]:not([data-state="idle"])) [data-wb-routing-
   border: 1px solid var(--workbench-line);
   border-radius: 12px;
 }
+[data-wb-d2-board-spending],
+[data-wb-d2-board-capacity] {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--workbench-line);
+  border-radius: 12px;
+}
 [data-wb-d2-lane-settings] h3,
-[data-wb-d2-board-spending] h3 {
+[data-wb-d2-board-spending] h3,
+[data-wb-d2-board-capacity] h3 {
   margin: 0 !important;
 }
-[data-wb-d2-board-spending] p {
+[data-wb-d2-board-spending] p,
+[data-wb-d2-board-capacity] p {
   margin: 0;
+}
+[data-wb-d2-capacity-fields] {
+  display: grid;
+  grid-template-columns: minmax(110px, 140px) minmax(150px, 1fr);
+  gap: 10px;
+  align-items: end;
+}
+[data-wb-d2-provider-spread] {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+[data-wb-d2-provider-spread] > li {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border: 1px solid var(--workbench-line);
+  border-radius: 999px;
+  font-size: 11px;
+  color: var(--workbench-muted);
+}
+[data-wb-d2-provider-spread] strong {
+  color: var(--workbench-ink);
+  font-weight: 600;
 }
 [data-wb-d2-lane-settings] > button {
   justify-self: start;
@@ -5189,6 +5402,38 @@ body:has([data-wb-voice][data-state]:not([data-state="idle"])) [data-wb-routing-
   [data-wb-d2-switch-list] [data-wb-tool-switch] {
     min-height: 44px;
   }
+}
+[data-wb-voice-lock] {
+  margin-top: 28px;
+}
+[data-wb-voice-lock] small,
+[data-wb-voice-lock] > p,
+[data-wb-voice-time] {
+  color: var(--muted-foreground);
+  font-size: 12px;
+  line-height: 1.5;
+}
+[data-wb-voice-lock] > p:empty {
+  display: none;
+}
+[data-wb-voice-lock] strong {
+  font-size: 13px;
+}
+[data-wb-voice-read] {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  border: 1px solid var(--workbench-line);
+  border-radius: 8px;
+}
+[data-wb-voice-read] blockquote {
+  margin: 0;
+  font-size: 17px;
+  line-height: 1.6;
+}
+[data-wb-voice-time] {
+  align-self: center;
+  font-variant-numeric: tabular-nums;
 }
 [data-wb-d2-suggestion],
 [data-wb-d2-repeat] {
@@ -5468,35 +5713,72 @@ li[data-tone="critical"] [data-wb-account-meter-label] strong {
   font-size: 15px;
 }
 .calm-composer {
-  display: flex;
-  align-items: center;
-  gap: 8px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 12px;
   min-width: 0;
-  margin-top: 28px;
-  padding: 14px 14px 14px 20px;
+  margin-top: 24px;
+  padding: 14px;
 }
-.calm-composer:focus-within {
+.calm-composer:has(textarea:focus-visible) {
   outline: 2px solid var(--ring);
   outline-offset: 2px;
 }
 .calm-composer textarea {
-  flex: 1;
+  grid-area: 2 / 1 / 3 / 2;
   min-width: 0;
-  resize: none;
+  padding: 4px 6px;
+  resize: vertical;
   border: 0;
   outline: 0;
   background: transparent;
-  font-size: 15px;
+  font-size: 16px;
   line-height: 24px;
 }
 .calm-composer textarea::placeholder {
   color: var(--muted-foreground);
 }
+.calm-intent,
+.calm-submit {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.calm-intent {
+  width: fit-content;
+  padding: 3px;
+  border-radius: 999px;
+  background: var(--calm-pill);
+}
+.calm-submit {
+  grid-column: -2 / -1;
+  grid-row: 2;
+  align-self: center;
+  justify-content: flex-end;
+}
 [data-wb-calm-workspace] .calm-composer button[data-slot="button"] {
-  width: 34px;
-  height: 34px;
-  padding: 0;
-  background: var(--calm-blue);
+  min-height: 44px;
+  min-width: 44px;
+  transition: background-color 150ms ease-out;
+}
+[data-wb-calm-workspace] .calm-intent button[data-slot="button"][aria-pressed="false"] {
+  background: transparent;
+}
+@container (max-width: 32rem) {
+  .calm-composer {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .calm-intent {
+    grid-row: 1;
+    width: 100%;
+  }
+  [data-wb-calm-workspace] .calm-intent button[data-slot="button"],
+  [data-wb-calm-workspace] .calm-submit button[type="submit"] {
+    flex: 1;
+  }
+  .calm-submit {
+    grid-row: 3;
+  }
 }
 [data-wb-calm-workspace] [data-wb-call-director] {
   border: 0;
@@ -5786,4 +6068,370 @@ li[data-tone="critical"] [data-wb-account-meter-label] strong {
   line-clamp: 2;
   overflow-wrap: anywhere;
   white-space: normal;
+}
+
+.calm-paused-outcome {
+  border-top: 1px solid var(--border);
+  font-size: 14px;
+}
+.calm-paused-outcome > summary {
+  min-height: 44px;
+  padding: 12px 4px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+.calm-paused-outcome > summary span {
+  color: var(--muted-foreground);
+  font-variant-numeric: tabular-nums;
+}
+.calm-status-row:is([data-status="stuck"], [data-status="task-limit"]) {
+  --calm-button-height: 44px;
+}
+.calm-status-row:is([data-status="stuck"], [data-status="task-limit"]) .calm-title-link {
+  min-width: 44px;
+  min-height: 44px;
+}
+
+/* Director navigation shares a row with the optional call control. */
+[data-wb-d2-bar] {
+  container-type: inline-size;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+[data-wb-d2-bar] button,
+[data-wb-director-tool] {
+  min-height: 44px;
+  min-width: 44px;
+}
+[data-wb-d2-bar] [data-wb-segmented] button[aria-current="true"] {
+  background: var(--foreground);
+  color: var(--background);
+}
+[data-wb-calm-workspace] [data-wb-d2-bar] button[aria-current="true"] {
+  background: var(--calm-selected);
+  color: var(--foreground);
+  box-shadow: var(--calm-shadow);
+}
+[data-wb-d2-bar] [data-wb-call-director-hint] {
+  white-space: normal;
+  text-wrap: pretty;
+}
+@container (max-width: 44rem) {
+  [data-wb-d2-bar] [data-wb-agent-bar-title] {
+    display: none;
+  }
+  [data-wb-d2-bar] [data-wb-segmented] {
+    flex: 1 0 190px;
+    border-radius: 18px;
+  }
+  [data-wb-d2-bar] [data-wb-segmented] button,
+  [data-wb-d2-bar] [data-wb-call-director] {
+    flex: 1;
+    flex-direction: column;
+    justify-content: center;
+    min-width: 44px;
+    min-height: 48px;
+    padding: 6px 3px;
+    gap: 2px;
+    border-radius: 14px;
+  }
+  [data-wb-d2-bar] [data-wb-call-director-wrap]:has([data-wb-call-director-hint]) {
+    flex-basis: 100%;
+  }
+  [data-wb-d2-bar] [data-wb-call-director-name] {
+    display: none;
+  }
+  [data-wb-d2-bar] button:has(.calm-tab-count) svg {
+    display: none;
+  }
+  [data-wb-d2-bar] .calm-tab-count {
+    order: -1;
+    margin: 0;
+    padding-block: 2px;
+    line-height: 14px;
+  }
+}
+
+/* Sessions is a reading view. Keep the thread title and its controls on one line
+   until the available pane (including a docked watch) calls for wrapping. */
+[data-wb-content]:has(> [data-wb-calm-workspace] [data-wb-sessions]) {
+  background: var(--background);
+}
+[data-wb-calm-workspace] [data-wb-sessions] {
+  --calm-button-height: 44px;
+  --calm-hover: color-mix(in srgb, var(--foreground) 5%, transparent);
+  max-width: 760px;
+
+  & > header,
+  & .calm-section-head {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  & > header {
+    justify-content: space-between;
+  }
+  & .calm-heading {
+    font-size: 32px;
+  }
+  & .calm-section {
+    margin-top: 24px;
+  }
+  & .calm-section-head {
+    min-height: 44px;
+    margin: 0;
+    border-bottom: 1px solid var(--calm-line);
+  }
+  & .calm-section-head h2 {
+    font-size: 17px;
+  }
+  & [data-group="waiting"] h2::before {
+    content: "";
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    margin: 0 8px 2px 0;
+    background: var(--calm-orange);
+  }
+  & ul {
+    list-style: none;
+    padding: 0;
+    margin: 0;
+  }
+  & .calm-row {
+    border-radius: 0;
+    padding: 10px 0;
+    flex-wrap: wrap;
+    gap: 4px 10px;
+  }
+  & button.calm-copy {
+    display: block;
+    text-align: start;
+    color: inherit;
+    background: transparent;
+    white-space: normal;
+    flex: 1 1 200px;
+    padding-block: 3px;
+    min-height: 44px;
+    cursor: pointer;
+    border-radius: 6px;
+  }
+  & .calm-copy :is(strong, small) {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-wrap: pretty;
+  }
+  & .calm-copy time {
+    white-space: nowrap;
+    font-size: inherit;
+  }
+  & .calm-copy:hover strong {
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+  & .calm-copy:focus-visible {
+    outline: 2px solid var(--ring);
+  }
+  & .calm-actions {
+    gap: 2px;
+  }
+  & .calm-section-head button[data-slot="button"] {
+    margin-inline-start: auto;
+  }
+  & .calm-row .calm-actions {
+    margin-inline-start: auto;
+  }
+  & button[data-slot="button"] {
+    min-width: 44px;
+    padding-inline: 12px;
+    background: transparent;
+    color: var(--foreground);
+    transition: background-color 150ms ease-out;
+  }
+  & button[data-slot="button"][aria-pressed="true"] {
+    background: var(--calm-pill);
+    box-shadow: none;
+  }
+  & button[data-slot="button"][aria-pressed="false"],
+  & .calm-section-head button[data-slot="button"] {
+    color: var(--muted-foreground);
+  }
+  & button[data-slot="button"][data-variant="default"] {
+    color: var(--background);
+    background: var(--foreground);
+  }
+  & button[data-slot="button"][data-variant="default"]:hover:enabled {
+    background: color-mix(in srgb, var(--foreground) 88%, var(--background));
+  }
+}
+
+/*
+ * Beside the workspace sidebar (Inbox setting on), Agents and Code have no column of their own.
+ * The agent list and the project list open from a menu on the bar, which keeps every status and
+ * waiting count. A phone keeps its own agent selector.
+ */
+[data-wb-agent-picker],
+[data-wb-code-bar] button[data-wb-code-picker] {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  min-height: 34px;
+  padding: 4px 10px;
+  border: 1px solid var(--workbench-line);
+  border-radius: 8px;
+  background: transparent;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+:is([data-wb-agent-picker], [data-wb-code-bar] button[data-wb-code-picker]):is(
+  :hover,
+  [data-popup-open]
+) {
+  background: var(--accent);
+}
+:is([data-wb-agent-picker], [data-wb-code-picker]):focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+[data-wb-agent-picker] > span,
+[data-wb-code-picker] > strong {
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+[data-wb-code-picker] > small {
+  font-size: 11px;
+  color: var(--warning-foreground);
+}
+/* The attribute comes first, so nothing looks for the sidebar's state while the setting is off. */
+[data-wb-modes-in-sidebar]:not(:has([data-state="collapsed"] [data-app-sidebar])) [data-wb-modes] {
+  display: none;
+}
+/* These menus open outside the shell, where its line color is not set. */
+[data-wb-agent-menu],
+[data-wb-code-rail="menu"] {
+  --workbench-line: color-mix(in oklab, var(--foreground) 13%, transparent);
+}
+[data-wb-agents][data-wb-agent-menu] {
+  display: block;
+  background: transparent;
+}
+[data-wb-agent-menu] [data-wb-agent-environment] {
+  margin-top: 10px;
+  padding: 10px 8px 4px;
+  border-top: 1px solid var(--workbench-line);
+}
+[data-wb-code-rail="menu"] {
+  display: flex;
+  width: auto;
+  max-height: min(60vh, 520px);
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+@media (max-width: 700px) {
+  [data-wb-agents] button[data-wb-agent-picker] {
+    display: none;
+  }
+  [data-wb-code-bar] button[data-wb-code-picker],
+  [data-wb-code-rail="menu"] button {
+    min-height: 44px;
+  }
+}
+@media (min-width: 701px) {
+  [data-wb-content][data-wb-compact-rail] {
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-areas:
+      "rail bar"
+      "feed feed"
+      "main main";
+  }
+  [data-wb-content][data-wb-compact-rail][data-wb-agent-peek="side"] {
+    grid-template-columns: auto minmax(0, 1fr) minmax(0, 1.25fr);
+    grid-template-areas:
+      "rail bar bar"
+      "feed feed feed"
+      "main main peek";
+  }
+  [data-wb-compact-rail] > [data-wb-agents] > [data-wb-agent-rail] {
+    position: relative;
+    z-index: 5;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
+    margin: 0;
+    padding: 8px 0 8px 16px;
+    overflow: visible;
+    border: 0;
+    border-bottom: 1px solid var(--workbench-line);
+    border-radius: 0;
+    background: var(--background);
+    box-shadow: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  [data-wb-compact-rail] > [data-wb-calm-workspace] > [data-wb-agent-rail] {
+    border-bottom-color: transparent;
+    background: transparent;
+  }
+  /* The page keeps its heading for screen readers. */
+  [data-wb-compact-rail] [data-wb-agent-heading] {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  [data-wb-compact-rail] [data-wb-calm-mobile-accounts] {
+    display: block;
+  }
+  [data-wb-compact-rail] [data-wb-title-repeats] > :not(small) {
+    display: none;
+  }
+  [data-wb-compact-rail] [data-wb-agent-rail] > [data-wb-manage] {
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+  [data-wb-compact-rail] [data-wb-agent-rail] > [data-wb-manage] > [data-wb-manage-items] {
+    position: absolute;
+    top: calc(100% + 6px);
+    left: 0;
+    z-index: 20;
+    width: 280px;
+    max-height: min(70vh, 560px);
+    padding: 6px;
+    overflow-y: auto;
+    border: 1px solid var(--workbench-line);
+    border-radius: 10px;
+    background: var(--popover);
+    box-shadow: 0 8px 24px rgb(0 0 0 / 0.25);
+  }
+}
+@media (min-width: 701px) and (max-width: 1700px) {
+  /* The sidebar takes a column, so an open conversation covers the board until both fit. */
+  [data-wb-content][data-wb-compact-rail][data-wb-agent-peek="side"] {
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-areas:
+      "rail bar"
+      "feed feed"
+      "main main";
+  }
+  [data-wb-compact-rail][data-wb-agent-peek="side"] > [data-wb-runtime] {
+    z-index: 1;
+    grid-area: main;
+    border-left: 0;
+    background: var(--background);
+  }
+  [data-wb-compact-rail] [data-wb-peek-size] {
+    display: none;
+  }
 }

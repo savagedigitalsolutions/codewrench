@@ -1,5 +1,6 @@
 import { DirectorReport, DirectorRun } from "@t3tools/contracts";
 import * as AgentDirector from "../../../agents/AgentDirector.ts";
+import * as AgentWorkspace from "../../../agents/AgentWorkspace.ts";
 import {
   ScheduledTaskId,
   ScheduledTask,
@@ -25,6 +26,7 @@ import * as Schema from "effect/Schema";
 import { Tool, Toolkit } from "effect/unstable/ai";
 
 import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
+import * as OrchestratorService from "../../OrchestratorMcpService.ts";
 import * as ScheduledTaskService from "../../../scheduledTasks/ScheduledTaskService.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
@@ -53,6 +55,7 @@ const ThreadOrganizeTool = Tool.make("t3_thread_organize", {
   failureMode: "return" as const,
   dependencies: [
     McpInvocationContext.McpInvocationContext,
+    AgentWorkspace.AgentWorkspace,
     ThreadManagementService.ThreadManagementService,
     ServerSettings.ServerSettingsService,
     Crypto.Crypto,
@@ -68,6 +71,7 @@ const commandTool = {
   failureMode: "return" as const,
   dependencies: [
     McpInvocationContext.McpInvocationContext,
+    AgentWorkspace.AgentWorkspace,
     ThreadManagementService.ThreadManagementService,
     ServerSettings.ServerSettingsService,
     Crypto.Crypto,
@@ -257,8 +261,15 @@ const ScheduledTaskRunTool = Tool.make("run_scheduled_task_now", {
     lastRunStatus: ScheduledTask.fields.lastRunStatus,
     runCount: NonNegativeInt,
     nextRunAt: ScheduledTask.fields.nextRunAt,
+    waitingForCapacity: Schema.Boolean,
+    waitingUntil: Schema.NullOr(IsoDateTime),
+    message: Schema.String,
   }),
-  dependencies: [...commandTool.dependencies, ScheduledTaskService.ScheduledTaskService],
+  dependencies: [
+    ...commandTool.dependencies,
+    ScheduledTaskService.ScheduledTaskService,
+    OrchestratorService.OrchestratorMcpService,
+  ],
 })
   .annotate(Tool.Destructive, true)
   .annotate(Tool.OpenWorld, true);

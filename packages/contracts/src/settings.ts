@@ -182,7 +182,48 @@ export const Director2Settings = Schema.Struct({
   sharedBrowser: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   hostControlMac: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   hostControlWindows: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
-  voiceDirectorCall: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /**
+   * On a Director call, plain computer commands ("open Notes", "scroll down", "stop") run at once
+   * on the computer the owner is speaking to, without a model. That computer's own switch above
+   * has to be on too.
+   */
+  voiceComputer: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /**
+   * Plan Computer Steps With Claude. What `voiceComputer` can't do by itself is planned one step
+   * at a time by Claude Sonnet 5.6, on a key of its own. What is on the screen is then sent to
+   * Anthropic. Needs `voiceComputer` too. Off, which is also what leaving it out means, nothing is
+   * sent. No app has a switch for it yet.
+   */
+  voiceComputerPlanner: Schema.optionalKey(Schema.Boolean),
+  // How calls work. These have no switch in the apps, because a call should just work. Turning one
+  // off here is for undoing a bad release.
+  voiceDirectorCall: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  /** Director calls keep short notes from past calls and can read knowledge pages and threads. */
+  voiceDirectorMemory: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  /** Director calls answer from saved month figures, open client proposals and the calendar. */
+  voiceDirectorBusinessFacts: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  /**
+   * The Director says when work asked for on a call ends: one alert, and the next call opens with
+   * it. Its alerts and its questions then carry a topic, so tapping one opens a call on it.
+   */
+  voiceDirectorReportsBack: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  /**
+   * The spoken style of a Director call: replies start while they are still being written, a turn
+   * ends when the person sounds finished, and either side can be cut off. Off keeps the older call.
+   */
+  voiceDirectorConversation: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  /**
+   * Director calls speak with the natural voice, one voice for the whole of a reply. Off keeps the
+   * voice picked for calls. Works with or without `voiceDirectorConversation`.
+   */
+  voiceDirectorNaturalVoice: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  /**
+   * On an iPhone, a Director call is a phone call to iOS: it goes on behind the lock screen and
+   * other apps, on any headset or car. Off, or in an app without it, keeps the call in the app.
+   */
+  voiceDirectorHandsFree: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  /** The Director may ring the owner's iPhone like a phone call. For now only Test Ring does. */
+  voiceDirectorRing: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   /**
    * The scout: the Director finds its own work on its heartbeat, one item per real problem, from
    * each source that is on. Stalled conversations and pull requests; leads waiting for a reply
@@ -401,6 +442,14 @@ const DEFAULT_VOICE_KEY_SHORTCUT: SnapShotKeyChord = {
   altKey: false,
   modKey: false,
 };
+const DEFAULT_LOCAL_DIRECTOR_SHORTCUT: SnapShotKeyChord = {
+  key: "d",
+  metaKey: false,
+  ctrlKey: false,
+  shiftKey: true,
+  altKey: true,
+  modKey: false,
+};
 
 export const NotificationMode = Schema.Literals([
   "off",
@@ -524,6 +573,12 @@ export const ClientSettingsSchema = Schema.Struct({
   /** Wait a moment before a spoken command starts a thread, so a misheard one can be stopped. */
   voiceSendDelay: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   voiceSounds: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  /** Desktop: opt-in toggle for Local Director voice editing without a CLI launcher flag. */
+  localDirectorEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** Desktop: global shortcut that starts or stops Local Director voice editing. */
+  localDirectorShortcut: SnapShotKeyChord.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_LOCAL_DIRECTOR_SHORTCUT)),
+  ),
   diffColorScheme: DiffColorScheme.pipe(
     Schema.withDecodingDefault(Effect.succeed("red-green" as const)),
   ),
@@ -711,6 +766,9 @@ export const ClientSettingsSchema = Schema.Struct({
   sidebarWorkingShelfEnabled: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(false)),
   ),
+  // The home screen lists open sessions by what they need. Off brings back the earlier layout,
+  // which opens on a new draft.
+  workspaceInboxEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   sidebarProjectGroupingMode: SidebarProjectGroupingMode.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_SIDEBAR_PROJECT_GROUPING_MODE)),
   ),
@@ -1850,8 +1908,12 @@ export const ServerSettings = Schema.Struct({
   sidebarThreadSortRecent: Schema.optionalKey(Schema.Boolean),
   // Optional so older settings retain each client's local Hide automation toggle until changed.
   sidebarHideAutomation: Schema.optionalKey(Schema.Boolean),
+  // Optional so older settings retain each client's local Group by project toggle until changed.
+  sidebarGroupByProject: Schema.optionalKey(Schema.Boolean),
   // Optional so older settings retain each client's local project sort order until changed.
   sharedSidebarProjectSortOrder: Schema.optionalKey(SidebarProjectSortOrder),
+  // Optional so older settings retain each client's local project grouping mode until changed.
+  sharedSidebarProjectGroupingMode: Schema.optionalKey(SidebarProjectGroupingMode),
   // A user preference kept on the server because the server sends the brief and alerts.
   agentBrief: AgentBriefSettings.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_AGENT_BRIEF_SETTINGS)),
@@ -1859,6 +1921,13 @@ export const ServerSettings = Schema.Struct({
   // Kept on the server: the Director and the agent computers run there.
   director2: Director2Settings.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_DIRECTOR2_SETTINGS)),
+  ),
+  /**
+   * The provider that answers Director calls, picked on the call screen by someone with no local
+   * model. Null means nobody picked one. Never read while a local model is set up.
+   */
+  directorCallModel: ForwardCompatibleNullable(ModelSelection).pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
   ),
   // Mid-turn bidirectional Planner–Executor orchestration settings.
   plannerExecutor: PlannerExecutorSettings.pipe(
@@ -2281,11 +2350,14 @@ export const ServerSettingsPatch = Schema.Struct({
   sidebarThreadOrder: Schema.optionalKey(SharedSidebarThreadOrder),
   sidebarThreadSortRecent: Schema.optionalKey(Schema.Boolean),
   sidebarHideAutomation: Schema.optionalKey(Schema.Boolean),
+  sidebarGroupByProject: Schema.optionalKey(Schema.Boolean),
   sharedSidebarProjectSortOrder: Schema.optionalKey(SidebarProjectSortOrder),
+  sharedSidebarProjectGroupingMode: Schema.optionalKey(SidebarProjectGroupingMode),
   // Replaced whole, never merged: weekdays and the goal schedule are not mergeable.
   agentBrief: Schema.optionalKey(AgentBriefSettings),
   // Replaced whole, like agentBrief.
   director2: Schema.optionalKey(Director2Settings),
+  directorCallModel: Schema.optionalKey(Schema.NullOr(ModelSelection)),
   // Replaced whole, like agentBrief and director2.
   plannerExecutor: Schema.optionalKey(PlannerExecutorSettings),
   // Replaced whole: its lists are not mergeable.
@@ -2384,6 +2456,8 @@ export const ClientSettingsPatch = Schema.Struct({
   voiceAutoStop: Schema.optionalKey(Schema.Boolean),
   voiceSendDelay: Schema.optionalKey(Schema.Boolean),
   voiceSounds: Schema.optionalKey(Schema.Boolean),
+  localDirectorEnabled: Schema.optionalKey(Schema.Boolean),
+  localDirectorShortcut: Schema.optionalKey(SnapShotKeyChord),
   diffColorScheme: Schema.optionalKey(DiffColorScheme),
   chatWidth: Schema.optionalKey(ChatWidth),
   localSidebarTextSize: Schema.optionalKey(SidebarTextSize),
@@ -2458,6 +2532,7 @@ export const ClientSettingsPatch = Schema.Struct({
   showSkillsInSlashMenu: Schema.optionalKey(Schema.Boolean),
   legacySidebarEnabled: Schema.optionalKey(Schema.Boolean),
   sidebarWorkingShelfEnabled: Schema.optionalKey(Schema.Boolean),
+  workspaceInboxEnabled: Schema.optionalKey(Schema.Boolean),
   sidebarProjectGroupingMode: Schema.optionalKey(SidebarProjectGroupingMode),
   sidebarProjectGroupingOverrides: Schema.optionalKey(
     Schema.Record(TrimmedNonEmptyString, SidebarProjectGroupingMode),

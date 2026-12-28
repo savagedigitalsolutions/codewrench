@@ -49,3 +49,21 @@ it("defaults dictation to the auto engine and notices a change", () => {
   expect(defaults.dictationEngine).toBe("auto");
   expect(voiceSettingsChanged({ ...defaults, dictationEngine: "whisper" }, defaults)).toBe(true);
 });
+
+it("detects Local Director toggle and shortcut changes", () => {
+  const defaults = DEFAULT_CLIENT_SETTINGS;
+  expect(defaults.localDirectorEnabled).toBe(false);
+  expect(defaults.localDirectorShortcut.key).toBe("d");
+  expect(defaults.localDirectorShortcut.altKey).toBe(true);
+  expect(defaults.localDirectorShortcut.shiftKey).toBe(true);
+  expect(voiceSettingsChanged({ ...defaults, localDirectorEnabled: true }, defaults)).toBe(true);
+  expect(
+    voiceSettingsChanged(
+      {
+        ...defaults,
+        localDirectorShortcut: { ...defaults.localDirectorShortcut, key: "l" },
+      },
+      defaults,
+    ),
+  ).toBe(true);
+});

@@ -6,11 +6,14 @@ import clawLogo from "../../assets/savage-claw.png";
 import { isAgentOwnedThread } from "@t3tools/client-runtime/state/agent-owned-threads";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { isElectron } from "../../env";
+import { useIsMobile } from "../../hooks/useMediaQuery";
+import { useClientSettings } from "../../hooks/useSettings";
 import { useAgentOwnedThreads } from "../../state/agentOwnedThreads";
 import { useThreadShells } from "../../state/entities";
 import { primaryServerKeybindingsAtom } from "../../state/server";
 import { resolveShortcutCommand, shortcutLabelForCommand } from "../../keybindings";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { InboxTabCount, PhoneInboxLink } from "../inbox/SidebarWorkspaceLinks";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { ItemTranscript } from "./agents/ItemTranscript";
 import { AgentPeekBar } from "./agents/AgentPeekBar";
@@ -35,10 +38,23 @@ export const WorkbenchSidebarSlotContext = createContext<HTMLElement | null>(nul
 
 export function WorkbenchShell({ children }: { children: ReactNode }) {
   const mode = useWorkbenchStore((state) => state.mode);
+  // With the Inbox setting on, the sidebar carries these links. A phone keeps the tabs, because its
+  // sidebar is closed until it is asked for; inside a session they give way to a link back. The tabs also return in Settings and while the sidebar
+  // is hidden (workbench.css), where the links are out of reach.
+  const isMobile = useIsMobile();
+  const workspaceInboxEnabled = useClientSettings((settings) => settings.workspaceInboxEnabled);
   const [sidebarSlot, setSidebarSlot] = useState<HTMLElement | null>(null);
   const setMode = useWorkbenchStore((state) => state.setMode);
   const navigate = useNavigate();
   const pathname = useLocation({ select: (location) => location.pathname });
+  const tabsInSidebar = workspaceInboxEnabled && !isMobile && !pathname.startsWith("/settings");
+  const phoneInbox = workspaceInboxEnabled && isMobile;
+  const inPhoneSession =
+    phoneInbox &&
+    mode === "thread" &&
+    pathname !== "/" &&
+    pathname !== "/usage" &&
+    !pathname.startsWith("/settings");
   const threads = useThreadShells();
   const agentOwnedThreads = useAgentOwnedThreads();
   const currentThreadIsAgentOwned = () => {
@@ -143,6 +159,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
   return (
     <div
       data-wb-shell=""
+      data-wb-modes-in-sidebar={tabsInSidebar ? "" : undefined}
       data-workbench-mode={mode}
       data-workbench-desktop={isElectron ? "true" : undefined}
     >
@@ -154,20 +171,40 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
           </div>
           <div ref={setSidebarSlot} data-wb-sidebar-slot="" />
         </div>
-        <nav data-wb-modes="" aria-label="Work Mode">
+        {inPhoneSession ? <PhoneInboxLink /> : null}
+        <nav data-wb-modes="" aria-label="Work Mode" hidden={inPhoneSession}>
           {WORKBENCH_TAB_ITEMS.map(({ mode: id, label, Icon }) => (
             <Tooltip key={id}>
               <TooltipTrigger
                 render={
-                  <button type="button" aria-pressed={mode === id} onClick={() => selectTab(id)} />
+                  <button
+                    type="button"
+                    // With the Inbox on, this tab is the Inbox alone, not whichever session was last open.
+                    aria-pressed={
+                      mode === id && (id !== "thread" || !workspaceInboxEnabled || pathname === "/")
+                    }
+                    onClick={() => {
+                      if (id !== "thread" || !workspaceInboxEnabled) return selectTab(id);
+                      setMode("thread");
+                      void navigate({ to: "/" });
+                    }}
+                  />
                 }
               >
                 <Icon size={15} />
-                {label}
+                {workspaceInboxEnabled && id === "thread" ? (
+                  <>
+                    Inbox
+                    {isMobile ? null : <InboxTabCount />}
+                  </>
+                ) : (
+                  label
+                )}
               </TooltipTrigger>
               <TooltipPopup side="bottom">
-                {label}
-                {tabShortcuts[id] ? ` (${tabShortcuts[id]})` : ""}
+                {workspaceInboxEnabled && id === "thread"
+                  ? "Inbox"
+                  : `${label}${tabShortcuts[id] ? ` (${tabShortcuts[id]})` : ""}`}
               </TooltipPopup>
             </Tooltip>
           ))}
@@ -213,6 +250,7 @@ export function WorkbenchContent({
   const agent = active && mode === "agent";
   const code = active && mode === "code";
   const agentView = useWorkbenchStore((state) => state.agentView);
+  const compactRail = useClientSettings((settings) => settings.workspaceInboxEnabled);
   const showConversation = agent && agentView === "conversation";
   const agentPeek = useWorkbenchStore((state) => state.agentPeek);
   const watched = useWorkbenchStore((s) => s.watchedItem);
@@ -223,6 +261,7 @@ export function WorkbenchContent({
     <div
       data-wb-content=""
       data-wb-agent-mode={agent ? "true" : undefined}
+      data-wb-compact-rail={agent && compactRail ? "" : undefined}
       data-wb-agent-conversation={showConversation ? "true" : undefined}
       data-wb-agent-peek={peek ?? undefined}
     >

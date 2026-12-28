@@ -73,7 +73,7 @@ export interface ComputerCardGroup {
 const COMPUTER_GROUP_LABELS = {
   agents: "Agents",
   threads: "Threads",
-  shared: "Shared browser",
+  shared: "Shared Browser",
 } as const;
 
 /**
@@ -139,20 +139,6 @@ export function stateLabel(state: ComputerState): string {
     case "absent":
       return "No computer yet";
   }
-}
-
-/** Words for a failed call: the server's own message for a ComputerError, plain text otherwise. */
-export function computerFailureMessage(error: unknown): string {
-  if (typeof error === "object" && error !== null) {
-    const { _tag, message } = error as { _tag?: unknown; message?: unknown };
-    if (_tag === "EnvironmentAuthorizationError") {
-      return "This device is not allowed to manage agent computers.";
-    }
-    if (_tag === "ComputerError" && typeof message === "string" && message.trim().length > 0) {
-      return message.trim();
-    }
-  }
-  return "Could not reach the server. Try again.";
 }
 
 /** X keysym and DOM code for the left Control key, what noVNC sends for Ctrl. */

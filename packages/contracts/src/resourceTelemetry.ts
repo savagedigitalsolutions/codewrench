@@ -13,6 +13,11 @@ export const HostResourcesSnapshot = Schema.Struct({
   cpuCount: NonNegativeInt,
   availableMemoryBytes: NonNegativeInt,
   totalMemoryBytes: NonNegativeInt,
+  availableSwapBytes: Schema.optionalKey(NonNegativeInt),
+  totalSwapBytes: Schema.optionalKey(NonNegativeInt),
+  memoryPressureSomeAvg60: Schema.optionalKey(
+    Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 100 })),
+  ),
 });
 export type HostResourcesSnapshot = typeof HostResourcesSnapshot.Type;
 

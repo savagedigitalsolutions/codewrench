@@ -1,3 +1,4 @@
+import { DecisionContext } from "./DecisionContext";
 import type { DirectorItem, EnvironmentId, WorkspaceAgent } from "@t3tools/contracts";
 import { itemModelLine, itemRunStatus } from "@t3tools/shared/director2Board";
 import {
@@ -172,6 +173,7 @@ export function DirectorItemCard(props: {
         latestAssistantPreview={item.latestAssistantPreview}
         dedupeAgainst={item.question}
       />
+      <DecisionContext item={item} />
       {item.state === "needs_owner" && item.sourceClearedAt ? (
         <Text className="text-sm text-foreground-muted">
           The problem behind this looks gone. If you handled it, close it as handled.

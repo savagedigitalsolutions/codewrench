@@ -20,9 +20,12 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as FileSystem from "effect/FileSystem";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import { TestClock } from "effect/testing";
+import * as KeyValueStore from "effect/unstable/persistence/KeyValueStore";
 
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as ServerActivation from "../serverActivation.ts";
@@ -162,6 +165,7 @@ interface HarnessOptions {
   readonly stack?: (
     input: PullRequestRef,
   ) => Effect.Effect<PullRequestStack | null, PullRequestOperationError>;
+  readonly keyValueStore?: Layer.Layer<KeyValueStore.KeyValueStore>;
 }
 
 const makeHarness = Effect.fn("makePullRequestSyncHarness")(function* (options: HarnessOptions) {
@@ -250,7 +254,12 @@ const makeHarness = Effect.fn("makePullRequestSyncHarness")(function* (options: 
     linkCommands,
     summaryCalls,
     stackCalls,
-    layer: PullRequestSyncReactor.layer.pipe(Layer.provide(dependencies)),
+    layer:
+      options.keyValueStore === undefined
+        ? PullRequestSyncReactor.layer.pipe(Layer.provide(dependencies))
+        : PullRequestSyncReactor.layer.pipe(
+            Layer.provide(Layer.merge(dependencies, options.keyValueStore)),
+          ),
   };
 });
 
@@ -901,7 +910,7 @@ describe("PullRequestSyncReactor", () => {
     ),
   );
 
-  it.effect("backs off a failing pull request and gives up after five failures", () =>
+  it.effect("backs off a transiently failing pull request and gives up after five failures", () =>
     Effect.scoped(
       Effect.gen(function* () {
         yield* TestClock.setTime(Date.parse(NOW));
@@ -912,7 +921,7 @@ describe("PullRequestSyncReactor", () => {
             Effect.fail(
               new PullRequestOperationError({
                 operation: "summary",
-                detail: "Could not resolve to a Repository",
+                detail: "HTTP 502: Bad Gateway",
               }),
             ),
         });
@@ -942,7 +951,8 @@ describe("PullRequestSyncReactor", () => {
           assert.deepInclude(logs.warnings.at(-1)?.fields, {
             key: "github.com/owner/repository#1546",
             failures: 5,
-            reason: "Pull request operation summary failed: Could not resolve to a Repository",
+            permanent: false,
+            reason: "Pull request operation summary failed: HTTP 502: Bad Gateway",
           });
         }).pipe(Effect.provide(fixture.layer.pipe(Layer.provide(logs.layer))));
       }),
@@ -1024,5 +1034,373 @@ describe("PullRequestSyncReactor", () => {
         }).pipe(Effect.provide(fixture.layer.pipe(Layer.provide(logs.layer))));
       }),
     ),
+  );
+
+  it("classifies permanent repository/PR NOT_FOUND errors without catching transient errors", () => {
+    const permanentSamples = [
+      new PullRequestOperationError({
+        operation: "summary",
+        detail:
+          "GraphQL: Could not resolve to a Repository with the name 'example/cloud'. (repository)",
+      }),
+      new PullRequestOperationError({
+        operation: "summary",
+        detail: "GraphQL: Could not resolve to a PullRequest with the number of 1466.",
+      }),
+      new PullRequestOperationError({
+        operation: "summary",
+        detail: "GraphQL: Could not resolve to an Issue or PullRequest with the number of 1466.",
+      }),
+      new PullRequestOperationError({
+        operation: "summary",
+        detail: "Pull request not found. Check the PR number or URL and try again.",
+      }),
+      new PullRequestOperationError({
+        operation: "summary",
+        detail: "Forgejo repository or pull request was not found.",
+      }),
+      new PullRequestOperationError({
+        operation: "summary",
+        detail: "Merge request 42 was not found",
+      }),
+      new PullRequestOperationError({
+        operation: "summary",
+        detail: "HTTP 404: Not Found",
+      }),
+      new PullRequestOperationError({
+        operation: "summary",
+        detail: "request failed",
+        cause: { _tag: "GitHubPullRequestNotFoundError" },
+      }),
+      new PullRequestOperationError({
+        operation: "summary",
+        detail: "request failed",
+        cause: { cause: { httpStatus: 404 } },
+      }),
+      new PullRequestUnavailableError({ reason: "provider-unsupported" }),
+    ];
+    for (const error of permanentSamples) {
+      assert.isTrue(
+        PullRequestSyncReactor.isPermanentFailure(error),
+        `expected permanent failure for: ${error.message}`,
+      );
+    }
+
+    const transientSamples = [
+      new PullRequestOperationError({ operation: "summary", detail: "HTTP 502: Bad Gateway" }),
+      new PullRequestOperationError({ operation: "summary", detail: "API rate limit exceeded" }),
+      new PullRequestOperationError({ operation: "summary", detail: "host down" }),
+      new PullRequestUnavailableError({ reason: "cli-unauthenticated", provider: "github" }),
+      new PullRequestUnavailableError({ reason: "cli-missing", provider: "github" }),
+    ];
+    for (const error of transientSamples) {
+      assert.isFalse(
+        PullRequestSyncReactor.isPermanentFailure(error),
+        `expected transient failure for: ${error.message}`,
+      );
+    }
+
+    assert.isFalse(
+      PullRequestSyncReactor.isPermanentFailure(
+        new PullRequestOperationError({ operation: "stack", detail: "HTTP 404: Not Found" }),
+        { allowNotFound: false },
+      ),
+    );
+  });
+
+  it.effect("marks permanent repository/PR NOT_FOUND errors terminal on the first attempt", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const logs = captureWarnings();
+        const fixture = yield* makeHarness({
+          snapshot: makeSnapshot([
+            makeThread("one", {
+              pullRequests: [
+                makeLink(1466, null, {
+                  repository: "example/cloud",
+                  url: "https://github.com/example/cloud/pull/1466",
+                }),
+              ],
+            }),
+          ]),
+          summary: () =>
+            Effect.fail(
+              new PullRequestOperationError({
+                operation: "summary",
+                detail:
+                  "GraphQL: Could not resolve to a Repository with the name 'example/cloud'. (repository)",
+              }),
+            ),
+        });
+        yield* Effect.gen(function* () {
+          const reactor = yield* startAndSweep(fixture);
+          yield* sweepMinutes(fixture, reactor, 20);
+          assert.strictEqual((yield* Ref.get(fixture.summaryCalls)).length, 1);
+          assert.deepStrictEqual(
+            logs.warnings.map((warning) => warning.message),
+            ["pull request sync gave up"],
+          );
+          assert.deepInclude(logs.warnings[0]?.fields, {
+            key: "github.com/example/cloud#1466",
+            failures: 1,
+            permanent: true,
+          });
+        }).pipe(Effect.provide(fixture.layer.pipe(Layer.provide(logs.layer))));
+      }),
+    ),
+  );
+
+  it.effect("does not mark a pull request permanently dead when only its stack read 404s", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const logs = captureWarnings();
+        const fixture = yield* makeHarness({
+          snapshot: makeSnapshot([makeThread("one", { pullRequests: [makeLink(77)] })]),
+          stack: () =>
+            Effect.fail(
+              new PullRequestOperationError({
+                operation: "stack",
+                detail: "HTTP 404: Not Found",
+              }),
+            ),
+        });
+        yield* Effect.gen(function* () {
+          const reactor = yield* startAndSweep(fixture);
+          yield* sweepAgain(fixture, reactor);
+          assert.strictEqual((yield* Ref.get(fixture.summaryCalls)).length, 2);
+          assert.deepStrictEqual(
+            logs.warnings.map((warning) => warning.message),
+            ["pull request sync skipped", "pull request sync skipped"],
+          );
+        }).pipe(Effect.provide(fixture.layer.pipe(Layer.provide(logs.layer))));
+      }),
+    ),
+  );
+
+  it.effect(
+    "persists terminal NOT_FOUND state across restarts and resets on relink or explicit refresh",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(NOW));
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-pr-sync-state-" });
+          const storage = KeyValueStore.layerFileSystem(stateDir).pipe(
+            Layer.provide(NodeServices.layer),
+            Layer.orDie,
+          );
+
+          const invalidLink = makeLink(1466, null, {
+            repository: "example/cloud",
+            url: "https://github.com/example/cloud/pull/1466",
+          });
+          const validLink = makeLink(8);
+          const initialSnapshot = makeSnapshot([
+            makeThread("broken", { pullRequests: [invalidLink] }),
+            makeThread("healthy", { pullRequests: [validLink] }),
+          ]);
+
+          let invalidRecovers = false;
+          const summaryImpl = (input: PullRequestRef) =>
+            input.repository === "example/cloud" && !invalidRecovers
+              ? Effect.fail(
+                  new PullRequestOperationError({
+                    operation: "summary",
+                    detail:
+                      "GraphQL: Could not resolve to a Repository with the name 'example/cloud'. (repository)",
+                  }),
+                )
+              : Effect.succeed(makeSummary(input));
+
+          // Process 1: invalid PR fails once and is persisted as terminal; healthy PR syncs.
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const fixture = yield* makeHarness({
+                snapshot: initialSnapshot,
+                summary: summaryImpl,
+                keyValueStore: storage,
+              });
+              yield* Effect.gen(function* () {
+                const reactor = yield* startAndSweep(fixture);
+                yield* sweepMinutes(fixture, reactor, 5);
+                const invalidCalls = (yield* Ref.get(fixture.summaryCalls)).filter(
+                  (ref) => ref.repository === "example/cloud",
+                );
+                assert.strictEqual(invalidCalls.length, 1);
+                assert.isAtLeast((yield* Ref.get(fixture.syncCommands)).length, 1);
+              }).pipe(Effect.provide(fixture.layer));
+            }),
+          );
+
+          // Process 2 (simulated server restart): invalid PR must NOT be polled at all.
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const fixture = yield* makeHarness({
+                snapshot: initialSnapshot,
+                summary: summaryImpl,
+                keyValueStore: storage,
+              });
+              yield* Effect.gen(function* () {
+                const reactor = yield* startAndSweep(fixture);
+                yield* sweepMinutes(fixture, reactor, 10);
+                const calls = yield* Ref.get(fixture.summaryCalls);
+                assert.strictEqual(
+                  calls.filter((ref) => ref.repository === "example/cloud").length,
+                  0,
+                );
+                assert.isAtLeast(
+                  calls.filter((ref) => ref.repository === "owner/repository").length,
+                  1,
+                );
+
+                // Explicit refresh clears the persisted terminal state and retries.
+                invalidRecovers = true;
+                yield* reactor.requestSync({
+                  host: "github.com",
+                  repository: "example/cloud",
+                  number: 1466,
+                });
+                yield* Queue.take(fixture.snapshotReads);
+                yield* reactor.drain;
+                assert.strictEqual(
+                  (yield* Ref.get(fixture.summaryCalls)).filter(
+                    (ref) => ref.repository === "example/cloud",
+                  ).length,
+                  1,
+                );
+              }).pipe(Effect.provide(fixture.layer));
+            }),
+          );
+
+          // Process 3: after a successful refresh cleared the persisted state, it syncs normally.
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const fixture = yield* makeHarness({
+                snapshot: makeSnapshot([makeThread("broken", { pullRequests: [invalidLink] })]),
+                summary: summaryImpl,
+                keyValueStore: storage,
+              });
+              yield* Effect.gen(function* () {
+                yield* startAndSweep(fixture);
+                assert.strictEqual((yield* Ref.get(fixture.summaryCalls)).length, 1);
+              }).pipe(Effect.provide(fixture.layer));
+            }),
+          );
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "re-tries a persisted terminal PR across restart when its link fingerprint changes",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(NOW));
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-pr-sync-relink-" });
+          const storage = KeyValueStore.layerFileSystem(stateDir).pipe(
+            Layer.provide(NodeServices.layer),
+            Layer.orDie,
+          );
+
+          const failNotFound = () =>
+            Effect.fail(
+              new PullRequestOperationError({
+                operation: "summary",
+                detail: "Pull request not found. Check the PR number or URL and try again.",
+              }),
+            );
+
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const fixture = yield* makeHarness({
+                snapshot: makeSnapshot([makeThread("one", { pullRequests: [makeLink(99)] })]),
+                summary: failNotFound,
+                keyValueStore: storage,
+              });
+              yield* startAndSweep(fixture).pipe(Effect.provide(fixture.layer));
+              assert.strictEqual((yield* Ref.get(fixture.summaryCalls)).length, 1);
+            }),
+          );
+
+          // After restart with a newer `linkedAt` timestamp (relink), the persisted terminal entry resets.
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const fixture = yield* makeHarness({
+                snapshot: makeSnapshot([
+                  makeThread("one", {
+                    pullRequests: [makeLink(99, null, { linkedAt: "2026-08-29T00:00:00.000Z" })],
+                  }),
+                ]),
+                summary: failNotFound,
+                keyValueStore: storage,
+              });
+              yield* startAndSweep(fixture).pipe(Effect.provide(fixture.layer));
+              assert.strictEqual((yield* Ref.get(fixture.summaryCalls)).length, 1);
+            }),
+          );
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "persists transient backoff windows across restarts without permanently giving up",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(NOW));
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-pr-sync-backoff-" });
+          const storage = KeyValueStore.layerFileSystem(stateDir).pipe(
+            Layer.provide(NodeServices.layer),
+            Layer.orDie,
+          );
+          const snapshot = makeSnapshot([makeThread("one", { pullRequests: [makeLink(55)] })]);
+          const failTransient = () =>
+            Effect.fail(
+              new PullRequestOperationError({
+                operation: "summary",
+                detail: "HTTP 502: Bad Gateway",
+              }),
+            );
+
+          // Process 1: fails at t=0 (retryAt=1m) and t=1m (retryAt=3m).
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const fixture = yield* makeHarness({
+                snapshot,
+                summary: failTransient,
+                keyValueStore: storage,
+              });
+              yield* Effect.gen(function* () {
+                const reactor = yield* startAndSweep(fixture);
+                yield* sweepAgain(fixture, reactor);
+                assert.strictEqual((yield* Ref.get(fixture.summaryCalls)).length, 2);
+              }).pipe(Effect.provide(fixture.layer));
+            }),
+          );
+
+          // Process 2 restarts at t=1m: skips t=1m and t=2m, then retries at t=3m.
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const fixture = yield* makeHarness({
+                snapshot,
+                summary: failTransient,
+                keyValueStore: storage,
+              });
+              yield* Effect.gen(function* () {
+                const reactor = yield* startAndSweep(fixture);
+                assert.strictEqual((yield* Ref.get(fixture.summaryCalls)).length, 0);
+                yield* sweepAgain(fixture, reactor); // t=2m
+                assert.strictEqual((yield* Ref.get(fixture.summaryCalls)).length, 0);
+                yield* sweepAgain(fixture, reactor); // t=3m
+                assert.strictEqual((yield* Ref.get(fixture.summaryCalls)).length, 1);
+              }).pipe(Effect.provide(fixture.layer));
+            }),
+          );
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
   );
 });

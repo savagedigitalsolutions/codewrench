@@ -212,6 +212,8 @@ it.effect(
         ProjectionStore.ProjectionStoreV2.of({
           apply: () => Effect.void,
           getLimitRecoveryCandidates: () => Effect.die("unused getLimitRecoveryCandidates"),
+          getActiveRunCountsByProviderInstanceId: () =>
+            Effect.die("unused getActiveRunCountsByProviderInstanceId"),
           getShellSnapshot: () => Effect.die("unused getShellSnapshot"),
           countThreads: () => Effect.die("unused countThreads"),
           listProjectThreadIds: () => Effect.die("unused listProjectThreadIds"),
@@ -268,6 +270,7 @@ it.effect(
         ProviderSessionManager.ProviderSessionManagerV2,
         ProviderSessionManager.ProviderSessionManagerV2.of({
           shutdown: Effect.void,
+          renewTokenForOwner: () => Effect.void,
           open: () => Effect.die("unused open"),
           get: (providerSessionId) =>
             Effect.succeed(

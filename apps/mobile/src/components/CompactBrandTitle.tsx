@@ -25,6 +25,7 @@ export function brandTitleOffset(): number {
 export function CompactBrandTitle(
   props: {
     readonly allowFontScaling?: boolean;
+    readonly maxWidth?: number;
   } = {},
 ) {
   const stageLabel = resolveMobileStageLabel(Constants.expoConfig?.extra?.appVariant);
@@ -38,24 +39,31 @@ export function CompactBrandTitle(
       accessible
       role="heading"
       className="flex-row items-center gap-1.5"
-      style={[{ marginLeft: titleOffset }, Platform.OS === "android" && { gap: 5.25 * scale }]}
+      style={[
+        { marginLeft: titleOffset },
+        props.maxWidth !== undefined && { maxWidth: props.maxWidth, overflow: "hidden" },
+        Platform.OS === "android" && { gap: 5 * scale },
+      ]}
     >
       <Image
         accessibilityIgnoresInvertColors
         source={CLAW_MARK_SOURCE}
-        style={{ width: 24 * scale, height: 22 * scale }}
+        style={{ width: 22 * scale, height: 20 * scale, flexShrink: 0 }}
         resizeMode="contain"
       />
       <Text
         allowFontScaling={props.allowFontScaling}
+        numberOfLines={1}
+        adjustsFontSizeToFit
+        minimumFontScale={0.82}
         className="font-t3-bold text-foreground"
-        style={{ fontSize: 21 * scale, letterSpacing: -0.5 * scale }}
+        style={{ flexShrink: 1, fontSize: 19 * scale, letterSpacing: -0.45 * scale }}
       >
         CodeWrench
       </Text>
       {!stageLabel ? null : (
         <View
-          className="rounded-full bg-subtle px-1.5 py-0.5"
+          className="shrink-0 rounded-full bg-subtle px-1.5 py-0.5"
           style={
             Platform.OS === "android"
               ? { paddingHorizontal: 5.25 * scale, paddingVertical: 1.75 * scale }

@@ -1,7 +1,12 @@
 import * as NodeCrypto from "node:crypto";
-import type { ServerProvider } from "@t3tools/contracts";
+import {
+  type ProviderInstanceConfig,
+  ProviderInstanceId,
+  type ServerProvider,
+} from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -11,6 +16,9 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as KeyValueStore from "effect/unstable/persistence/KeyValueStore";
 import * as ServerConfig from "../config.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import { claudeUsesCustomEndpoint, isCustomOnlyClaudeModelList } from "./ClaudeEndpointScope.ts";
+import { mergeProviderInstanceEnvironment } from "./ProviderInstanceEnvironment.ts";
 
 const Record = Schema.Struct({
   reportedAt: Schema.Number,
@@ -62,6 +70,34 @@ const ANTIGRAVITY_3P_SCOPE = "antigravity:3p";
  * below this threshold before lifting a known-future-reset hold early.
  */
 const FUTURE_RESET_REFRESH_MAX_USED_PERCENT = 95;
+/**
+ * Finite cooldown ceiling applied when a custom-endpoint / self-hosted instance with no
+ * usage-window telemetry hits a usage-limit denial with no reset timestamp. Without a real
+ * usage-window probe, an unbounded `resetAt: null` hold would otherwise lock out the instance
+ * indefinitely.
+ */
+export const CUSTOM_ENDPOINT_UNKNOWN_RESET_TTL_MS = 2 * 60_000;
+
+const hasUsageWindowTelemetry = (provider: ServerProvider | undefined): boolean => {
+  const limits = provider?.usageLimits;
+  return limits !== undefined && !limits.unavailable && limits.windows.length > 0;
+};
+
+const isTelemetrylessCustomEndpoint = (
+  provider: ServerProvider | undefined,
+  instance: ProviderInstanceConfig | undefined,
+): boolean => {
+  if (hasUsageWindowTelemetry(provider)) return false;
+  const driver = provider?.driver ?? instance?.driver;
+  if (driver === "claudeAgent") {
+    const environment = mergeProviderInstanceEnvironment(instance?.environment, {});
+    if (claudeUsesCustomEndpoint(environment)) return true;
+    if (provider !== undefined && isCustomOnlyClaudeModelList(provider.driver, provider.models)) {
+      return true;
+    }
+  }
+  return false;
+};
 
 export const modelInScope = (model: string, scope: string) => {
   const normalized = model.toLowerCase().replace(/[^a-z0-9]+/g, "_");
@@ -244,7 +280,15 @@ export class ProviderQuotaStore extends Context.Service<
 const make = Effect.gen(function* () {
   const backing = yield* KeyValueStore.KeyValueStore;
   const sql = yield* Effect.serviceOption(SqlClient.SqlClient);
+  const settings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
   const lock = yield* Semaphore.make(1);
+  const instanceConfigFor = (id: string): Effect.Effect<ProviderInstanceConfig | undefined> =>
+    Option.isSome(settings)
+      ? settings.value.getSettings.pipe(
+          Effect.map((current) => current.providerInstances[ProviderInstanceId.make(id)]),
+          Effect.orElseSucceed(() => undefined),
+        )
+      : Effect.succeed(undefined as ProviderInstanceConfig | undefined);
   // The fingerprint/profile identifies the credential, not the editable display name.
   // Hash identity so emails and account IDs are never written in file names.
   const key = (id: string, provider?: ServerProvider) => {
@@ -357,6 +401,16 @@ const make = Effect.gen(function* () {
       const recordKey = scoped !== null ? identityKey : key(provider.instanceId);
       let stored = scoped ?? (yield* read(recordKey));
       const record = stored?.released ? null : stored;
+      const effectiveResetAt =
+        record === null
+          ? null
+          : record.resetAt !== null
+            ? record.resetAt
+            : isTelemetrylessCustomEndpoint(provider, yield* instanceConfigFor(provider.instanceId))
+              ? DateTime.formatIso(
+                  DateTime.makeUnsafe(record.reportedAt + CUSTOM_ENDPOINT_UNKNOWN_RESET_TTL_MS),
+                )
+              : null;
       const limits = provider.usageLimits;
       const rawWindows = limits?.windows ?? [];
       const applicable = rawWindows.filter((w) => windowAppliesToModels(provider, w.id));
@@ -371,7 +425,7 @@ const make = Effect.gen(function* () {
         Date.parse(limits.checkedAt) <= now &&
         activeWindows.length > 0;
       const hasFutureReset =
-        record !== null && record.resetAt !== null && Date.parse(record.resetAt) > now;
+        record !== null && effectiveResetAt !== null && Date.parse(effectiveResetAt) > now;
       const refreshCeiling = hasFutureReset ? FUTURE_RESET_REFRESH_MAX_USED_PERCENT : 100;
       // A model-scoped hold is only proven lifted by telemetry when every held scope actually
       // appears in the fresh snapshot; an account-wide window alone does not measure Fable.
@@ -395,7 +449,9 @@ const make = Effect.gen(function* () {
         wide.every((w) => w.usedPercent < 100);
       const lifted =
         record !== null &&
-        (refreshed || narrowed || (record.resetAt !== null && Date.parse(record.resetAt) <= now));
+        (refreshed ||
+          narrowed ||
+          (effectiveResetAt !== null && Date.parse(effectiveResetAt) <= now));
       if (record && lifted) {
         stored = {
           reportedAt: now,
@@ -407,12 +463,13 @@ const make = Effect.gen(function* () {
         yield* write(recordKey, stored);
       } else if (record && record.scope === undefined) {
         return {
-          eligibility: { blocked: true, resetAt: record.resetAt } satisfies QuotaEligibility,
+          eligibility: { blocked: true, resetAt: effectiveResetAt } satisfies QuotaEligibility,
           stored,
         };
       }
       // A model's stored limit still holds; the account's other models are read below.
-      const held = record?.scope !== undefined && !lifted ? record : null;
+      const held =
+        record?.scope !== undefined && !lifted ? { ...record, resetAt: effectiveResetAt } : null;
       // Stale exhaustion remains authoritative until its reset unless the owner explicitly
       // released the hold (reset credit, Check again, re-auth), in which case stale pre-release
       // telemetry is ignored until a strictly newer measurement arrives.
@@ -464,9 +521,17 @@ const make = Effect.gen(function* () {
         Effect.gen(function* () {
           const reportedAt = yield* Clock.currentTimeMillis;
           const scope = denialScope(provider, model, reportedAt, explicitScope);
+          const parsedResetAt = resetAt && Number.isFinite(Date.parse(resetAt)) ? resetAt : null;
+          const boundedResetAt =
+            parsedResetAt ??
+            (isTelemetrylessCustomEndpoint(provider, yield* instanceConfigFor(id))
+              ? DateTime.formatIso(
+                  DateTime.makeUnsafe(reportedAt + CUSTOM_ENDPOINT_UNKNOWN_RESET_TTL_MS),
+                )
+              : null);
           const encoded = yield* encodeRecord({
             reportedAt,
-            resetAt: resetAt && Number.isFinite(Date.parse(resetAt)) ? resetAt : null,
+            resetAt: boundedResetAt,
             ...(scope === undefined ? {} : { scope }),
           });
           yield* backing.set(key(id, provider), encoded);

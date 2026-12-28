@@ -16,6 +16,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 
+import * as AgentWorkspace from "../agents/AgentWorkspace.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProviderRegistry from "../provider/Services/ProviderRegistry.ts";
@@ -78,6 +79,10 @@ const layer = OrchestratorMcpService.layer.pipe(
   Layer.provide(ServerSettings.layerTest({ enableAgentCrossProjectAccess: true })),
   Layer.provide(
     Layer.mergeAll(
+      Layer.mock(AgentWorkspace.AgentWorkspace)({
+        list: Effect.succeed([]),
+        threadAgent: () => Effect.succeed(null),
+      }),
       Layer.mock(ThreadManagementService.ThreadManagementService)({
         getTimelinePage: () => Effect.succeed({ items: [], totalItems: 0, hasMore: false }),
         getThreadRecords: (threadId) =>

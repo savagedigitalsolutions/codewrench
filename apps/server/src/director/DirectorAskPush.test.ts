@@ -54,7 +54,11 @@ const makeServer = (stateRoot: string) => {
     ),
     Layer.provide(
       Layer.mock(DevicePush.DevicePush)({
-        sendSummary: (alert) => Effect.sync(() => void world.pushed.push(alert)),
+        sendSummary: (alert) =>
+          Effect.sync(() => {
+            world.pushed.push(alert);
+            return "sent" as const;
+          }),
       }),
     ),
     Layer.provide(ServerConfig.layerTest(process.cwd(), stateRoot)),
@@ -174,6 +178,64 @@ it.layer(NodeServices.layer)("DirectorAskPush", (it) => {
           after.world.pushed.map((alert) => alert.body),
           ["Asked while down? Refund the deposit."],
         );
+      }),
+    );
+
+    it.effect("does not repeat Team Inbox's open questions after a restart", () =>
+      Effect.gen(function* () {
+        const root = yield* tempRoot;
+        const externalBoard = (ids: ReadonlyArray<string> | null) =>
+          makeBoard({
+            items: [],
+            waitingOnYou: {
+              pullRequests: null,
+              ...(ids === null
+                ? {}
+                : {
+                    externalQuestions: ids.map((id) => ({
+                      id,
+                      lane: "inbox",
+                      question: `Question ${id}?`,
+                      clientName: id,
+                      clientMessage: null,
+                      proposedReply: null,
+                      channel: "EMAIL",
+                      subject: null,
+                      urgent: true,
+                      portalUrl: "https://portal.example.test/inbox",
+                      createdAt: "2026-12-26T18:00:00.000Z",
+                      ageMinutes: 5,
+                    })),
+                  }),
+              deferred: [],
+              caps: { perScan: 3, perDay: 10, open: 10 },
+              scannedAt: "2026-12-26T18:05:00.000Z",
+            },
+          });
+        const before = makeServer(root);
+        yield* before.check;
+        before.world.board = externalBoard(["old"]);
+        yield* before.check;
+        assert.equal(before.world.pushed.length, 1);
+
+        const after = makeServer(root);
+        // The board starts empty, then a scan runs whose read of the questions failed.
+        yield* after.check;
+        after.world.board = externalBoard(null);
+        yield* after.check;
+        after.world.board = externalBoard(["old", "new"]);
+        yield* after.check;
+        assert.deepEqual(
+          after.world.pushed.map((alert) => alert.body),
+          ["Question new?"],
+        );
+
+        // Read and closed is known, so the same question asked again alerts again.
+        after.world.board = externalBoard([]);
+        yield* after.check;
+        after.world.board = externalBoard(["old"]);
+        yield* after.check;
+        assert.equal(after.world.pushed.length, 2);
       }),
     );
 

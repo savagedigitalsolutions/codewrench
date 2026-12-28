@@ -446,3 +446,36 @@ it("matches the native cumulative transcript at every step of the shared Apple t
   helper().say({ type: "final", text: trace.at(-1)!.expected });
   await expect(stopped).resolves.toBe(trace.at(-1)!.expected);
 });
+
+it("keeps untimed speech when Apple resets after a short breath before the silence signal", async () => {
+  const { dictation, helper, events } = setup();
+  const started = dictation.start();
+  helper().say({ type: "ready" });
+  await started;
+  const segment = (revision: number, text: string) => ({
+    type: "segment",
+    sessionId: "s",
+    segmentId: "0",
+    revision,
+    text,
+    final: false,
+  });
+  const voiced = { type: "level", rms: 0.09 };
+  helper().say(voiced, segment(1, "Keep this sentence."));
+  for (let i = 0; i < 7; i++) helper().say({ type: "level", rms: 0.001 });
+  helper().say(voiced, segment(2, "Now"));
+  expect(events.at(-1)).toEqual({ type: "partial", text: "Keep this sentence. Now" });
+  helper().say(
+    segment(3, "Now continue."),
+    segment(4, "Keep this sentence. Now continue."),
+    segment(5, "Now continue please."),
+  );
+  expect(events.at(-1)).toEqual({
+    type: "partial",
+    text: "Keep this sentence. Now continue please.",
+  });
+  expect(events.some((e) => e.type === "silence")).toBe(false);
+  const stopped = dictation.stop();
+  helper().say({ type: "final", text: "Now continue please." });
+  await expect(stopped).resolves.toBe("Keep this sentence. Now continue please.");
+});

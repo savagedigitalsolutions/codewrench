@@ -1,6 +1,8 @@
 import { describeSchedule } from "@t3tools/client-runtime/operations/agent-goals";
 import {
   TASK_SECTIONS,
+  notNowKey,
+  splitNotNow,
   stopTarget,
   taskCardActions,
   type AgentTasksState,
@@ -63,6 +65,8 @@ const EMPTY_ROWS: TaskRows = {
   completed: [],
 };
 
+const EMPTY_NOT_NOW: ReadonlySet<string> = new Set();
+
 /** One list from each environment's stream, in the order the environments are shown. */
 export function mergeEnvironmentTasks(environments: ReadonlyArray<EnvironmentTasks>): MergedTasks {
   const showMachine = environments.length > 1;
@@ -114,6 +118,50 @@ export function mergeEnvironmentTasks(environments: ReadonlyArray<EnvironmentTas
 /** A card's stable identity across machines: two environments can both have `thread:<id>`. */
 export const taskRowKey = (row: TaskRow): string =>
   `${row.environmentId}|${row.item.key}|${row.item.request?.id ?? row.item.checkInId ?? ""}`;
+
+/**
+ * The server-synced `notNow` dismissal key for a `needs-you` item, matching Desktop's Agents tab
+ * (`notNowKey(item)` from `@t3tools/client-runtime/operations/agent-tasks`).
+ */
+export function taskNotNowKey(item: AgentTaskItem): string | null {
+  if (item.section !== "needs-you") return null;
+  const candidate =
+    "notNowKey" in item && typeof item.notNowKey === "string"
+      ? item.notNowKey.trim()
+      : notNowKey(item).trim();
+  return candidate.length > 0 && candidate !== "|" ? candidate : null;
+}
+
+/**
+ * Splits merged `needs-you` rows into active (`shown`) and put-off (`later`) rows using each row's
+ * own environment `notNow` set so dismissals never leak across machines.
+ */
+export function splitTaskRowsNotNow(
+  rows: ReadonlyArray<TaskRow>,
+  notNowByEnvironment: ReadonlyMap<EnvironmentId, ReadonlySet<string>>,
+): { readonly shown: TaskRow[]; readonly later: TaskRow[] } {
+  const shown: TaskRow[] = [];
+  const later: TaskRow[] = [];
+  for (const row of rows) {
+    const keys = notNowByEnvironment.get(row.environmentId) ?? EMPTY_NOT_NOW;
+    if (keys.size === 0) {
+      shown.push(row);
+      continue;
+    }
+    const explicitKey =
+      "notNowKey" in row.item && typeof row.item.notNowKey === "string"
+        ? row.item.notNowKey.trim()
+        : null;
+    const isPutOff =
+      explicitKey !== null ? keys.has(explicitKey) : splitNotNow([row.item], keys).later.length > 0;
+    if (isPutOff) {
+      later.push(row);
+    } else {
+      shown.push(row);
+    }
+  }
+  return { shown, later };
+}
 
 /** What a card offers from the phone. Retry and plan approval stay in the thread for now. */
 export type MobileTaskAction =
@@ -224,7 +272,7 @@ export function taskWhen(item: AgentTaskItem, now: number): string | null {
             : Date.parse(schedule.nextRunAt) <= now
               ? "Due now"
               : `Next run in ${span(Date.parse(schedule.nextRunAt) - now)}`;
-    return cadence ? `${next} · ${cadence}` : next;
+    return cadence ? `${next} \u00b7 ${cadence}` : next;
   }
   if (item.pausedForLimit) return "Paused until the usage limit resets";
   const at = (iso: string | null) => {

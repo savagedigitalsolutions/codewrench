@@ -1,4 +1,9 @@
-import type { EnvironmentId, WorkbenchAgentGoal, WorkspaceAgent } from "@t3tools/contracts";
+import {
+  describeScheduledTaskRunNow,
+  type EnvironmentId,
+  type WorkbenchAgentGoal,
+  type WorkspaceAgent,
+} from "@t3tools/contracts";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -153,24 +158,29 @@ function ConnectedSchedules({
       setBusy(null);
       return;
     }
-    const result =
-      action === "runNow"
-        ? await runNow({ environmentId, input: { id: row.taskId as never } })
-        : await setEnabled({
-            environmentId,
-            input: { id: row.taskId as never, enabled: action === "resume" },
-          });
+    if (action === "runNow") {
+      const result = await runNow({ environmentId, input: { id: row.taskId as never } });
+      setBusy(null);
+      if (result._tag === "Failure") {
+        if (!isAtomCommandInterrupted(result))
+          fail(row.key, squashAtomCommandFailure(result), false);
+        return;
+      }
+      setNotice({
+        key: row.key,
+        kind: "info",
+        text: result.value.message ?? describeScheduledTaskRunNow(result.value.task).message,
+      });
+      return;
+    }
+    const result = await setEnabled({
+      environmentId,
+      input: { id: row.taskId as never, enabled: action === "resume" },
+    });
     setBusy(null);
     if (result._tag === "Failure") {
       if (!isAtomCommandInterrupted(result)) fail(row.key, squashAtomCommandFailure(result), false);
       return;
-    }
-    if (action === "runNow") {
-      setNotice({
-        key: row.key,
-        kind: "info",
-        text: "Started. The result shows here when it finishes.",
-      });
     }
   };
 

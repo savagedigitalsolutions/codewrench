@@ -41,6 +41,7 @@ import { layer as threadTitleRegenerationServiceLayer } from "./ThreadTitleRegen
 import { layer as providerEventIngestorLayer } from "./ProviderEventIngestor.ts";
 import { layer as providerSessionManagerLayer } from "./ProviderSessionManager.ts";
 import { layer as providerRuntimeRecoveryLayer } from "./ProviderRuntimeRecoveryService.ts";
+import { restartResumePacerLayer } from "./RestartContinuation.ts";
 import { layer as providerSwitchServiceLayer } from "./ProviderSwitchService.ts";
 import { layer as providerTurnControlServiceLayer } from "./ProviderTurnControlService.ts";
 import { layer as providerTurnStartServiceLayer } from "./ProviderTurnStartService.ts";
@@ -125,6 +126,7 @@ const providerSessionManagerProvided = providerSessionManagerLayer.pipe(
       idAllocatorLayer,
       providerEventIngestorProvided,
       projectionStoreLayer,
+      ModelGuide.layer,
     ),
   ),
 );
@@ -155,6 +157,7 @@ const providerTurnStartServiceProvided = providerTurnStartServiceLayer.pipe(
       providerAuthServiceProvided,
       runExecutionServiceProvided,
       runtimePolicyProvided,
+      ModelGuide.layer,
     ),
   ),
 );
@@ -331,7 +334,7 @@ export const OrchestrationV2ProductionLayerLive = Layer.mergeAll(
   threadLifecycleProvided,
   scheduledTaskProvided,
   UsageLimitRecoveryWorker.workerLive.pipe(
-    Layer.provide(Layer.mergeAll(projectionStoreLayer, threadManagementProvided)),
+    Layer.provide(Layer.mergeAll(projectionStoreLayer, threadManagementProvided, ModelGuide.layer)),
   ),
   StuckStartingRunSweep.workerLive.pipe(
     Layer.provide(Layer.mergeAll(eventSinkProvided, idAllocatorLayer, threadManagementProvided)),
@@ -341,5 +344,6 @@ export const OrchestrationV2ProductionLayerLive = Layer.mergeAll(
 ).pipe(
   Layer.provideMerge(Scheduler.layerHeld),
   Layer.provideMerge(providerContinuationGateLayerHeld),
+  Layer.provideMerge(restartResumePacerLayer()),
   Layer.provideMerge(OrchestrationEventInfrastructureLayerLive),
 );

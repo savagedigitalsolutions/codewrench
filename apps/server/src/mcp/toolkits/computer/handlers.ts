@@ -193,7 +193,7 @@ export const ComputerToolkitHandlersLive = ComputerToolkit.toLayer({
       const { agentId, scope } = yield* callingAgent;
       McpGuardrails.recordVaultToolUse(scope, "vault_fill");
       const computers = yield* ComputerService;
-      if (computers.humanInControl(agentId)) {
+      if (!computers.agentMayAct(agentId)) {
         return yield* refuse(
           "The owner has control of your computer. Wait until they hand it back.",
         );

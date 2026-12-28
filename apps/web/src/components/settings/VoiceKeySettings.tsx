@@ -8,6 +8,9 @@ import { Button } from "../ui/button";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
 import { keybindingFromKeyboardEvent } from "./KeybindingsSettings.logic";
+import { ComputerTrustSettings } from "./ComputerTrustSettings";
+import { LocalDirectorSettings } from "./LocalDirectorSettings";
+import { MacSetup } from "./MacSetup";
 import { SettingsRow } from "./settingsLayout";
 import { searchableSetting } from "./settingsSearch";
 import { useScopedSettings, useUpdateScopedSettings } from "./useScopedSettings";
@@ -33,16 +36,22 @@ export function VoiceKeySettings() {
   const shortcutLabel = formatShortcutLabel(shortcut, navigator.platform);
 
   // Asked again whenever the key changes, and when the user comes back from System Settings.
-  const [status, setStatus] = useState<DesktopVoiceKeyStatus | null>(null);
+  const binding = JSON.stringify([key, mode, shortcutLabel]);
+  const [checked, setChecked] = useState<{ binding: string; status: DesktopVoiceKeyStatus } | null>(
+    null,
+  );
+  const status = checked?.binding === binding ? checked.status : null;
   useEffect(() => {
     let current = true;
     const read = () =>
       void window.desktopBridge
         ?.getVoiceKeyStatus?.()
         .then((next) => {
-          if (current) setStatus(next);
+          if (current) setChecked({ binding, status: next });
         })
-        .catch(() => undefined);
+        .catch(() => {
+          if (current) setChecked(null);
+        });
     // The desktop app applies a new key a moment after the setting is saved.
     const settle = setTimeout(read, 400);
     window.addEventListener("focus", read);
@@ -51,7 +60,7 @@ export function VoiceKeySettings() {
       clearTimeout(settle);
       window.removeEventListener("focus", read);
     };
-  }, [key, mode, shortcutLabel]);
+  }, [binding]);
 
   const [recording, setRecording] = useState(false);
   const [recordError, setRecordError] = useState<string | null>(null);
@@ -87,6 +96,13 @@ export function VoiceKeySettings() {
 
   return (
     <>
+      {isMac && window.desktopBridge?.getSnapShotState && window.desktopBridge.setupSnapShot ? (
+        <SettingsRow
+          {...searchableSetting("mac-setup")}
+          description="Review Mac control permissions and see your voice key."
+          control={<MacSetup voiceKey={key} mode={mode} shortcut={shortcut} status={status} />}
+        />
+      ) : null}
       <SettingsRow
         {...searchableSetting("voice-key")}
         description={
@@ -221,6 +237,8 @@ export function VoiceKeySettings() {
           />
         </>
       ) : null}
+      <LocalDirectorSettings />
+      <ComputerTrustSettings />
     </>
   );
 }

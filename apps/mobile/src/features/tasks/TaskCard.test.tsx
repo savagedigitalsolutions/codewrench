@@ -81,6 +81,7 @@ vi.mock("../../state/entities", () => ({
 }));
 vi.mock("../../state/server", () => ({
   serverEnvironment: {
+    agentApprovalsAnswer: "agentApprovalsAnswer",
     agentCheckInsReview: "agentCheckInsReview",
     agentTasksComplete: "agentTasksComplete",
     agentTasksReopen: "agentTasksReopen",
@@ -147,7 +148,12 @@ afterEach(async () => {
 
 async function render(
   item: AgentTaskItem,
-  options: { readonly result?: string | null; readonly environmentLabel?: string } = {},
+  options: {
+    readonly result?: string | null;
+    readonly environmentLabel?: string;
+    readonly onNotNow?: () => void;
+    readonly onBringBack?: () => void;
+  } = {},
 ) {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const onHandled = vi.fn();
@@ -162,6 +168,8 @@ async function render(
         result={options.result ?? null}
         onHandled={onHandled}
         onOpen={onOpen}
+        onNotNow={options.onNotNow}
+        onBringBack={options.onBringBack}
       />,
     );
   });
@@ -370,10 +378,70 @@ describe("TaskCard", () => {
   });
 
   it("shows what you did instead of its buttons", async () => {
-    await render(approval(), { result: "Approved" });
+    const onNotNow = vi.fn();
+    await render(approval(), { result: "Approved", onNotNow });
     expect(text()).toContain("Approved");
     expect(text()).not.toContain("Approval waiting");
     expect(renderer!.root.findAllByType("button")).toHaveLength(0);
+  });
+
+  it("offers Not Now and Bring Back on needs-you cards without colliding with spend Deny", async () => {
+    const onNotNow = vi.fn();
+    const { onHandled } = await render(
+      taskItem({
+        section: "needs-you",
+        need: "approval",
+        access: {
+          kind: "spend",
+          requestId: "spend-1",
+          service: "Stripe",
+          url: null,
+          amountUsd: 15,
+          reason: "Test charge",
+        },
+      }),
+      { onNotNow },
+    );
+
+    expect(buttons("Approve $15.00: Fix the login page")).toHaveLength(1);
+    await press("Not now: Fix the login page");
+    expect(onNotNow).toHaveBeenCalledOnce();
+    expect(calls.log).toEqual([]);
+
+    await press("Deny: Fix the login page");
+    expect(calls.log).toEqual([
+      {
+        command: "agentApprovalsAnswer",
+        value: {
+          environmentId,
+          input: { _tag: "spend", id: "spend-1", decision: "deny" },
+        },
+      },
+    ]);
+    expect(onHandled).toHaveBeenCalledWith("Denied");
+
+    const onBringBack = vi.fn();
+    await render(approval(), { onBringBack });
+    await press("Bring back: Fix the login page");
+    expect(onBringBack).toHaveBeenCalledOnce();
+
+    const signIn = await render(
+      taskItem({
+        section: "needs-you",
+        need: "approval",
+        access: {
+          kind: "sign-in",
+          requestId: "signin-1",
+          service: "GitHub",
+          url: "https://github.com/login",
+          amountUsd: null,
+          reason: "Authenticate CLI",
+        },
+      }),
+    );
+    expect(buttons("Dismiss: Fix the login page")).toHaveLength(1);
+    await press("Done: Fix the login page");
+    expect(signIn.onHandled).toHaveBeenCalledWith("Done");
   });
 
   it("renders inline thread title and latest assistant preview while keeping Open accessible", async () => {
@@ -419,5 +487,21 @@ describe("TaskCard", () => {
     const fullText = text();
     expect(fullText.split("Fix the login page")).toHaveLength(2);
     expect(fullText.split("Waiting for approval to run tests")).toHaveLength(2);
+  });
+
+  it("renders the pull request middle-dot separator instead of a literal escape sequence", async () => {
+    await render(
+      taskItem({
+        pullRequest: {
+          number: 421,
+          title: "Cross-device sidebar & Needs You parity",
+          url: "https://github.com/savagedigitalsolutions/codewrench/pull/421",
+          state: "open",
+          updatedAt: "2026-10-24T10:00:00.000Z",
+        },
+      }),
+    );
+    expect(text()).toContain("PR # 421 · Cross-device sidebar & Needs You parity");
+    expect(text()).not.toContain("\\u00b7");
   });
 });

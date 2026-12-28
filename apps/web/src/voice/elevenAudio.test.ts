@@ -37,3 +37,33 @@ it("stops a microphone permission result that arrives after hangup", async () =>
   expect(close).toHaveBeenCalledTimes(1);
   expect(addModule).not.toHaveBeenCalled();
 });
+
+it("counts natural playback completion but ignores ended events after interruption", () => {
+  class Source extends EventTarget {
+    connect = vi.fn();
+    disconnect = vi.fn();
+    start = vi.fn();
+    stop = vi.fn();
+  }
+  const first = new Source();
+  const second = new Source();
+  vi.stubGlobal(
+    "AudioContext",
+    class {
+      currentTime = 0;
+      createBuffer = () => ({ duration: 1, copyToChannel: vi.fn() });
+      createBufferSource = vi.fn().mockReturnValueOnce(first).mockReturnValueOnce(second);
+      close = vi.fn();
+    },
+  );
+  const audio = createElevenAudio();
+  const complete = vi.fn();
+  audio.play("AAA=", 24000, complete);
+  audio.interrupt();
+  first.dispatchEvent(new Event("ended"));
+  expect(complete).not.toHaveBeenCalled();
+  audio.play("AAA=", 24000, complete);
+  second.dispatchEvent(new Event("ended"));
+  expect(complete).toHaveBeenCalledOnce();
+  audio.dispose();
+});

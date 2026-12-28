@@ -18,6 +18,8 @@ export interface ConnectedEnvironmentSummary {
   readonly connectionState: EnvironmentConnectionPhase;
   readonly connectionError: string | null;
   readonly connectionErrorTraceId: string | null;
+  /** True when the environment refused the saved credential (pairing expired). */
+  readonly credentialRejected?: boolean;
 }
 
 export interface SelectedThreadRef {

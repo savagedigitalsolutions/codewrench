@@ -17,11 +17,7 @@ import {
 } from "../composerDraftStore";
 import { newDraftId, newThreadId } from "../lib/utils";
 import { orderItemsByPreferredIds } from "../components/Sidebar.logic";
-import {
-  deriveLogicalProjectKeyFromSettings,
-  getProjectOrderKey,
-  selectProjectGroupingSettings,
-} from "../logicalProject";
+import { deriveLogicalProjectKeyFromSettings, getProjectOrderKey } from "../logicalProject";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { readProjects, readThreadShell, useProjects, useThreadShell } from "../state/entities";
 import {
@@ -33,7 +29,9 @@ import { readT3ProjectFile } from "../lib/t3ProjectFileDefaults";
 import { environmentServerConfigsAtom } from "../state/server";
 import { resolveThreadRouteTarget } from "../threadRoutes";
 import { legacyProjectCwdPreferenceKey, useUiStateStore } from "../uiStateStore";
-import { useClientSettings } from "./useSettings";
+import { useProjectGroupingSettings } from "./useSettings";
+import { useWorkbenchStore } from "../components/workbench/workbenchStore";
+import { showRoutedPage } from "../components/workbench/workspaceNavigation";
 
 interface NewThreadWorkspaceOptions {
   branch?: string | null;
@@ -56,7 +54,7 @@ function pickExplicitWorkspaceOptions(options: NewThreadWorkspaceOptions | undef
 
 export function useNewThreadHandler() {
   const environmentServerConfigs = useAtomValue(environmentServerConfigsAtom);
-  const projectGroupingSettings = useClientSettings(selectProjectGroupingSettings);
+  const projectGroupingSettings = useProjectGroupingSettings();
   const router = useRouter();
   const getCurrentRouteTarget = useCallback(() => {
     const currentRouteParams = router.state.matches[router.state.matches.length - 1]?.params ?? {};
@@ -73,12 +71,21 @@ export function useNewThreadHandler() {
         startFromOrigin?: boolean;
         replace?: boolean;
         fresh?: boolean;
+        /** Set when the draft follows from something else, so the page the user is on stays. */
+        keepsView?: boolean;
         onDraftCreated?: (draft: { draftId: DraftId; threadId: ThreadId }) => void;
       },
       // Which draft the thread ended up in, so a caller that has something to put in it — a
       // prepared checkout, a task to write — addresses that one rather than looking the project
       // up again and finding whichever draft it happens to hold.
     ): Promise<{ draftId: DraftId; threadId: ThreadId } | null> => {
+      // Only once the draft is certain to open: every path below can still give up.
+      // Opening one can wait on the project's settings, so a page picked meanwhile wins.
+      const requestingMode = useWorkbenchStore.getState().mode;
+      const showDraft = () => {
+        if (!options?.keepsView && useWorkbenchStore.getState().mode === requestingMode)
+          showRoutedPage();
+      };
       const projects = readProjects();
       const targetServerSettings =
         environmentServerConfigs.get(projectRef.environmentId)?.settings ?? DEFAULT_SERVER_SETTINGS;
@@ -248,6 +255,7 @@ export function useNewThreadHandler() {
             const investedMeanwhile = composerDraftHasUserContent(
               getComposerDraft(emptyStoredDraftThread.draftId),
             );
+            if (openedMeanwhile) showDraft();
             if (openedMeanwhile || promotedMeanwhile || remappedMeanwhile || investedMeanwhile) {
               return null;
             }
@@ -317,8 +325,10 @@ export function useNewThreadHandler() {
             routeTargetAfterWrites?.kind === "draft" &&
             routeTargetAfterWrites.draftId === emptyStoredDraftThread.draftId
           ) {
+            showDraft();
             return opened;
           }
+          showDraft();
           await router.navigate({
             to: "/draft/$draftId",
             params: { draftId: emptyStoredDraftThread.draftId },
@@ -353,6 +363,7 @@ export function useNewThreadHandler() {
           interactionMode: latestActiveDraftThread.interactionMode,
           ...pickExplicitWorkspaceOptions(options),
         });
+        showDraft();
         return Promise.resolve({
           draftId: currentRouteTarget.draftId,
           threadId: latestActiveDraftThread.threadId,
@@ -397,6 +408,7 @@ export function useNewThreadHandler() {
             interactionMode: racedDraft.interactionMode,
             ...pickExplicitWorkspaceOptions(options),
           });
+          showDraft();
           await router.navigate({
             to: "/draft/$draftId",
             params: { draftId: racedDraft.draftId },
@@ -428,6 +440,7 @@ export function useNewThreadHandler() {
           setModelSelection(draftId, modelSelectionOverride, { replaceOptions: true });
         }
         options?.onDraftCreated?.({ draftId, threadId });
+        showDraft();
         await router.navigate({
           to: "/draft/$draftId",
           params: { draftId },

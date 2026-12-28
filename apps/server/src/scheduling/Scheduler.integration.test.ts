@@ -87,7 +87,11 @@ it.effect.each(["on time", "after restart"])(
       const commands = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
       const receipts = yield* Queue.unbounded<"task" | "retry">();
       const dependencies = Layer.mergeAll(
-        Layer.mock(AgentWorkspace.AgentWorkspace)({ list: Effect.succeed([]) }),
+        Layer.mock(AgentWorkspace.AgentWorkspace)({
+          list: Effect.succeed([]),
+          // A regular user conversation has no lane, including after restart.
+          threadAgent: () => Effect.succeed(null),
+        }),
         NodeCrypto.layer,
         Layer.mock(ThreadLaunchService.ThreadLaunchService)({
           launch: () =>
@@ -110,6 +114,7 @@ it.effect.each(["on time", "after restart"])(
             Ref.get(current).pipe(
               Effect.map((shell) => (shell.status === "failed" ? [shell] : [])),
             ),
+          getActiveRunCountsByProviderInstanceId: () => Effect.succeed(new Map()),
         }),
         Layer.mock(ServerSettings.ServerSettingsService)({
           getSettings: Effect.succeed(DEFAULT_SERVER_SETTINGS),

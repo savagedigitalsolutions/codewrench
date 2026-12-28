@@ -1,7 +1,6 @@
 import { useMemo } from "react";
 
-import { useClientSettings } from "../../hooks/useSettings";
-import { selectProjectGroupingSettings } from "../../logicalProject";
+import { useProjectGroupingSettings } from "../../hooks/useSettings";
 import { buildSidebarProjectSnapshots } from "../../sidebarProjectGrouping";
 import { useEnvironments, usePrimaryEnvironmentId } from "../../state/environments";
 import { useProjects } from "../../state/entities";
@@ -9,7 +8,7 @@ import { useProjects } from "../../state/entities";
 /** Settings uses the same logical projects as the sidebar, sorted by display name. */
 export function useSettingsProjectGroups() {
   const projects = useProjects();
-  const settings = useClientSettings(selectProjectGroupingSettings);
+  const settings = useProjectGroupingSettings();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const { environments } = useEnvironments();
   return useMemo(() => {

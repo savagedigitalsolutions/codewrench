@@ -8,6 +8,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as AgentWorkspace from "../agents/AgentWorkspace.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
 import * as UsageService from "../usage/UsageService.ts";
 import type { ModelRate } from "../usage/usagePricing.ts";
 import * as DirectorStore from "./DirectorStore.ts";
@@ -140,5 +141,66 @@ describe("DirectorTurnSpend", () => {
       assert.equal(lanes.get("sales"), 0.02);
       assert.equal(lanes.get("director"), 0.02);
     }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("charges $0 for subscription goal wakes when ServerSettingsService is provided", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(time));
+      const agents = yield* AgentWorkspace.AgentWorkspace;
+      yield* agents.saveGoals({ agent: agent("sales", "goal-1"), expectedRevision: 0 });
+      const store = yield* DirectorStore.DirectorStore;
+      yield* store.command({ _tag: "lane.update", agentId: "sales", dailyCapUsd: 0.01 }, "owner");
+      const spend = yield* DirectorTurnSpend.DirectorTurnSpend;
+
+      assert.isTrue(yield* spend.handleRunUpdate(run("run-wake")));
+
+      const board = yield* store.board;
+      assert.equal(board.spentTodayUsd, 0);
+      assert.equal(board.lanes.find((lane) => lane.agentId === "sales")?.spentTodayUsd, 0);
+    }).pipe(
+      Effect.provide(
+        DirectorTurnSpend.layer.pipe(
+          Layer.provideMerge(DirectorStore.layer),
+          Layer.provideMerge(AgentWorkspace.layer),
+          Layer.provide(
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadRecords: (threadId, _kinds, filter) => {
+                const runId = threadId.replace(/^thread-/, "");
+                const wanted = (filter as { messageIds?: ReadonlyArray<string> } | undefined)
+                  ?.messageIds;
+                const message = userMessages[runId];
+                return Effect.succeed({
+                  messages:
+                    message !== undefined && wanted?.includes(message.id)
+                      ? [{ ...message, role: "user", runId, text: "", streaming: false }]
+                      : [],
+                  runs: [
+                    {
+                      id: runId,
+                      providerInstanceId: "codex",
+                      modelSelection: { instanceId: "codex", model: "priced" },
+                    },
+                  ],
+                  attempts: [{ id: `attempt-${runId}`, runId }],
+                  providerTurns: [
+                    {
+                      runAttemptId: `attempt-${runId}`,
+                      answeringModel: "priced",
+                      turnTokenUsage: { inputTokens: 10_000, outputTokens: 5_000 },
+                    },
+                  ],
+                } as never);
+              },
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(UsageService.UsageService)({ modelRates: Effect.succeed(() => rate) }),
+          ),
+          Layer.provide(ServerSettingsService.layerTest({})),
+          Layer.provideMerge(NodeCrypto.layer),
+          Layer.provideMerge(SqlitePersistenceMemory),
+        ),
+      ),
+    ),
   );
 });

@@ -13,6 +13,7 @@ import {
   agentStateFindings,
   failureSpikeFindings,
   goalInitiatives,
+  goalPlannerAsk,
   goalsNeedingSteps,
   parsePullRequestAnswer,
   pullRequestQuery,
@@ -107,6 +108,20 @@ describe("stopped conversations", () => {
       thread({ id: "old", latestRunCompletedAt: NOW - 5 * 24 * HOUR }),
     ];
     expect(keys(stoppedThreadFindings(skipped, NOW))).toEqual([]);
+  });
+
+  it("excludes private conversations before counting failures or quoting examples", () => {
+    const failure = { latestRunCompletedAt: NOW - HOUR };
+    const normal = thread(failure);
+    const hidden = [
+      thread({ ...failure, id: "agent:org:finance-admin" }),
+      thread({ ...failure, id: "director-worker:wake:agent-goal:org:finance-admin:123:scheduled" }),
+      thread({ ...failure, id: "director-planner:org:finance-admin:local" }),
+    ];
+    expect(keys(stoppedThreadFindings([...hidden, normal], NOW))).toEqual([
+      "thread:thread-1:stopped",
+    ]);
+    expect(keys(failureSpikeFindings([...hidden, normal], NOW, 2))).toEqual([]);
   });
 
   it("raises one health problem when many conversations fail the same way within an hour", () => {
@@ -293,6 +308,8 @@ describe("health", () => {
       { ...task, id: "scheduled-task:2", lastRunStatus: "succeeded" },
       { ...task, id: "scheduled-task:3", enabled: false },
       { ...task, id: "agent-goal:g1" },
+      { ...task, id: "bound", threadId: "agent:org:finance-admin" },
+      { ...task, id: "remembered", threadId: null, runThreadId: "agent:org:finance-admin" },
       { ...task, id: "scheduled-task:4", lastRunStatus: "blocked" },
     ]);
     expect(keys(scan)).toEqual(["schedule:scheduled-task:1", "schedule:scheduled-task:4"]);
@@ -328,6 +345,14 @@ describe("health", () => {
         status: "error",
         authStatus: "authenticated",
         message: "429",
+      },
+      {
+        instanceId: "anthropic-api",
+        enabled: true,
+        status: "warning",
+        authStatus: "unauthenticated",
+        message: null,
+        inUse: false,
       },
     ]);
     expect(keys(scan)).toEqual(["provider:codex", "provider:gemini"]);
@@ -369,6 +394,59 @@ describe("probes", () => {
     expect(finding.key).toBe("probe:sites:site:example.com");
     expect(finding.acceptance.map((spec) => spec.kind)).toEqual(["url", "source_cleared"]);
     expectStartsOnItsOwn(finding);
+  });
+
+  it("keeps GitHub URLs and link fields in spec instead of emitting unauthenticated URL gates", () => {
+    const prUrl = "https://github.com/example/staff-mobile/pull/299";
+    const fromUrl = healthProbeFinding("pr-ci", {
+      id: "pr:example/staff-mobile#299",
+      title: "CI failed on PR #299",
+      url: prUrl,
+    });
+    expect(fromUrl.acceptance).toEqual([
+      { kind: "source_cleared", target: "probe:pr-ci:pr:example/staff-mobile#299" },
+    ]);
+    expect(fromUrl.spec).toContain(`Reference: ${prUrl}`);
+    expectStartsOnItsOwn(fromUrl);
+
+    const fromSubdomain = healthProbeFinding("pr-ci", {
+      id: "pr:savagedigitalsolutions/codewrench#442",
+      title: "CI failed on PR #442",
+      url: "https://www.github.com/savagedigitalsolutions/codewrench/pull/442",
+    });
+    expect(fromSubdomain.acceptance.map((spec) => spec.kind)).toEqual(["source_cleared"]);
+    expect(fromSubdomain.spec).toContain(
+      "Reference: https://www.github.com/savagedigitalsolutions/codewrench/pull/442",
+    );
+
+    const fromLink = healthProbeFinding("pr-ci", {
+      id: "pr:savagedigitalsolutions/codewrench#443",
+      title: "CI failed on PR #443",
+      link: prUrl,
+      url: prUrl,
+    });
+    expect(fromLink.acceptance.map((spec) => spec.kind)).toEqual(["source_cleared"]);
+    expect(
+      fromLink.spec.match(
+        new RegExp(`Reference: ${prUrl.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, "g"),
+      ),
+    ).toHaveLength(1);
+    expectStartsOnItsOwn(fromLink);
+
+    const publicWithLink = healthProbeFinding("sites", {
+      id: "site:status-page",
+      title: "Status page degraded",
+      url: "https://example.github.io/status",
+      link: "https://github.com/savagedigitalsolutions/codewrench/pull/444",
+    });
+    expect(publicWithLink.acceptance).toEqual([
+      { kind: "url", target: "https://example.github.io/status" },
+      { kind: "source_cleared", target: "probe:sites:site:status-page" },
+    ]);
+    expect(publicWithLink.spec).toContain(
+      "Reference: https://github.com/savagedigitalsolutions/codewrench/pull/444",
+    );
+    expectStartsOnItsOwn(publicWithLink);
   });
 
   it("turns a lead into research and a staged draft checked in code, never a send", () => {
@@ -517,6 +595,16 @@ describe("goals", () => {
     ...overrides,
   });
 
+  it("keeps private owners and standing goal IDs out of initiatives and planner text", () => {
+    const hidden = [
+      goal({ id: "opaque", agentId: "org:finance-admin" }),
+      goal({ id: "org:finance-admin", lastCheckIn: { at: NOW, summary: "Private" } }),
+    ];
+    expect(goalInitiatives(hidden)).toEqual([]);
+    expect(goalsNeedingSteps(hidden, new Map(), new Set(), NOW)).toEqual([]);
+    for (const entry of hidden) expect(goalPlannerAsk(entry, "old")).toBeNull();
+  });
+
   it("keeps one outcome per goal in step with its status", () => {
     expect(
       goalInitiatives([goal(), goal({ id: "g2", status: "done" })]).map((i) => [
@@ -529,7 +617,7 @@ describe("goals", () => {
     ]);
   });
 
-  it("asks for next steps once a day, only when nothing is open and the goal's own run is quiet", () => {
+  it("asks for next steps after the 4-hour rolling cooldown when no active work is open", () => {
     const asked = goalsNeedingSteps(
       [
         goal(),
@@ -537,11 +625,97 @@ describe("goals", () => {
         goal({ id: "asked" }),
         goal({ id: "paused", status: "paused" }),
         goal({ id: "ran", lastRunAt: NOW - HOUR }),
+        goal({ id: "ready-again", lastRunAt: NOW - 5 * HOUR }),
       ],
       new Map([["open", 1]]),
       new Set(["asked"]),
       NOW,
     );
-    expect(asked.map((g) => g.id)).toEqual(["g1"]);
+    expect(asked.map((g) => g.id)).toEqual(["g1", "ready-again"]);
+  });
+});
+
+describe("finding jobKind defaults", () => {
+  it("tags threads and health findings as build and lead drafts as copy", () => {
+    const [stopped] = findingsOf(stoppedThreadFindings([thread()], NOW));
+    const [pullRequest] = findingsOf(pullRequestFindings([pr()], NOW));
+    const [agentState] = findingsOf(
+      agentStateFindings(
+        [
+          {
+            name: "agent-box--build",
+            project: "workbench",
+            updatedAt: NOW - 48 * HOUR,
+            current: "Next: finish tests",
+            handover: null,
+          },
+        ],
+        "agent-box",
+        NOW,
+      ),
+    );
+    const [spike] = findingsOf(
+      failureSpikeFindings(
+        Array.from({ length: 5 }, (_, index) =>
+          thread({ id: `spike-${index}`, latestRunCompletedAt: NOW - 10 * 60_000 }),
+        ),
+        NOW,
+      ),
+    );
+    const [schedule] = findingsOf(
+      scheduleFindings([
+        {
+          id: "sched-1",
+          title: "Nightly check",
+          enabled: true,
+          lastRunStatus: "failed",
+          lastRunAt: NOW - HOUR,
+          lastRunError: "exit 1",
+          projectId: project,
+          threadId: null,
+        },
+      ]),
+    );
+    const [provider] = findingsOf(
+      providerFindings([
+        {
+          instanceId: "antigravity_rm",
+          enabled: true,
+          status: "error",
+          authStatus: "authenticated",
+          message: "503",
+        },
+      ]),
+    );
+    const healthProbe = healthProbeFinding("audit-platform", {
+      id: "disk-1",
+      title: "Disk usage high",
+    });
+    const leadRoutine = leadProbeFinding(
+      "portal",
+      { id: "lead-1", title: "Wedding inquiry" },
+      "/tmp/scout-test",
+      NOW,
+    );
+    const leadReviewed = leadProbeFinding(
+      "portal",
+      { id: "lead-2", title: "Billing dispute", review: true },
+      "/tmp/scout-test",
+      NOW,
+    );
+
+    for (const buildFinding of [
+      stopped,
+      pullRequest,
+      agentState,
+      spike,
+      schedule,
+      provider,
+      healthProbe,
+    ]) {
+      expect(buildFinding?.jobKind).toBe("build");
+    }
+    expect(leadRoutine.jobKind).toBe("copy");
+    expect(leadReviewed.jobKind).toBe("copy");
   });
 });

@@ -13,7 +13,11 @@ import {
   syncDocumentWindowControlsOverlayClass,
 } from "./lib/windowControlsOverlay";
 import { AppRoot } from "./AppRoot";
-import { clearChunkReloadGuard, reloadOnceForChunkLoadError } from "./lib/chunkReloadGuard";
+import {
+  clearChunkReloadGuard,
+  reloadOnceForChunkLoadError,
+  reloadOnceIfServerAnswers,
+} from "./lib/chunkReloadGuard";
 
 prepareProviderAuthDelivery();
 
@@ -31,8 +35,13 @@ if (isElectron) {
 // a deploy; one guarded reload picks up the fresh index.html.
 let chunkLoadFailed = false;
 let reloadScheduled = false;
+let appIsRunning = false;
 window.addEventListener("vite:preloadError", (event) => {
   chunkLoadFailed = true;
+  if (appIsRunning) {
+    void reloadOnceIfServerAnswers();
+    return;
+  }
   if (reloadOnceForChunkLoadError()) {
     reloadScheduled = true;
     event.preventDefault();
@@ -63,6 +72,7 @@ export const startup = Promise.all([
     // that fetched every chunk it asked for.
     if (reloadScheduled) return;
     if (!chunkLoadFailed) clearChunkReloadGuard();
+    appIsRunning = true;
     ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
       <React.StrictMode>
         {ManagedAuthShell ? <ManagedAuthShell>{app}</ManagedAuthShell> : app}

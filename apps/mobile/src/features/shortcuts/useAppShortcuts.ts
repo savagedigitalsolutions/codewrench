@@ -1,6 +1,6 @@
 import * as QuickActions from "expo-quick-actions";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Platform } from "react-native";
+import { AppState, Platform } from "react-native";
 import { useLinkTo, type NavigationState } from "@react-navigation/native";
 
 import {
@@ -9,22 +9,31 @@ import {
   type RecentThreadShortcut,
 } from "../../persistence/imperative";
 import { useThreadShell } from "../../state/entities";
+import { canRing, requestDirectorCall } from "../voice/directorRing";
 import {
   activeThreadRef,
   buildShortcutActions,
+  CALL_DIRECTOR_SHORTCUT_ID,
+  IOS_SHORTCUT_ACTIONS,
   shortcutHref,
   withRecentThreadShortcut,
 } from "./appShortcuts";
 
 /**
- * Owns the launcher app shortcuts (Android long-press menu): keeps the
- * static "New task" entry plus the recently opened threads in sync, and
- * routes shortcut taps — cold start included — to their in-app screens.
+ * Owns the launcher app shortcuts (the app icon's long-press menu): "Call
+ * Director" on both platforms, and on Android also "New task" and the recently
+ * opened threads. Routes shortcut taps, cold start included, to their in-app
+ * screens or to a Director call.
  * Mounted once in the root stack layout.
  */
 export function useAppShortcuts(state: NavigationState): void {
   useShortcutNavigation();
   useRecentThreadShortcutSync(state);
+}
+
+function callDirector() {
+  // iPhone builds that can ring hold the request themselves, which also survives a cold start.
+  if (!canRing()) requestDirectorCall();
 }
 
 function useShortcutNavigation(): void {
@@ -37,13 +46,20 @@ function useShortcutNavigation(): void {
     // initial Home route, so back returns home instead of exiting the app.
     if (!handledInitialAction.current) {
       handledInitialAction.current = true;
-      const initialHref = QuickActions.initial ? shortcutHref(QuickActions.initial) : null;
+      const initial = QuickActions.initial;
+      const initialHref = initial ? shortcutHref(initial) : null;
       if (initialHref !== null) {
         linkTo(initialHref);
+      }
+      // Android keeps the launch action for as long as the process lives, so an update that
+      // reloads the app in the background must not call again.
+      if (initial?.id === CALL_DIRECTOR_SHORTCUT_ID && AppState.currentState === "active") {
+        callDirector();
       }
     }
 
     const subscription = QuickActions.addListener((action) => {
+      if (action.id === CALL_DIRECTOR_SHORTCUT_ID) callDirector();
       const href = shortcutHref(action);
       if (href !== null) {
         linkTo(href);
@@ -54,7 +70,7 @@ function useShortcutNavigation(): void {
 }
 
 function useRecentThreadShortcutSync(state: NavigationState): void {
-  // Launcher shortcuts are Android-only. A null ref on iOS keeps this hook
+  // Thread shortcuts are Android-only. A null ref on iOS keeps this hook
   // (mounted in the root stack layout) from subscribing the root to the
   // active thread's shell, which would re-render every screen on each
   // title/status/session change.
@@ -77,6 +93,9 @@ function useRecentThreadShortcutSync(state: NavigationState): void {
 
   useEffect(() => {
     if (Platform.OS !== "android") {
+      void QuickActions.setItems(IOS_SHORTCUT_ACTIONS).catch((error) => {
+        console.warn("[app-shortcuts] failed to update the app icon menu", error);
+      });
       return;
     }
 

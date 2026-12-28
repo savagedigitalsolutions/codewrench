@@ -88,6 +88,7 @@ function ProviderAccount({
   const complete = useAtomCommand(serverEnvironment.completeProviderAuth, options);
   const cancel = useAtomCommand(serverEnvironment.cancelProviderAuth, options);
   const logout = useAtomCommand(serverEnvironment.logoutProviderAuth, options);
+  const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders, options);
   const [pending, setPending] = useState(false);
   const [choosingMethod, setChoosingMethod] = useState(false);
   const pendingRef = useRef(false);
@@ -324,6 +325,22 @@ function ProviderAccount({
           disabled={disabled || !provider.enabled || !provider.installed || state === null}
           loading={pending}
           onPress={chooseMethod}
+        />
+      ) : null}
+      {!active && provider.enabled && provider.installed ? (
+        <SettingsActionRow
+          icon="arrow.clockwise"
+          label="Check again"
+          disabled={disabled}
+          loading={pending}
+          onPress={() => {
+            void run(() =>
+              refreshProviders({
+                environmentId,
+                input: { instanceId, releaseHolds: true },
+              }),
+            );
+          }}
         />
       ) : null}
       {!active && signedIn && (provider.auth.canLogout ?? provider.setup?.canAuthenticate) ? (

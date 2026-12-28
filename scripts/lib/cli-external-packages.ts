@@ -47,8 +47,7 @@ export const CLI_RUNTIME_EXTERNAL_PREFIXES = [
   "utf-8-validate",
 ] as const;
 
-// These are Cursor's disk-backed dependency closure. Match package boundaries
-// so "zod" does not also externalize unrelated packages such as zod-to-json-schema.
+// These are Cursor's disk-backed dependency closure, matched at package boundaries.
 const CURSOR_RUNTIME_DEPENDENCIES = [
   "@bufbuild/protobuf",
   "@connectrpc/connect",
@@ -56,10 +55,18 @@ const CURSOR_RUNTIME_DEPENDENCIES = [
   "@connectrpc/connect-web",
   "@statsig/js-client",
   "@statsig/client-core",
-  "zod",
   "undici",
   "@fastify/busboy",
 ] as const;
+
+/**
+ * Plain JavaScript that an external package reads from disk and that bundled code needs as well.
+ *
+ * The staged install still puts a copy beside the external package. The bundle needs its own,
+ * because nothing guarantees one next to it: with `zod` external, the MCP client could not load
+ * from a built server at all, so no connected app ever opened.
+ */
+export const CLI_BUNDLED_AND_ON_DISK: ReadonlyArray<string> = ["zod"];
 
 export function isRuntimeExternalCliDependency(id: string): boolean {
   return (

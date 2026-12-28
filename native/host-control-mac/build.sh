@@ -24,16 +24,22 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# The rules without platform calls, which the tests compile without the rest.
+rules=(Protocol HandsProtocol ElementFacts Handles ElementListing ElementActions Stopping LettingGo Clicking Typing TypedText Assistance UnicodeInput)
+helper=("${rules[@]}" Output Apps Editor Accessibility Hands Windows Browser Launching Capture Input OwnerInput main)
+rules=("${rules[@]/#/$here/}"); rules=("${rules[@]/%/.swift}")
+helper=("${helper[@]/#/$here/}"); helper=("${helper[@]/%/.swift}")
+
 mkdir -p "$(dirname "$output")"
 compile() { # <swift target arch> <output>
   # macOS 12.3 for ScreenCaptureKit; screenshots themselves check for macOS 14 at run time.
-  swiftc -O -swift-version 5 -target "$1-apple-macos12.3" "$here/Protocol.swift" "$here/main.swift" -o "$2" \
+  swiftc -O -swift-version 5 -target "$1-apple-macos12.3" "${helper[@]}" -o "$2" \
     -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$here/Info.plist"
 }
 
 if [[ "$test" == true ]]; then
   tests="$(mktemp -d)"
-  swiftc -swift-version 5 -parse-as-library "$here/Protocol.swift" "$here/tests/ProtocolTests.swift" -o "$tests/protocol-tests"
+  swiftc -swift-version 5 -parse-as-library "${rules[@]}" "$here"/tests/*Tests.swift -o "$tests/protocol-tests"
   "$tests/protocol-tests" "$here/../host-control-protocol/fixtures.json"
   rm -rf "$tests"
 fi

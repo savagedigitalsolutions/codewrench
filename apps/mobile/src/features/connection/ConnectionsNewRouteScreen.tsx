@@ -8,11 +8,12 @@ import {
 } from "@react-navigation/native";
 import { AsyncResult } from "effect/unstable/reactivity";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Alert, Linking, Platform, View } from "react-native";
+import { Alert, Linking, Platform, Pressable, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useUniwindTheme } from "../../lib/useUniwindTheme";
 import { SettingsScreen } from "../settings/components/SettingsScreen";
 import { AppText as Text } from "../../components/AppText";
+import { SymbolView } from "../../components/AppSymbol";
 import { ErrorBanner } from "../../components/ErrorBanner";
 import { ConnectionFormField } from "./ConnectionFormField";
 import { ConnectionSheetButton } from "./ConnectionSheetButton";
@@ -50,6 +51,7 @@ export function ConnectionsNewRouteScreen({
   const [codeInput, setCodeInput] = useState("");
   const [accessClientId, setAccessClientId] = useState("");
   const [accessClientSecret, setAccessClientSecret] = useState("");
+  const [showAccess, setShowAccess] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [showScanner, setShowScanner] = useState(params.mode === "scan_qr");
   const [cameraPermission, requestCameraPermission] = useCameraPermissions();
@@ -223,12 +225,14 @@ export function ConnectionsNewRouteScreen({
     >
       <ScrollView
         contentInsetAdjustmentBehavior="automatic"
+        keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
         className="flex-1"
         contentInset={{ bottom: Math.max(insets.bottom, 18) + 18 }}
         contentContainerStyle={{
           paddingHorizontal: 20,
-          paddingTop: 16,
+          paddingTop: 20,
+          paddingBottom: Math.max(insets.bottom, 24),
         }}
       >
         <View collapsable={false} className="gap-5">
@@ -247,30 +251,42 @@ export function ConnectionsNewRouteScreen({
                   Camera permission is required to scan a QR code.
                 </Text>
                 <ConnectionSheetButton
-                  compact
+                  fullWidth
                   icon="camera"
-                  label="Allow camera"
-                  tone="secondary"
+                  label="Allow Camera"
+                  tone="primary"
                   onPress={() => {
                     void openScanner();
                   }}
                 />
+                <Pressable
+                  accessibilityRole="button"
+                  className="min-h-12 justify-center px-4 active:opacity-70"
+                  onPress={closeScanner}
+                >
+                  <Text className="text-center text-base font-t3-medium text-foreground">
+                    Enter Manually
+                  </Text>
+                </Pressable>
               </View>
             )
           ) : (
-            <View collapsable={false} className="gap-4 rounded-[24px] bg-grouped-card p-4">
+            <View collapsable={false} className="gap-5">
+              <Text className="text-base leading-normal text-foreground-muted">
+                Enter the address and pairing code shown on your computer.
+              </Text>
               <ConnectionFormField
                 label="Host"
                 autoCapitalize="none"
                 autoCorrect={false}
                 keyboardType="url"
-                placeholder="192.168.1.100:8080"
+                placeholder="https://example.com"
                 value={hostInput}
                 onChangeText={handleHostChange}
               />
 
               <ConnectionFormField
-                label="Pairing code"
+                label="Pairing Code"
                 autoCapitalize="none"
                 autoCorrect={false}
                 placeholder="abc-123-xyz"
@@ -278,31 +294,64 @@ export function ConnectionsNewRouteScreen({
                 onChangeText={handleCodeChange}
               />
 
-              <ConnectionFormField
-                label="Cloudflare Access client ID"
-                autoCapitalize="none"
-                autoCorrect={false}
-                placeholder="Optional"
-                value={accessClientId}
-                onChangeText={setAccessClientId}
-              />
+              <Pressable
+                accessibilityRole="button"
+                accessibilityState={{ expanded: showAccess }}
+                onPress={() => setShowAccess((open) => !open)}
+                className="min-h-12 flex-row items-center gap-3 active:opacity-70"
+              >
+                <Text className="flex-1 text-base font-t3-medium text-foreground">
+                  Cloudflare Access
+                  {accessClientId || accessClientSecret ? " · In Use" : " (Optional)"}
+                </Text>
+                <SymbolView
+                  name={showAccess ? "chevron.up" : "chevron.down"}
+                  size={17}
+                  tintColorClassName="accent-icon"
+                  type="monochrome"
+                />
+              </Pressable>
+              {showAccess ? (
+                <>
+                  <ConnectionFormField
+                    label="Client ID"
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    placeholder="Optional"
+                    value={accessClientId}
+                    onChangeText={setAccessClientId}
+                  />
 
-              <ConnectionFormField
-                label="Cloudflare Access client secret"
-                autoCapitalize="none"
-                autoCorrect={false}
-                placeholder="Optional"
-                secureTextEntry
-                value={accessClientSecret}
-                onChangeText={setAccessClientSecret}
-              />
+                  <ConnectionFormField
+                    label="Client Secret"
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    placeholder="Optional"
+                    secureTextEntry
+                    value={accessClientSecret}
+                    onChangeText={setAccessClientSecret}
+                  />
+                </>
+              ) : null}
+              {pairingConnectionError ? (
+                <ErrorBanner
+                  message={
+                    /timed out|network request failed|connection refused/i.test(
+                      pairingConnectionError,
+                    )
+                      ? "Couldn’t reach your computer. Check the address and make sure CodeWrench is running, then try again."
+                      : pairingConnectionError === "Pairing URL is invalid."
+                        ? "Enter a valid pairing link or provide both the host and pairing code."
+                        : pairingConnectionError
+                  }
+                />
+              ) : null}
 
-              {pairingConnectionError ? <ErrorBanner message={pairingConnectionError} /> : null}
-
-              <View className="android:flex-row android:justify-end">
+              <View>
                 <ConnectionSheetButton
                   icon="plus"
-                  label={isSubmitting ? "Pairing..." : "Add environment"}
+                  fullWidth
+                  label={isSubmitting ? "Connecting…" : "Connect"}
                   disabled={connectDisabled}
                   tone="primary"
                   onPress={() => {

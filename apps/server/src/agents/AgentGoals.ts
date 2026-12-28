@@ -15,6 +15,7 @@ import {
   type AgentCheckInReviewInput,
   type AgentGoalDeleteInput,
   type AgentGoalDeleteResult,
+  type AgentGoalJobKind,
   type AgentGoalResult,
   type AgentGoalSetStatusInput,
   type AgentGoalUpsertInput,
@@ -68,10 +69,15 @@ export class AgentGoals extends Context.Service<
     /**
      * With `createWithId` a `goalId` that does not exist yet creates the goal under that id, so a
      * caller with a stable id (the organisation file) updates the same goal on every run.
+     * `jobKind` (server callers only) sets the Model Guide job its wakes run as; null clears it,
+     * and leaving it out keeps the goal's current one.
      */
     readonly upsertGoal: (
       input: AgentGoalUpsertInput,
-      options?: { readonly createWithId?: boolean },
+      options?: {
+        readonly createWithId?: boolean;
+        readonly jobKind?: AgentGoalJobKind | null;
+      },
     ) => Effect.Effect<AgentGoalResult, AgentGoalError>;
     /**
      * With `byAgent` the caller is the agent itself: it may pause or finish a goal but not resume one
@@ -119,9 +125,11 @@ export class AgentGoals extends Context.Service<
     ) => Effect.Effect<AgentCheckIn | null, AgentGoalError>;
     readonly reviewCheckIn: (
       input: AgentCheckInReviewInput,
+      canReview?: (agentId: string) => boolean,
     ) => Effect.Effect<AgentCheckIn, AgentGoalError>;
     readonly listCheckIns: (
       input: AgentCheckInListInput,
+      excludeAgents?: readonly string[],
     ) => Effect.Effect<AgentCheckInPage, AgentGoalError>;
     /** Emits the first page on subscribe and again after every check-in change. */
     readonly subscribeCheckIns: (
@@ -303,10 +311,12 @@ const make = Effect.gen(function* () {
    * Makes the goal's scheduled task match the goal: schedule, enabled flag, and a prompt
    * rebuilt from the latest check-in and owner note. Idempotent, so every goal or
    * check-in change calls it. The task follows the agent's thread settings each time.
+   * A goal without a job kind leaves the task's own one alone; `clearJobKind` removes it.
    */
   const syncTask = Effect.fn("AgentGoals.syncTask")(function* (
     agent: WorkspaceAgent,
     goal: WorkbenchAgentGoal,
+    clearJobKind = false,
   ) {
     const taskId = agentGoalTaskId(goal.id);
     const [previousRows, noteRows] = yield* Effect.all([
@@ -356,6 +366,11 @@ const make = Effect.gen(function* () {
         interactionMode: base.interactionMode,
         createdBy: "user",
         creationSource: "server",
+        ...(goal.jobKind !== undefined
+          ? { jobKind: goal.jobKind }
+          : clearJobKind
+            ? { jobKind: null }
+            : {}),
       })
       .pipe(Effect.mapError(() => failure("task_failed")));
   });
@@ -427,8 +442,11 @@ const make = Effect.gen(function* () {
             return yield* failure("goal_limit");
           }
           const id = existing?.id ?? generatedId ?? input.goalId ?? "";
+          const { jobKind: previousJobKind, ...kept }: Partial<WorkbenchAgentGoal> = existing ?? {};
+          const jobKind = options?.jobKind === undefined ? previousJobKind : options.jobKind;
           const goal: WorkbenchAgentGoal = {
-            ...existing,
+            ...kept,
+            ...(jobKind ? { jobKind } : {}),
             id,
             title: input.title,
             outcome: input.outcome,
@@ -447,7 +465,7 @@ const make = Effect.gen(function* () {
           };
         }),
       );
-      yield* syncTask(agent, value.goal).pipe(
+      yield* syncTask(agent, value.goal, options?.jobKind === null).pipe(
         // A goal whose task never existed would look active and never run, so a failed
         // create is undone rather than left half-made. An edit keeps its old task.
         Effect.tapError(() =>
@@ -651,9 +669,10 @@ const make = Effect.gen(function* () {
 
   const reviewCheckIn: AgentGoals["Service"]["reviewCheckIn"] = Effect.fn(
     "AgentGoals.reviewCheckIn",
-  )(function* (input) {
+  )(function* (input, canReview) {
     const rows = yield* selectCheckIn(input.id);
-    if (rows[0] === undefined) return yield* failure("checkin_not_found");
+    if (rows[0] === undefined || (canReview && !canReview(rows[0].agent_id)))
+      return yield* failure("checkin_not_found");
     const current = yield* toCheckIn(rows[0]);
     if (current.status !== "pending") return yield* failure("already_reviewed");
     const note = input.note?.trim() ?? "";
@@ -722,7 +741,7 @@ const make = Effect.gen(function* () {
   });
 
   const listCheckIns: AgentGoals["Service"]["listCheckIns"] = Effect.fn("AgentGoals.listCheckIns")(
-    function* (input) {
+    function* (input, excludeAgents = []) {
       yield* expireStaleFyiCheckIns;
       const limit = input.limit ?? DEFAULT_PAGE_SIZE;
       let after = sql``;
@@ -737,6 +756,7 @@ const make = Effect.gen(function* () {
       SELECT rowid AS row_id, * FROM workbench_agent_checkins
       WHERE 1 = 1
         ${input.agentId === undefined ? sql`` : sql`AND agent_id = ${input.agentId}`}
+        ${excludeAgents.length ? sql`AND agent_id NOT IN ${sql.in(excludeAgents)}` : sql``}
         ${input.goalId === undefined ? sql`` : sql`AND goal_id = ${input.goalId}`}
         ${input.status === undefined ? sql`` : sql`AND status = ${input.status}`}
         ${input.needsOwner === true ? sql`AND needs_from_owner IS NOT NULL AND TRIM(needs_from_owner) <> ''` : sql``}

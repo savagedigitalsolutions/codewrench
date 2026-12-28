@@ -14,6 +14,7 @@ import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/model
 import { makeThreadShellFixture } from "../../test-fixtures";
 import {
   newNoticeEvents,
+  pickWorkspaceBanner,
   nonThreadNotices,
   noticeKey,
   noticeReadAllOps,
@@ -377,4 +378,12 @@ describe("mobile notifications", () => {
       params: { environmentId },
     });
   });
+});
+
+it("keeps routine completions from replacing a pending question", () => {
+  const completed = threadNotices([finished], DEFAULT_INBOX_STATE)[0]!;
+  const question = { ...completed, kind: "waiting_for_input" as const };
+  expect(pickWorkspaceBanner([completed, question], null)).toBe(question);
+  expect(pickWorkspaceBanner([completed], question)).toBeNull();
+  expect(pickWorkspaceBanner([completed], null)).toBe(completed);
 });

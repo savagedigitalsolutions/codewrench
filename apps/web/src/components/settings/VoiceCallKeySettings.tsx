@@ -20,7 +20,7 @@ const PROVIDERS = {
 type Provider = keyof typeof PROVIDERS;
 
 /**
- * Local Voice (Kokoro GPU + Faster-Whisper) works automatically at $0 when running on the machine.
+ * Local voice works automatically at $0 when running on the machine.
  * Optional cloud voice keys can also be saved here on the selected machine's server.
  */
 export function VoiceCallKeySettings() {
@@ -58,7 +58,7 @@ export function VoiceCallKeySettings() {
           ? "Connect to a machine to configure voice."
           : keys === null
             ? "Checking voice providers on this machine."
-            : `${keys.local ? "Local Voice (Kokoro GPU + Faster-Whisper): active ($0, default). " : ""}${PROVIDERS[provider]}: ${saved ? "key saved" : "no key"}. Optional cloud voice providers may bill by usage. ${message}`
+            : `${keys.local ? "Director calls use this server’s own voice, free. " : ""}${PROVIDERS[provider]}: ${saved ? "key saved" : "no key"}. Optional cloud voice providers may bill by usage. ${message}`
       }
       control={
         <form

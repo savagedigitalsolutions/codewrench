@@ -26,6 +26,8 @@ function makeUiState(overrides: Partial<UiState> = {}): UiState {
     sidebarProjectScopeKey: null,
     sidebarThreadStatusFilter: "all",
     sidebarHideAutomation: true,
+    sidebarGroupByProject: false,
+    sidebarProjectGroupCollapsedByKey: {},
     threadLastVisitedAtById: {},
     threadChangedFilesExpandedById: {},
     defaultAdvertisedEndpointKey: null,
@@ -215,6 +217,8 @@ describe("parsePersistedState", () => {
       sidebarProjectScopeKey: null,
       sidebarThreadStatusFilter: "all",
       sidebarHideAutomation: true,
+      sidebarGroupByProject: false,
+      sidebarProjectGroupCollapsedByKey: {},
       pullRequestMergeMethod: "merge",
       threadChangedFilesExpandedById: {
         "environment:thread-1": {
@@ -339,6 +343,8 @@ describe("uiStateStore persistence", () => {
       sidebarProjectScopeKey: null,
       sidebarThreadStatusFilter: "all",
       sidebarHideAutomation: true,
+      sidebarGroupByProject: false,
+      sidebarProjectGroupCollapsedByKey: {},
       threadChangedFilesExpansionVersion: 2,
       threadChangedFilesExpandedById: {
         "environment:thread-1": {

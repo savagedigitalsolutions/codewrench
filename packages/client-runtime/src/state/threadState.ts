@@ -8,6 +8,8 @@ export type EnvironmentThreadStatus = "empty" | "cached" | "synchronizing" | "li
 export interface EnvironmentThreadState {
   readonly data: Option.Option<OrchestrationV2ThreadProjection>;
   readonly status: EnvironmentThreadStatus;
+  /** A retained live view can be displayed before this subscription has caught up. */
+  readonly resumeCompletion?: "pending" | "confirmed" | "legacy";
   readonly error: Option.Option<string>;
   /**
    * Progressive history cursor for bounded hydration. Absent/cleared on full

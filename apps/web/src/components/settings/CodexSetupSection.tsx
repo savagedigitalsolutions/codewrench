@@ -293,7 +293,7 @@ function ManagedCodexSetup({
   }, [authenticated, auth?.phase]);
   useEffect(() => {
     if (awaitingProvider && auth?.phase === "succeeded") {
-      void refreshProviders({ environmentId, input: { instanceId } });
+      void refreshProviders({ environmentId, input: { instanceId, releaseHolds: true } });
     }
   }, [awaitingProvider, auth?.phase, refreshProviders, environmentId, instanceId]);
   const startingAutomatically = autoStart && !autoStartHandled;

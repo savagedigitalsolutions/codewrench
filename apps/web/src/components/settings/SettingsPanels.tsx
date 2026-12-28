@@ -78,10 +78,11 @@ import {
   useTheme,
 } from "../../hooks/useTheme";
 import { useLocalStorage } from "../../hooks/useLocalStorage";
-import { resolveSidebarTextSize } from "../../hooks/useSettings";
+import { resolveSidebarProjectGroupingMode, resolveSidebarTextSize } from "../../hooks/useSettings";
 import {
   useScopedSettings,
   useScopedSettingsMixed,
+  useScopedSidebarProjectGroupingModeSupport,
   useScopedSidebarTextSizeSupport,
   useUpdateScopedSettings,
 } from "./useScopedSettings";
@@ -512,6 +513,7 @@ function AboutVersionSection() {
 
 export function useSettingsRestore(onRestored?: () => void) {
   const sidebarTextSizeSupport = useScopedSidebarTextSizeSupport();
+  const sidebarProjectGroupingModeSupport = useScopedSidebarProjectGroupingModeSupport();
   const {
     theme,
     setTheme,
@@ -575,13 +577,22 @@ export function useSettingsRestore(onRestored?: () => void) {
       ...(settings.sidebarThreadPreviewCount !== DEFAULT_UNIFIED_SETTINGS.sidebarThreadPreviewCount
         ? ["Visible threads"]
         : []),
-      ...(settings.sidebarProjectGroupingMode !==
-      DEFAULT_UNIFIED_SETTINGS.sidebarProjectGroupingMode
+      ...(resolveSidebarProjectGroupingMode(
+        settings,
+        sidebarProjectGroupingModeSupport.targetStoresIt,
+      ) !== DEFAULT_UNIFIED_SETTINGS.sidebarProjectGroupingMode ||
+      sidebarProjectGroupingModeSupport.mixed ||
+      ((sidebarProjectGroupingModeSupport.olderEnvironmentLabels.length > 0 ||
+        sidebarProjectGroupingModeSupport.hasUntouchedTarget === true) &&
+        settings.sidebarProjectGroupingMode !== DEFAULT_UNIFIED_SETTINGS.sidebarProjectGroupingMode)
         ? ["Project Grouping"]
         : []),
       ...(settings.sidebarWorkingShelfEnabled !==
       DEFAULT_UNIFIED_SETTINGS.sidebarWorkingShelfEnabled
         ? ["Working section"]
+        : []),
+      ...(settings.workspaceInboxEnabled !== DEFAULT_UNIFIED_SETTINGS.workspaceInboxEnabled
+        ? ["Inbox Home"]
         : []),
       ...(settings.sidebarAutoSettleAfterDays !==
       DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleAfterDays
@@ -736,8 +747,14 @@ export function useSettingsRestore(onRestored?: () => void) {
       settings.autoResumeLimitedThreads,
       settings.snoozeLimitedThreads,
       settings.maxConcurrentRuns,
+      settings.sharedSidebarProjectGroupingMode,
       settings.sidebarProjectGroupingMode,
+      sidebarProjectGroupingModeSupport.hasUntouchedTarget,
+      sidebarProjectGroupingModeSupport.mixed,
+      sidebarProjectGroupingModeSupport.olderEnvironmentLabels.length,
+      sidebarProjectGroupingModeSupport.targetStoresIt,
       settings.sidebarWorkingShelfEnabled,
+      settings.workspaceInboxEnabled,
       settings.sidebarThreadPreviewCount,
       settings.showSkillsInSlashMenu,
       settings.timestampFormat,
@@ -754,6 +771,8 @@ export function useSettingsRestore(onRestored?: () => void) {
       settings.voiceAutoStop,
       settings.voiceSendDelay,
       settings.voiceSounds,
+      settings.localDirectorEnabled,
+      settings.localDirectorShortcut,
       settings.wordWrap,
       followSystem,
       theme,
@@ -841,6 +860,8 @@ export function useSettingsRestore(onRestored?: () => void) {
       voiceAutoStop: DEFAULT_UNIFIED_SETTINGS.voiceAutoStop,
       voiceSendDelay: DEFAULT_UNIFIED_SETTINGS.voiceSendDelay,
       voiceSounds: DEFAULT_UNIFIED_SETTINGS.voiceSounds,
+      localDirectorEnabled: DEFAULT_UNIFIED_SETTINGS.localDirectorEnabled,
+      localDirectorShortcut: DEFAULT_UNIFIED_SETTINGS.localDirectorShortcut,
       wordWrap: DEFAULT_UNIFIED_SETTINGS.wordWrap,
       persistComposerContextStrip: DEFAULT_UNIFIED_SETTINGS.persistComposerContextStrip,
       diffFilesCollapsed: DEFAULT_UNIFIED_SETTINGS.diffFilesCollapsed,
@@ -858,8 +879,10 @@ export function useSettingsRestore(onRestored?: () => void) {
       glassOpacity: DEFAULT_UNIFIED_SETTINGS.glassOpacity,
       panelAnimationDurationMs: DEFAULT_UNIFIED_SETTINGS.panelAnimationDurationMs,
       sidebarThreadPreviewCount: DEFAULT_UNIFIED_SETTINGS.sidebarThreadPreviewCount,
+      sharedSidebarProjectGroupingMode: DEFAULT_UNIFIED_SETTINGS.sidebarProjectGroupingMode,
       sidebarProjectGroupingMode: DEFAULT_UNIFIED_SETTINGS.sidebarProjectGroupingMode,
       sidebarWorkingShelfEnabled: DEFAULT_UNIFIED_SETTINGS.sidebarWorkingShelfEnabled,
+      workspaceInboxEnabled: DEFAULT_UNIFIED_SETTINGS.workspaceInboxEnabled,
       sidebarAutoSettleAfterDays: DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleAfterDays,
       sidebarAutoArchiveAfterDays: DEFAULT_UNIFIED_SETTINGS.sidebarAutoArchiveAfterDays,
       sidebarAutoSettleOnMerge: DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleOnMerge,
@@ -2347,6 +2370,17 @@ export function GeneralSettingsPanel() {
   const lastEnabledProjectGroupingMode = useRef<SidebarProjectGroupingMode>(
     readLastEnabledProjectGroupingMode(),
   );
+  const projectGroupingSupport = useScopedSidebarProjectGroupingModeSupport();
+  const projectGroupingMode = resolveSidebarProjectGroupingMode(
+    settings,
+    projectGroupingSupport.targetStoresIt,
+  );
+  const saveProjectGroupingMode = (mode: SidebarProjectGroupingMode) =>
+    updateSettings({
+      sharedSidebarProjectGroupingMode: mode,
+      sidebarProjectGroupingMode: mode,
+    });
+  const olderProjectGroupingServers = projectGroupingSupport.olderEnvironmentLabels.join(", ");
   const serverProviders = environment?.serverConfig?.providers ?? EMPTY_SERVER_PROVIDERS;
   const supportsAutoSettlement =
     connectedEnvironments.length > 0 &&
@@ -2416,35 +2450,36 @@ export function GeneralSettingsPanel() {
       <ProjectDefaultsSettings category="general" />
       <SettingsSection id="organization" title="Organization">
         <SettingsRow
+          serverScoped
+          settingKeys={["sharedSidebarProjectGroupingMode"]}
+          mixed={projectGroupingSupport.mixed}
           {...searchableSetting("project-grouping")}
-          description="Combine matching repositories across environments."
+          description={
+            olderProjectGroupingServers.length > 0
+              ? `Combine matching repositories across environments. ${olderProjectGroupingServers} cannot store it yet, so it is kept on this device and used there until that server is updated.`
+              : "Combine matching repositories across environments."
+          }
           resetAction={
-            settings.sidebarProjectGroupingMode !==
-            DEFAULT_UNIFIED_SETTINGS.sidebarProjectGroupingMode ? (
+            projectGroupingMode !== DEFAULT_UNIFIED_SETTINGS.sidebarProjectGroupingMode ? (
               <SettingResetButton
                 label="project grouping"
                 onClick={() =>
-                  updateSettings({
-                    sidebarProjectGroupingMode: DEFAULT_UNIFIED_SETTINGS.sidebarProjectGroupingMode,
-                  })
+                  saveProjectGroupingMode(DEFAULT_UNIFIED_SETTINGS.sidebarProjectGroupingMode)
                 }
               />
             ) : null
           }
           control={
             <Switch
-              checked={isProjectGroupingEnabled(settings.sidebarProjectGroupingMode)}
+              checked={isProjectGroupingEnabled(projectGroupingMode)}
               onCheckedChange={(checked) => {
-                if (!checked && settings.sidebarProjectGroupingMode !== "separate") {
-                  lastEnabledProjectGroupingMode.current = settings.sidebarProjectGroupingMode;
-                  rememberEnabledProjectGroupingMode(settings.sidebarProjectGroupingMode);
+                if (!checked && projectGroupingMode !== "separate") {
+                  lastEnabledProjectGroupingMode.current = projectGroupingMode;
+                  rememberEnabledProjectGroupingMode(projectGroupingMode);
                 }
-                updateSettings({
-                  sidebarProjectGroupingMode: projectGroupingModeFromToggle(
-                    checked,
-                    lastEnabledProjectGroupingMode.current,
-                  ),
-                });
+                saveProjectGroupingMode(
+                  projectGroupingModeFromToggle(checked, lastEnabledProjectGroupingMode.current),
+                );
               }}
               aria-label="Project grouping"
             />
@@ -2529,6 +2564,32 @@ export function GeneralSettingsPanel() {
                 updateSettings({ sidebarWorkingShelfEnabled: Boolean(checked) })
               }
               aria-label="Working section (beta)"
+            />
+          }
+        />
+
+        <SettingsRow
+          {...searchableSetting("workspace-inbox")}
+          description="Open CodeWrench on a list of sessions sorted by what needs you. Turn this off to go back to the earlier layout."
+          resetAction={
+            settings.workspaceInboxEnabled !== DEFAULT_UNIFIED_SETTINGS.workspaceInboxEnabled ? (
+              <SettingResetButton
+                label="Inbox Home"
+                onClick={() =>
+                  updateSettings({
+                    workspaceInboxEnabled: DEFAULT_UNIFIED_SETTINGS.workspaceInboxEnabled,
+                  })
+                }
+              />
+            ) : null
+          }
+          control={
+            <Switch
+              checked={settings.workspaceInboxEnabled}
+              onCheckedChange={(checked) =>
+                updateSettings({ workspaceInboxEnabled: Boolean(checked) })
+              }
+              aria-label="Inbox Home"
             />
           }
         />

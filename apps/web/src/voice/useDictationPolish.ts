@@ -19,9 +19,9 @@ export function readPolishMode(
 ): DictationPolishMode {
   try {
     const value = storage?.getItem(key);
-    return value === "verbatim" || value === "polished" ? value : "cleanup";
+    return value === "cleanup" || value === "polished" ? value : "verbatim";
   } catch {
-    return "cleanup";
+    return "verbatim";
   }
 }
 export function useDictationPolish(options: {

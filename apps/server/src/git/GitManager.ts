@@ -1660,9 +1660,12 @@ export const make = Effect.gen(function* () {
     cwd: string,
     headContext: BranchHeadContext,
   ) {
-    const parsedByNumber = new Map<number, PullRequestInfo>();
-
     const provider = yield* sourceControlProvider(cwd);
+    if (provider.kind === "unknown") {
+      return null;
+    }
+
+    const parsedByNumber = new Map<number, PullRequestInfo>();
     for (const headSelector of probeableHeadSelectors(provider.kind, headContext.headSelectors)) {
       const pullRequests = yield* provider.listChangeRequests({
         cwd,
@@ -1691,10 +1694,11 @@ export const make = Effect.gen(function* () {
     cwd: string,
     result: Pick<GitRunStackedActionResult, "action" | "branch" | "commit" | "push" | "pr">,
   ) {
-    const terms = yield* sourceControlProvider(cwd).pipe(
-      Effect.map((provider) => getChangeRequestTerminologyForKind(provider.kind)),
-      Effect.orElseSucceed(() => getChangeRequestTerminologyForKind("unknown")),
+    const providerKind = yield* sourceControlProvider(cwd).pipe(
+      Effect.map((provider) => provider.kind),
+      Effect.orElseSucceed(() => "unknown" as const),
     );
+    const terms = getChangeRequestTerminologyForKind(providerKind);
     const summary = summarizeGitActionResult(result, terms);
     let latestOpenPr: PullRequestInfo | null = null;
     let currentBranchIsDefault = false;
@@ -1729,7 +1733,8 @@ export const make = Effect.gen(function* () {
       result.branch.status !== "created" &&
       !currentBranchIsDefault &&
       explicitResultPr === null &&
-      finalBranchContext?.hasUpstream === true;
+      finalBranchContext?.hasUpstream === true &&
+      providerKind !== "unknown";
 
     if (shouldLookupExistingOpenPr && finalBranchContext) {
       latestOpenPr = yield* resolveBranchHeadContext(cwd, {

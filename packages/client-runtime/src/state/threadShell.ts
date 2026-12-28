@@ -76,7 +76,9 @@ export function createEnvironmentThreadShellAtoms(input: {
       if (threads.length === 0) {
         return EMPTY_THREAD_INDEX;
       }
-      return new Map(threads.map((thread) => [thread.id, thread] as const));
+      const index = new Map<ThreadId, OrchestrationV2ThreadShell>();
+      for (const thread of threads) index.set(thread.id, thread);
+      return index;
     }).pipe(Atom.withLabel(`environment-thread-index:${environmentId}`)),
   );
 
@@ -100,6 +102,12 @@ export function createEnvironmentThreadShellAtoms(input: {
         const cached = resolved.get(thread.id);
         if (cached) return cached;
         const base = baseScopedThread(environmentId, thread);
+        // Most rows have no helpers. Reuse the scoped shell without allocating a
+        // roster, sets and filtered copies for every unrelated streaming update.
+        if (base.pendingBackgroundTasks.length === 0 && !children.has(thread.id)) {
+          resolved.set(thread.id, base);
+          return base;
+        }
         visiting.add(thread.id);
         const roster = [...base.pendingBackgroundTasks];
         const synthetic = new Set<string>();
@@ -170,8 +178,10 @@ export function createEnvironmentThreadShellAtoms(input: {
         resolved.set(thread.id, result);
         return result;
       };
-      for (const thread of index.values()) visit(thread);
-      return new Map([...index.keys()].map((id) => [id, resolved.get(id)!]));
+      // A recursive visit can resolve a child first. Preserve server order for lists.
+      const ordered = new Map<ThreadId, EnvironmentThreadShell>();
+      for (const thread of index.values()) ordered.set(thread.id, visit(thread));
+      return ordered;
     }),
   );
 

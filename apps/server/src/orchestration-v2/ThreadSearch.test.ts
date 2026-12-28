@@ -13,6 +13,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
+import * as Statement from "effect/unstable/sql/Statement";
 
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -876,4 +877,207 @@ it.layer(TestLayer)("ThreadSearch", (it) => {
         );
       }),
   );
+
+  it.effect(
+    "combines active and archived user threads without duplicates while skipping archived non-user threads and malformed agent docs",
+    () =>
+      Effect.gen(function* () {
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const search = yield* ThreadSearch.ThreadSearch;
+        const sql = yield* SqlClient.SqlClient;
+        const project = ProjectId.make("project:archived-user-partial-index");
+        const activeUser = ThreadId.make("thread:halcyon-active");
+        const archivedExplicitUser = ThreadId.make("thread:halcyon-archived-user");
+        const archivedOmittedCreatedBy = ThreadId.make("thread:halcyon-archived-default");
+        const archivedSystem = ThreadId.make("thread:halcyon-archived-system");
+        const archivedAgent = ThreadId.make("thread:halcyon-archived-agent");
+        const deletedCorrupt = ThreadId.make("thread:halcyon-deleted-corrupt");
+        yield* createProject(project);
+        yield* Effect.forEach(
+          [
+            thread(activeUser, project, { title: "Halcyon active thread", updatedAt: at(10) }),
+            thread(archivedExplicitUser, project, {
+              title: "Halcyon archived explicit user",
+              createdBy: "user",
+              archivedAt: at(12),
+              updatedAt: at(12),
+            }),
+            thread(archivedOmittedCreatedBy, project, {
+              title: "Halcyon archived default user",
+              archivedAt: at(11),
+              updatedAt: at(11),
+            }),
+            thread(archivedSystem, project, {
+              title: "Halcyon archived system",
+              createdBy: "system",
+              archivedAt: at(13),
+              updatedAt: at(13),
+            }),
+            thread(archivedAgent, project, {
+              title: "Halcyon archived agent",
+              createdBy: "agent",
+              archivedAt: at(14),
+              updatedAt: at(14),
+            }),
+          ],
+          projections.apply,
+          { discard: true },
+        );
+        // Strip $.createdBy from archivedOmittedCreatedBy so coalesce(..., 'user') = 'user' is exercised.
+        yield* sql`
+          UPDATE orchestration_v2_projection_threads
+          SET payload_json = json_remove(payload_json, '$.createdBy')
+          WHERE thread_id = ${archivedOmittedCreatedBy}
+        `;
+        // Insert a deleted malformed-JSON thread and a malformed workbench_agents row.
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_threads (
+            thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
+            payload_json, created_at, updated_at, archived_at, deleted_at
+          ) VALUES (
+            ${deletedCorrupt}, ${project}, 'Halcyon deleted corrupt', 'codex', 'full-access',
+            'default', '{corrupt-json', '2026-09-27T00:09:00.000Z', '2026-09-27T00:09:00.000Z', '2026-09-27T00:09:00.000Z', '2026-09-27T00:09:00.000Z'
+          )
+        `;
+        yield* sql`
+          INSERT INTO workbench_agents (id, revision, document)
+          VALUES ('agent:corrupt-search-doc', 1, '{corrupt-json')
+        `;
+
+        const result = yield* search.search({ query: "halcyon", limit: 10 });
+        assert.deepEqual(
+          result.matches.map((m) => m.threadId),
+          [activeUser, archivedExplicitUser, archivedOmittedCreatedBy],
+        );
+      }),
+  );
 });
+
+it.effect(
+  "uses partial indexes and hashed agent-owned NOT IN with zero thread table scans pre- and post-ANALYZE",
+  () =>
+    Effect.gen(function* () {
+      const search = yield* ThreadSearch.ThreadSearch;
+      const sql = yield* SqlClient.SqlClient;
+
+      yield* sql.withTransaction(
+        Effect.gen(function* () {
+          for (let i = 0; i < 5; i += 1) {
+            yield* sql`
+              INSERT INTO projection_projects (
+                project_id, title, workspace_root, scripts_json, created_at, updated_at, deleted_at
+              ) VALUES (
+                ${`project:plan-${i}`}, ${`Plan Project ${i}`}, ${`/work/plan-${i}`}, '[]',
+                '2026-09-27T00:00:00.000Z', '2026-09-27T00:00:00.000Z', NULL
+              )
+            `;
+          }
+          for (let i = 0; i < 120; i += 1) {
+            const createdBy = i % 2 === 0 ? "system" : "agent";
+            yield* sql`
+              INSERT INTO orchestration_v2_projection_threads (
+                thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
+                payload_json, created_at, updated_at, archived_at, deleted_at
+              ) VALUES (
+                ${`thread:plan-bg-${i}`}, ${`project:plan-${i % 5}`}, ${`Background ${i}`},
+                'codex', 'full-access', 'default', ${`{"createdBy":"${createdBy}"}`},
+                '2026-09-27T00:00:00.000Z', '2026-09-27T00:00:00.000Z',
+                '2026-09-27T00:05:00.000Z', NULL
+              )
+            `;
+          }
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_threads (
+              thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
+              payload_json, created_at, updated_at, archived_at, deleted_at
+            ) VALUES
+              ('thread:plan-active-1', 'project:plan-0', 'Quicksilverplan active match', 'codex', 'full-access', 'default', '{"createdBy":"user"}', '2026-09-27T00:00:00.000Z', '2026-09-27T00:10:00.000Z', NULL, NULL),
+              ('thread:plan-archived-1', 'project:plan-1', 'Quicksilverplan archived match', 'codex', 'full-access', 'default', '{"createdBy":"user"}', '2026-09-27T00:00:00.000Z', '2026-09-27T00:09:00.000Z', '2026-09-27T00:09:00.000Z', NULL)
+          `;
+          for (let i = 0; i < 10; i += 1) {
+            yield* sql`
+              INSERT INTO workbench_agents (id, revision, document)
+              VALUES (
+                ${`agent:plan-${i}`},
+                1,
+                ${`{"primaryThreadId":"thread:plan-agent-${i}","threadIds":["thread:plan-agent-${i}"]}`}
+              )
+            `;
+          }
+        }),
+      );
+
+      const queries: Array<readonly [string, ReadonlyArray<unknown>]> = [];
+      const record: Statement.Transformer = (statement) =>
+        Effect.sync(() => {
+          queries.push(statement.compile());
+          return statement;
+        });
+
+      const result = yield* search
+        .search({ query: "quicksilverplan", limit: 10 })
+        .pipe(Effect.provideService(Statement.CurrentTransformer, record));
+      assert.deepEqual(
+        result.matches.map((m) => m.threadId),
+        [ThreadId.make("thread:plan-active-1"), ThreadId.make("thread:plan-archived-1")],
+      );
+
+      const searchQuery = queries.find(([query]) => query.includes("eligible_thread_candidates"));
+      assert.isDefined(searchQuery);
+
+      const assertIndexedPlan = (phase: "pre-ANALYZE" | "post-ANALYZE") =>
+        Effect.gen(function* () {
+          const plan = yield* sql.unsafe<{
+            readonly id: number;
+            readonly parent: number;
+            readonly detail: string;
+          }>(`EXPLAIN QUERY PLAN ${searchQuery![0]}`, searchQuery![1]);
+          const details = plan.map((row) => row.detail).join("\n");
+          const byId = new Map(plan.map((row) => [row.id, row]));
+          const isDescendantOf = (rowId: number, ancestorDetail: string): boolean => {
+            let current = byId.get(rowId);
+            while (current !== undefined) {
+              if (current.detail === ancestorDetail) return true;
+              current = byId.get(current.parent);
+            }
+            return false;
+          };
+          assert.isTrue(
+            details.includes("orchestration_v2_projection_threads_search_active_idx"),
+            `[${phase}] Expected active partial index in ThreadSearch plan, got:\n${details}`,
+          );
+          assert.isTrue(
+            details.includes("orchestration_v2_projection_threads_search_archived_user_idx"),
+            `[${phase}] Expected archived-user partial index in ThreadSearch plan, got:\n${details}`,
+          );
+          assert.isTrue(
+            details.includes("LIST SUBQUERY"),
+            `[${phase}] Expected hashed LIST SUBQUERY for agent_owned_threads NOT IN, got:\n${details}`,
+          );
+          assert.isFalse(
+            details.includes("SCAN owned"),
+            `[${phase}] Unexpected correlated SCAN owned in ThreadSearch plan:\n${details}`,
+          );
+          assert.isFalse(
+            plan.some(
+              (row) =>
+                isDescendantOf(row.id, "MATERIALIZE eligible_threads") &&
+                /^SCAN threads\b(?! USING INDEX )/.test(row.detail),
+            ),
+            `[${phase}] Unexpected full table scan inside eligible_threads:\n${details}`,
+          );
+          assert.isFalse(
+            details.includes("SCAN orchestration_v2_projection_threads"),
+            `[${phase}] Unexpected full table scan on orchestration_v2_projection_threads:\n${details}`,
+          );
+          assert.isFalse(
+            details.includes("orchestration_v2_projection_threads_project_updated_idx"),
+            `[${phase}] Unexpected full project_updated index scan on threads:\n${details}`,
+          );
+        });
+
+      yield* assertIndexedPlan("pre-ANALYZE");
+      yield* sql`ANALYZE`;
+      yield* assertIndexedPlan("post-ANALYZE");
+    }).pipe(Effect.provide(TestLayer)),
+);

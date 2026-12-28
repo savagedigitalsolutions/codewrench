@@ -22,6 +22,7 @@ import {
   planScopedSettingsPatch,
   scopedSettingsAreMixed,
   scopedSettingsSource,
+  scopedSidebarProjectGroupingModeSupport,
   scopedSidebarTextSizeSupport,
   type ProjectOverrideEntry,
   type ScopedSettingsPatch,
@@ -59,6 +60,29 @@ export function useScopedSidebarTextSizeSupport() {
             context.connectedEnvironments,
           ),
     [context],
+  );
+}
+
+/** Whether the selected environments can store the shared sidebar project grouping mode. */
+export function useScopedSidebarProjectGroupingModeSupport() {
+  const context = useOptionalSettingsScope();
+  const localFallbackMode = useClientSettings((settings) => settings.sidebarProjectGroupingMode);
+  return useMemo(
+    () =>
+      context === null
+        ? {
+            targetStoresIt: true,
+            mixed: false,
+            olderEnvironmentLabels: [],
+            hasUntouchedTarget: false,
+          }
+        : scopedSidebarProjectGroupingModeSupport(
+            context.target,
+            context.targets,
+            context.connectedEnvironments,
+            localFallbackMode,
+          ),
+    [context, localFallbackMode],
   );
 }
 

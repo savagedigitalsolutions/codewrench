@@ -110,6 +110,8 @@ function createWindow(
     backgroundColor: "#00000000",
     focusable: false,
     frame: false,
+    // Otherwise macOS can open it as a black Space of its own while the app is full screen.
+    fullscreenable: false,
     hasShadow: false,
     resizable: false,
     show: false,

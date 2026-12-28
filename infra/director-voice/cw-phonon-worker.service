@@ -1,0 +1,50 @@
+[Unit]
+Description=Offline Director Speech Worker (Phonon, Processor Only)
+StartLimitIntervalSec=300
+StartLimitBurst=20
+
+[Service]
+DynamicUser=yes
+User=cw-voice
+RuntimeDirectory=cw-phonon
+RuntimeDirectoryMode=0700
+Environment=HF_HUB_OFFLINE=1 HOME=/tmp OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 MALLOC_ARENA_MAX=4
+ExecStart=/opt/cw-voice/phonon/venv/bin/python /opt/cw-voice/phonon/phonon_worker.py
+Restart=always
+RestartSec=0.5
+TimeoutStopSec=5
+# A call is waiting on this, and it needs little: let it go ahead of batch work.
+CPUWeight=1000
+CPUQuota=600%
+Nice=-5
+# Never on disk: a call would wait for it to come back.
+MemorySwapMax=0
+MemoryMax=2G
+TasksMax=64
+LimitCORE=0
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

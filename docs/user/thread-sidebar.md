@@ -59,6 +59,28 @@ Pin a thread from its menu or with the pin button that appears when you hover ov
 
 The thread you are viewing has a blue bar at the left of its row. With several sessions open side by side, the bar follows the pane you are working in.
 
+### Open on an Inbox
+
+CodeWrench opens on an Inbox. It lists your open sessions from every connected environment under **Decide**, **System Issues**, **Working On**, and **Finished**, with the helpers still at work for each one. A saved agent's session is listed while it needs you, and stays under **Agents** the rest of the time. Under **Finished**, work you stopped has a stop mark instead of a check. Press `j` and `k` or the arrow keys to move between rows and `Enter` to open one.
+
+**Not Now** on a row moves it to **Put Off** at the end of the Inbox and stops counting it, on every device. It returns by itself when it asks something new, or with **Bring Back**. A session paused by a usage limit, or one that failed over a week ago, has no **Not Now**.
+
+The command palette (`Cmd/Ctrl+K`) then starts with **Waiting for You**, the first five sessions that need an answer or stopped, and **Open Tabs**, the other side panel tabs of the session you are in. Type to search every session and tab.
+
+When the Director is on, what it needs from you is in the same list: its questions and suggestions, access and spending requests, and pull requests ready for your review under **Decide**, and work that stopped under **System Issues**. Choosing one opens the same answer panel as **Agents → Today**, over the Inbox. **Not Now** in that panel puts it off for three days.
+
+Opening a session shows its pull request beside the conversation, or its uncommitted changes when it has none and the agent is not still working. Once you open, close, or change that panel yourself, it stays as you left it. In a window under 1,360 pixels wide or on a phone it opens only when you ask, so the conversation keeps its room.
+
+The sidebar has an **Inbox** link with a count of what waits on you, and **Needs You** then lists only what the Inbox does not, such as check-ins no decision covers.
+
+The thread list is grouped by computer, then project. Each computer shows whether it is online, and computers and projects each open and close on their own. A project you have open on two computers appears under both. Every row starts with the same state icon the Inbox uses, and shows its branch when it has one. The thread you are viewing lists the agents it started underneath, those that need you first. Choose one to open its conversation.
+
+**New Session** and **Launch Team** are at the top of the sidebar. **Launch Team** opens the team form in the Code tab, in the project you are viewing when it is on this computer. Searching still shows one flat list, and pinned threads stay above the computers.
+
+On a computer, **Inbox**, **Agents** and **Code** are links in the sidebar instead of tabs at the top, and the sidebar stays beside all three. Your agents and your Code projects are in a menu at the start of the bar, named after the one you are viewing, with the same statuses and waiting counts as before. Opening a session, a draft or **New Session** from the sidebar leaves Agents or Code and shows it. Settling or archiving a session does not change the page you are on. An agent's conversation opened from the Director's Work page covers that page unless the window is wide enough for both. The tabs at the top return while the sidebar is hidden and in Settings. On a phone they are always there, with **Inbox** in place of **Threads**, except inside a session: there, **Inbox** at the top takes you back, with how many things wait on you.
+
+Turn off **Settings → General → Inbox Home** to go back to opening on a new thread and to your earlier thread list. The setting is kept on each device.
+
 ### Arrange threads in your own order
 
 With a sidebar row focused, press Up or Down to open the previous or next visible thread. Focus stays in the sidebar so you can keep moving, and stops at either end of the list. These keys keep their usual behavior while you are typing in the composer or renaming a thread.
@@ -171,7 +193,7 @@ The session status tells you whether work is running now:
 - **Queued** means work is waiting to start. **Starting agent** and **Preparing agent**
   mean the agent has not begun working yet. **Needs your input** means an approval
   or answer is required.
-- **Progress unconfirmed** means no new activity has arrived for at least five minutes.
+- **No activity for 5m** (or longer) means nothing new has arrived for at least five minutes.
   The working spinner stops and the sidebar shows a warning. Inspect the latest activity
   before retrying: a long build or model response may still be running. A dispatch-timeout
   notice means instruction delivery is uncertain; CodeWrench does not automatically resend it.
@@ -191,6 +213,8 @@ keeps the provider's explanation. Retry after the limit resets, or switch to
 another provider instance.
 On web and desktop, press **Resume** in an empty composer to continue a limited
 or interrupted turn manually.
+If a server restart stopped the task, a notice above the composer says so and
+offers **Continue**.
 Queued messages stay saved while the limit blocks the thread. They run after
 the continuation finishes. If the queue was held by a restart, resume it then.
 

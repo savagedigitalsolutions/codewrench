@@ -6,13 +6,19 @@ import { afterEach, expect, it, vi } from "vite-plus/test";
 import { SecretAccessTaskCard } from "./SecretAccessTaskCard";
 import { taskItem } from "./taskFixtures.test-support";
 
-const mocks = vi.hoisted(() => ({ answer: vi.fn() }));
+const mocks = vi.hoisted(() => ({
+  answer: vi.fn(),
+  threadShell: null as unknown,
+}));
 vi.mock("react-native", () => ({
   View: "div",
   Pressable: "button",
   Text: "span",
 }));
 vi.mock("../../components/AppText", () => ({ AppText: "span" }));
+vi.mock("../../state/entities", () => ({
+  useThreadShell: () => mocks.threadShell,
+}));
 vi.mock("../../state/server", () => ({ serverEnvironment: { agentApprovalsAnswer: "answer" } }));
 vi.mock("../../state/use-atom-command", () => ({
   useAtomCommand: () => mocks.answer,
@@ -47,6 +53,8 @@ async function renderCard(options?: {
   result?: string | null;
   onHandled?: (result: string) => void;
   onOpen?: (envId: EnvironmentId, tid: ThreadId) => void;
+  onNotNow?: () => void;
+  onBringBack?: () => void;
 }) {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   await act(() => {
@@ -59,32 +67,38 @@ async function renderCard(options?: {
         result={options?.result ?? null}
         onHandled={options?.onHandled ?? vi.fn()}
         onOpen={options?.onOpen ?? vi.fn()}
+        onNotNow={options?.onNotNow}
+        onBringBack={options?.onBringBack}
       />,
     );
   });
 }
 
-function press(label: string) {
+function findButton(accessibilityLabel: string) {
+  return renderer!.root.find(
+    (node) => node.type === "button" && node.props.accessibilityLabel === accessibilityLabel,
+  );
+}
+
+function press(accessibilityLabel: string) {
   return act(async () => {
-    const button = renderer!.root.find(
-      (node) => node.type === "button" && node.props.accessibilityLabel === label,
-    );
-    await button.props.onPress();
+    await findButton(accessibilityLabel).props.onPress();
   });
 }
 
 afterEach(async () => {
   await act(() => renderer?.unmount());
   renderer = undefined;
+  mocks.threadShell = null;
   vi.clearAllMocks();
   vi.unstubAllGlobals();
 });
 
 it.each([
-  ["Allow Once", "allow_once", "Allowed Once"],
-  ["Allow for This Task", "allow_task", "Allowed for This Task"],
-  ["Deny", "deny", "Denied"],
-])("dispatches secret_use decision %s", async (label, decision, handledText) => {
+  ["Allow Once: Use Deploy Token", "allow_once", "Allowed Once"],
+  ["Allow for This Task: Use Deploy Token", "allow_task", "Allowed for This Task"],
+  ["Deny: Use Deploy Token", "deny", "Denied"],
+])("dispatches secret_use decision via item-scoped %s", async (label, decision, handledText) => {
   mocks.answer.mockResolvedValue({ _tag: "Success" });
   const onHandled = vi.fn();
   await renderCard({ onHandled });
@@ -98,13 +112,60 @@ it.each([
   expect(onHandled).toHaveBeenCalledExactlyOnceWith(handledText);
 });
 
-it("opens the originating thread when Open Thread is pressed", async () => {
+it("opens the originating thread when Open is pressed and keeps Open enabled while busy", async () => {
+  let resolveAnswer!: (value: { _tag: "Success" }) => void;
+  mocks.answer.mockImplementation(
+    () =>
+      new Promise<{ _tag: "Success" }>((resolve) => {
+        resolveAnswer = resolve;
+      }),
+  );
   const onOpen = vi.fn();
   await renderCard({ onOpen });
 
-  await press("Open Thread");
+  await act(async () => {
+    void findButton("Allow Once: Use Deploy Token").props.onPress();
+  });
 
+  expect(findButton("Allow Once: Use Deploy Token").props.disabled).toBe(true);
+  expect(findButton("Open Use Deploy Token").props.disabled).toBeFalsy();
+  await press("Open Use Deploy Token");
   expect(onOpen).toHaveBeenCalledExactlyOnceWith(environmentId, threadId);
+
+  await act(async () => {
+    resolveAnswer({ _tag: "Success" });
+  });
+});
+
+it("renders originating thread title and latest assistant preview from thread shell", async () => {
+  mocks.threadShell = {
+    title: "Release v2.4.0",
+    source: {
+      latestVisibleMessage: {
+        role: "assistant",
+        text: "I built the release artifacts and need the deploy token to push the tag.",
+      },
+    },
+  };
+  await renderCard();
+  const serialized = JSON.stringify(renderer!.toJSON());
+  expect(serialized).toContain("Release v2.4.0");
+  expect(serialized).toContain(
+    "I built the release artifacts and need the deploy token to push the tag.",
+  );
+});
+
+it("triggers Not Now and Bring Back callbacks without firing a secret_use answer", async () => {
+  const onNotNow = vi.fn();
+  await renderCard({ onNotNow });
+  await press("Not now: Use Deploy Token");
+  expect(onNotNow).toHaveBeenCalledOnce();
+  expect(mocks.answer).not.toHaveBeenCalled();
+
+  const onBringBack = vi.fn();
+  await renderCard({ onBringBack });
+  await press("Bring back: Use Deploy Token");
+  expect(onBringBack).toHaveBeenCalledOnce();
 });
 
 it("shows an error alert without calling onHandled when the command fails", async () => {
@@ -112,7 +173,7 @@ it("shows an error alert without calling onHandled when the command fails", asyn
   const onHandled = vi.fn();
   await renderCard({ onHandled });
 
-  await press("Allow Once");
+  await press("Allow Once: Use Deploy Token");
 
   expect(onHandled).not.toHaveBeenCalled();
   expect(JSON.stringify(renderer!.toJSON())).toContain("Could not send that decision");

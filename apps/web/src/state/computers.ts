@@ -1,9 +1,17 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
   createComputersEnvironmentAtoms,
+  readComputerClipboard,
   resolveComputerLiveViewUrl,
+  writeComputerClipboard,
 } from "@t3tools/client-runtime/state/computers";
-import type { EnvironmentId } from "@t3tools/contracts";
+import { createRuntimeCommand, runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+import type {
+  ComputerClipboardContent,
+  ComputerClipboardWriteInput,
+  ComputerClipboardWriteResult,
+  EnvironmentId,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/unstable/reactivity";
@@ -48,10 +56,82 @@ const EMPTY_URL_ATOM = Atom.make(AsyncResult.initial<string, never>()).pipe(
 export function useComputerLiveViewUrl(key: LiveViewKey | null): string | Error | null {
   const result = useAtomValue(key === null ? EMPTY_URL_ATOM : liveViewUrlAtom(liveViewKey(key)));
   if (AsyncResult.isSuccess(result)) return result.value;
-  if (AsyncResult.isFailure(result)) return new Error("Could not authorize the live view.");
+  // Asking again after a failure is minting too, so a second failure is seen as a new one.
+  if (AsyncResult.isFailure(result) && !result.waiting)
+    return new Error("Could not authorize the live view.");
   return null;
 }
 
 export function refreshComputerLiveViewUrl(key: LiveViewKey): void {
   appAtomRegistry.refresh(liveViewUrlAtom(liveViewKey(key)));
+}
+
+const readClipboardCommand = createRuntimeCommand(connectionAtomRuntime, {
+  label: "web:computers:clipboard:read",
+  execute: (
+    input: {
+      readonly environmentId: EnvironmentId;
+      readonly agentId: string;
+      readonly knownHash?: string;
+    },
+    registry,
+  ) =>
+    Effect.gen(function* () {
+      const prepared = Option.getOrNull(
+        registry.get(environmentSession.preparedConnectionValueAtom(input.environmentId)),
+      );
+      if (prepared === null) return null;
+      return yield* readComputerClipboard({
+        prepared,
+        agentId: input.agentId,
+        ...(input.knownHash === undefined ? {} : { knownHash: input.knownHash }),
+      });
+    }),
+});
+
+const writeClipboardCommand = createRuntimeCommand(connectionAtomRuntime, {
+  label: "web:computers:clipboard:write",
+  execute: (
+    input: {
+      readonly environmentId: EnvironmentId;
+      readonly agentId: string;
+      readonly content: ComputerClipboardWriteInput;
+    },
+    registry,
+  ) =>
+    Effect.gen(function* () {
+      const prepared = Option.getOrNull(
+        registry.get(environmentSession.preparedConnectionValueAtom(input.environmentId)),
+      );
+      if (prepared === null) return null;
+      return yield* writeComputerClipboard({
+        prepared,
+        agentId: input.agentId,
+        content: input.content,
+      });
+    }),
+});
+
+export async function readRemoteComputerClipboard(input: {
+  readonly environmentId: EnvironmentId;
+  readonly agentId: string;
+  readonly knownHash?: string;
+}): Promise<ComputerClipboardContent | null> {
+  const result = await runAtomCommand(appAtomRegistry, readClipboardCommand, input, {
+    reportFailure: false,
+    reportDefect: false,
+  });
+  return result._tag === "Success" ? result.value : null;
+}
+
+export async function writeRemoteComputerClipboard(input: {
+  readonly environmentId: EnvironmentId;
+  readonly agentId: string;
+  readonly content: ComputerClipboardWriteInput;
+}): Promise<ComputerClipboardWriteResult | null> {
+  const result = await runAtomCommand(appAtomRegistry, writeClipboardCommand, input, {
+    reportFailure: false,
+    reportDefect: false,
+  });
+  return result._tag === "Success" ? result.value : null;
 }

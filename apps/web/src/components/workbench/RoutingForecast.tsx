@@ -12,6 +12,7 @@ import type {
 import { serverEnvironment } from "../../state/server";
 import { DraftId, useComposerDraftStore } from "../../composerDraftStore";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import {
   createDebouncedRunner,
   forecastLine,
@@ -171,8 +172,13 @@ export function RoutingForecast({
   });
   if (!line) return null;
   return (
-    <span data-wb-routing-forecast="" role="status" aria-live="polite">
-      {line}
-    </span>
+    <Tooltip>
+      <TooltipTrigger
+        render={<span data-wb-routing-forecast="" role="status" aria-live="polite" />}
+      >
+        {line}
+      </TooltipTrigger>
+      <TooltipPopup>{line}</TooltipPopup>
+    </Tooltip>
   );
 }

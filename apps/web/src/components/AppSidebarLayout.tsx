@@ -33,7 +33,7 @@ import { selectActiveRightPanel, useRightPanelStore } from "../rightPanelStore";
 import { selectThreadTerminalUiState, useTerminalUiStateStore } from "../terminalUiStateStore";
 import { resolveThreadRouteRef } from "../threadRoutes";
 import { primaryServerKeybindingsAtom } from "../state/server";
-import { useLegacySidebarEnabled } from "../hooks/useSettings";
+import { useClientSettings, useLegacySidebarEnabled } from "../hooks/useSettings";
 import {
   PanelAnimationSuppressionProvider,
   usePanelAnimationSettings,
@@ -206,9 +206,14 @@ export function AppSidebarLayout({ children }: { children: ReactNode }) {
   const panelAnimationsSuppressed = usePanelNavigationSuppression(pathname);
   const routePanelAnimationsActive = panelAnimationsActive && !panelAnimationsSuppressed;
   const isOnSettings = pathname === "/settings" || pathname.startsWith("/settings/");
-  // Agent and Code bring their own rail, so the thread sidebar steps aside for both.
+  // Agent and Code bring their own rail, so the thread sidebar steps aside for both. With the
+  // Inbox setting on there is one sidebar everywhere, and those rails fold into their bars.
+  const keepsSidebar = useClientSettings((settings) => settings.workspaceInboxEnabled);
   const agentWorkspace =
-    useWorkbenchStore((s) => s.mode !== "thread") && !isOnSettings && pathname !== "/usage";
+    useWorkbenchStore((s) => s.mode !== "thread") &&
+    !keepsSidebar &&
+    !isOnSettings &&
+    pathname !== "/usage";
   const [sidebarWidth, setSidebarWidth] = useState(readInitialThreadSidebarWidth);
   // Subscribed rather than read once: the clamp must track live window size,
   // and a clamped drag ends with an unchanged width, which skips the re-render

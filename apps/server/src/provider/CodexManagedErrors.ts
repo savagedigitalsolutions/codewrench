@@ -2,9 +2,11 @@ import * as Schema from "effect/Schema";
 
 const decodeJson = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 // UnexpectedResponseError can extract error.message and discard code/param.
-// Only this exact server message identifies rejected input without those fields.
-const subscriptionInputErrorMessage =
-  "User subscription sharing currently supports only text, image, and file messages, item references, additional tools, compaction summaries, reasoning items, Web Search call items, developer function and custom tool call items, and programmatic tool calling items. Remove unsupported input items or use an API key instead.";
+// Only these exact server messages identify rejected input without those fields.
+const subscriptionInputErrorMessages = [
+  "User subscription sharing currently supports only text, image, and file messages, item references, additional tools, compaction summaries, reasoning items, Web Search call items, developer function and custom tool call items, and programmatic tool calling items. Remove unsupported input items or use an API key instead.",
+  "User subscription sharing supports text, image, and file input. Remove unsupported content or use an API key instead.",
+] as const;
 const httpErrorMetadata =
   /^(?:, (?:url|cf-ray|request id|auth error|auth error code): [^\r\n]+)*$/u;
 // The sharing allowance is refused with this sentence instead of an error code.
@@ -73,8 +75,10 @@ export function isCodexSubscriptionInputError(value: unknown): boolean {
     if (typeof value === "string") {
       const body = value.replace(/^unexpected status 400(?: Bad Request)?:\s*/u, "").trim();
       if (
-        body.startsWith(subscriptionInputErrorMessage) &&
-        httpErrorMetadata.test(body.slice(subscriptionInputErrorMessage.length))
+        subscriptionInputErrorMessages.some(
+          (message) =>
+            body.startsWith(message) && httpErrorMetadata.test(body.slice(message.length)),
+        )
       )
         return true;
       try {
@@ -113,10 +117,12 @@ export function classifyCodexManagedError(value: unknown) {
   for (const [code, failure] of Object.entries(failures)) {
     if (!text.includes(code)) continue;
     if (code === "subscription_sharing_unsupported_capability") {
-      // A tool_search call saved in an earlier turn is resent with every
-      // resumed request, so only a fresh session gets past it.
+      // Unsupported input items or inline content (such as tool_search or
+      // input_audio) saved in an earlier turn are resent with every resumed
+      // request, so only a fresh session gets past them.
       if (
         text.includes("Remove unsupported input items") ||
+        text.includes("Remove unsupported content") ||
         text.includes("agent_message") ||
         text.includes("tool 'tool_search'")
       )
@@ -150,6 +156,13 @@ export function classifyCodexManagedError(value: unknown) {
     return {
       ...legacyFailures.subscription_sharing_usage_limit_exceeded,
       code: "subscription_sharing_usage_limit_exceeded",
+    };
+  if (isCodexSubscriptionInputError(value))
+    return {
+      ...legacyFailures.subscription_sharing_unsupported_capability,
+      code: "codex_unsupported_history",
+      message:
+        "ChatGPT sharing rejected an item in this session's history. A fresh session with a conversation summary can continue using the same model.",
     };
   return undefined;
 }

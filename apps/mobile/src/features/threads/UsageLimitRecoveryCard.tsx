@@ -57,6 +57,9 @@ export function UsageLimitRecoveryCard({
   const updateServerSettings = useAtomCommand(serverEnvironment.updateSettings, {
     reportFailure: false,
   });
+  const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders, {
+    reportFailure: false,
+  });
   const [pendingAction, setPendingAction] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const pending = pendingAction !== null;
@@ -268,30 +271,61 @@ export function UsageLimitRecoveryCard({
         </View>
       ) : null}
 
-      {canSchedule ? (
-        <View className="flex-row flex-wrap gap-2">
-          <Pressable
-            accessibilityRole="button"
-            disabled={pending}
-            onPress={() => void toggle("resume")}
-            className="self-start rounded-lg bg-subtle px-3 py-2 active:opacity-70"
-          >
-            <Text className="text-sm text-foreground">
-              {scheduled ? "Cancel auto-resume" : "Resume at reset"}
-            </Text>
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            disabled={pending || (!snoozed && Date.parse(resetAt!) <= Date.now())}
-            onPress={() => void toggle("snooze")}
-            className="self-start rounded-lg bg-subtle px-3 py-2 active:opacity-70"
-          >
-            <Text className="text-sm text-foreground">
-              {snoozed ? "Wake now" : "Snooze until reset"}
-            </Text>
-          </Pressable>
-        </View>
-      ) : null}
+      <View className="flex-row flex-wrap gap-2">
+        <Pressable
+          accessibilityRole="button"
+          disabled={pending}
+          onPress={() => {
+            void (async () => {
+              setPendingAction("check-again");
+              setError(null);
+              void Haptics.selectionAsync();
+              try {
+                const result = await refreshProviders({
+                  environmentId,
+                  input: { instanceId: currentInstanceId, releaseHolds: true },
+                });
+                if (result._tag === "Failure") throw squashAtomCommandFailure(result);
+              } catch (cause) {
+                setError(
+                  cause instanceof Error ? cause.message : "Could not check account status.",
+                );
+              } finally {
+                setPendingAction(null);
+              }
+            })();
+          }}
+          className="self-start rounded-lg border border-border bg-subtle px-3 py-2 active:opacity-70 disabled:opacity-50"
+        >
+          <Text className="text-sm text-foreground">
+            {pendingAction === "check-again" ? "Checking…" : "Check again"}
+          </Text>
+        </Pressable>
+        {canSchedule ? (
+          <>
+            <Pressable
+              accessibilityRole="button"
+              disabled={pending}
+              onPress={() => void toggle("resume")}
+              className="self-start rounded-lg bg-subtle px-3 py-2 active:opacity-70"
+            >
+              <Text className="text-sm text-foreground">
+                {scheduled ? "Cancel auto-resume" : "Resume at reset"}
+              </Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              disabled={pending || (!snoozed && Date.parse(resetAt!) <= Date.now())}
+              onPress={() => void toggle("snooze")}
+              className="self-start rounded-lg bg-subtle px-3 py-2 active:opacity-70"
+            >
+              <Text className="text-sm text-foreground">
+                {snoozed ? "Wake now" : "Snooze until reset"}
+              </Text>
+            </Pressable>
+          </>
+        ) : null}
+      </View>
       {error ? (
         <Text accessibilityRole="alert" className="text-sm text-destructive">
           {error}

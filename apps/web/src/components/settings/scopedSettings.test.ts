@@ -18,6 +18,7 @@ import {
   resolveScopedSettingsTargets,
   scopedSettingsAreMixed,
   scopedSettingsSource,
+  scopedSidebarProjectGroupingModeSupport,
   scopedSidebarTextSizeSupport,
   selectScopedSettingsEnvironments,
 } from "./scopedSettings";
@@ -31,6 +32,8 @@ function environment(
     settings?: Partial<ServerSettings>;
     projectOverrides?: boolean;
     sidebarTextSize?: boolean;
+    sidebarThreadOrder?: boolean;
+    sidebarProjectGroupingMode?: boolean;
     agentBrief?: boolean;
   } = {},
 ) {
@@ -49,6 +52,8 @@ function environment(
               capabilities: {
                 projectSettingsOverrides: options.projectOverrides !== false,
                 sidebarTextSize: options.sidebarTextSize !== false,
+                sidebarThreadOrder: options.sidebarThreadOrder !== false,
+                sidebarProjectGroupingMode: options.sidebarProjectGroupingMode !== false,
                 agentBrief: options.agentBrief !== false,
               },
             },
@@ -486,6 +491,98 @@ describe("sidebar text size with a server that predates it", () => {
     expect(scopedSidebarTextSizeSupport(targets[1]!, targets, [large, older]).targetStoresIt).toBe(
       false,
     );
+  });
+});
+
+describe("sidebar project grouping mode with a server that predates it", () => {
+  const older = environment("remote-server", {
+    sidebarThreadOrder: true,
+    sidebarProjectGroupingMode: false,
+  });
+  const patch = {
+    sharedSidebarProjectGroupingMode: "separate" as const,
+    sidebarProjectGroupingMode: "separate" as const,
+  };
+  const both = resolveSettingsScope({}, [], [laptop, older]);
+  const onlyOlder = resolveSettingsScope({}, [], [older]);
+
+  it("writes the shared server key only where sidebarProjectGroupingMode is advertised and keeps a local copy", () => {
+    const plan = planScopedSettingsPatch(both, [laptop, older], patch);
+    expect(plan.serverWrites).toEqual([
+      {
+        environmentId: laptop.environmentId,
+        label: "Laptop",
+        patch: { sharedSidebarProjectGroupingMode: "separate" },
+      },
+    ]);
+    expect(plan.clientPatch).toEqual({ sidebarProjectGroupingMode: "separate" });
+    expect(plan.unavailableReason).toBeNull();
+  });
+
+  it("saves on this device without a warning when no selected server advertises sidebarProjectGroupingMode", () => {
+    const plan = planScopedSettingsPatch(onlyOlder, [older], patch);
+    expect(plan.serverWrites).toEqual([]);
+    expect(plan.hasClientWrite).toBe(true);
+    expect(plan.unavailableReason).toBeNull();
+  });
+
+  it("ignores older servers and treats untouched default servers as unmixed against explicit repository", () => {
+    const untouchedCapable = environment("Untouched");
+    const explicitDefaultCapable = environment("Desktop", {
+      settings: { sharedSidebarProjectGroupingMode: "repository" },
+    });
+    const separateCapable = environment("Laptop", {
+      settings: { sharedSidebarProjectGroupingMode: "separate" },
+    });
+
+    const unmixedTargets = resolveScopedSettingsTargets(
+      resolveSettingsScope({}, [], [untouchedCapable, explicitDefaultCapable, older]),
+      [untouchedCapable, explicitDefaultCapable, older],
+    );
+    expect(
+      scopedSidebarProjectGroupingModeSupport(unmixedTargets[0]!, unmixedTargets, [
+        untouchedCapable,
+        explicitDefaultCapable,
+        older,
+      ]),
+    ).toEqual({
+      targetStoresIt: true,
+      mixed: false,
+      olderEnvironmentLabels: ["remote-server"],
+      hasUntouchedTarget: true,
+    });
+    expect(
+      scopedSidebarProjectGroupingModeSupport(
+        unmixedTargets[0]!,
+        unmixedTargets,
+        [untouchedCapable, explicitDefaultCapable, older],
+        "separate",
+      ),
+    ).toEqual({
+      targetStoresIt: true,
+      mixed: true,
+      olderEnvironmentLabels: ["remote-server"],
+      hasUntouchedTarget: true,
+    });
+    expect(
+      scopedSidebarProjectGroupingModeSupport(unmixedTargets[2]!, unmixedTargets, [
+        untouchedCapable,
+        explicitDefaultCapable,
+        older,
+      ]).targetStoresIt,
+    ).toBe(false);
+
+    const mixedTargets = resolveScopedSettingsTargets(
+      resolveSettingsScope({}, [], [untouchedCapable, separateCapable, older]),
+      [untouchedCapable, separateCapable, older],
+    );
+    expect(
+      scopedSidebarProjectGroupingModeSupport(mixedTargets[0]!, mixedTargets, [
+        untouchedCapable,
+        separateCapable,
+        older,
+      ]).mixed,
+    ).toBe(true);
   });
 });
 

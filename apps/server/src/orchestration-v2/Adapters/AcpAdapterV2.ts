@@ -47,6 +47,7 @@ import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
@@ -104,7 +105,11 @@ import {
   type BackgroundWorkReport,
   backgroundWorkNotification,
 } from "../Notification.ts";
-import { makeProviderFailure, makeProviderRetryTurnItem } from "../ProviderFailure.ts";
+import {
+  makeProviderFailure,
+  makeProviderRetryTurnItem,
+  redactProviderFailureText,
+} from "../ProviderFailure.ts";
 import { acpSelectionTransition } from "../ProviderSelectionTransition.ts";
 import {
   isProviderNativeImageAttachment,
@@ -127,6 +132,68 @@ export const ACP_PROTOCOL = "acp.ndjson-jsonrpc" as const;
  * wake. Longer floors (4–20s) only prolonged Working. No per-model carveouts.
  */
 const ACP_DEFERRED_FINALIZE_DEBOUNCE: Duration.Input = "3000 millis";
+
+const isAcpRequestError = Schema.is(EffectAcpErrors.AcpRequestError);
+
+function matchesSessionFailureReplyOpening(
+  sessionFailureReply: NonNullable<AcpAdapterV2Flavor["sessionFailureReply"]>,
+  opening: string,
+): boolean {
+  const prefixes = [
+    ...(sessionFailureReply.prefix === undefined ? [] : [sessionFailureReply.prefix]),
+    ...(sessionFailureReply.prefixes ?? []),
+  ];
+  return prefixes.some(
+    (prefix) => prefix.length > 0 && (opening.startsWith(prefix) || prefix.startsWith(opening)),
+  );
+}
+
+function defaultAcpPromptFailure(cause: unknown): OrchestrationV2ProviderFailure {
+  return makeProviderFailure({
+    cause,
+    ...(isAcpRequestError(cause)
+      ? {
+          message: cause.errorMessage,
+          code: String(cause.code),
+        }
+      : {}),
+    class: "provider_error",
+  });
+}
+
+function acpPromptFailureLogDetails(
+  cause: Cause.Cause<unknown>,
+  failure: OrchestrationV2ProviderFailure,
+) {
+  const squashed = Cause.squash(cause);
+  const errorTag =
+    typeof squashed === "object" &&
+    squashed !== null &&
+    "_tag" in squashed &&
+    typeof squashed._tag === "string"
+      ? squashed._tag
+      : squashed instanceof Error
+        ? squashed.name
+        : undefined;
+  const errorCode = isAcpRequestError(squashed)
+    ? String(squashed.code)
+    : (failure.code ?? undefined);
+  const rawErrorMessage = isAcpRequestError(squashed)
+    ? squashed.errorMessage
+    : squashed instanceof Error && squashed.message.trim().length > 0
+      ? squashed.message
+      : failure.message;
+  const errorMessage = redactProviderFailureText(rawErrorMessage);
+  const method = isAcpRequestError(squashed) ? squashed.method : undefined;
+  return {
+    ...(errorTag === undefined ? {} : { errorTag }),
+    ...(errorCode === undefined ? {} : { errorCode }),
+    errorMessage,
+    ...(method === undefined ? {} : { method }),
+    failureClass: failure.class,
+    cause: redactProviderFailureText(Cause.pretty(cause)),
+  };
+}
 
 export interface AcpAdapterV2RuntimeInput {
   readonly cwd: string;
@@ -223,7 +290,8 @@ export interface AcpAdapterV2Flavor {
    * anything else is shown as usual.
    */
   readonly sessionFailureReply?: {
-    readonly prefix: string;
+    readonly prefix?: string;
+    readonly prefixes?: ReadonlyArray<string>;
     readonly classify: (text: string) => OrchestrationV2ProviderFailure | undefined;
     readonly classifyFailedToolOutput?: (
       output: string,
@@ -4479,10 +4547,7 @@ export function makeAcpAdapterV2(
                 ) {
                   const held = (context.heldReply?.text ?? "") + text;
                   const opening = held.trimStart();
-                  if (
-                    opening.startsWith(sessionFailureReply.prefix) ||
-                    sessionFailureReply.prefix.startsWith(opening)
-                  ) {
+                  if (matchesSessionFailureReplyOpening(sessionFailureReply, opening)) {
                     context.heldReply = {
                       text: held,
                       messageId: context.heldReply?.messageId ?? update.messageId,
@@ -4545,8 +4610,7 @@ export function makeAcpAdapterV2(
                   context.heldReply !== undefined ||
                   (sessionFailureReply !== undefined &&
                     context.assistant.current === null &&
-                    (opening.startsWith(sessionFailureReply.prefix) ||
-                      sessionFailureReply.prefix.startsWith(opening)))
+                    matchesSessionFailureReplyOpening(sessionFailureReply, opening))
                 ) {
                   // A whole message restating held opening text or matching a session-failure
                   // prefix stays held until turn completion or another update.
@@ -7383,6 +7447,14 @@ export function makeAcpAdapterV2(
                         yield* releaseHeldReply(context);
                       }
                       context.sessionFailure = sessionFailure;
+                      // Mark the dead runtime for replacement and retire its callback
+                      // generation before emitting turn.terminal so recovery or any
+                      // subsequent turn tears down the broken process cleanly instead of
+                      // reusing it and failing immediately with AcpRequestError.
+                      yield* Ref.set(runtimeRestartRequired, true);
+                      yield* quarantineNativeTransportAtGeneration(promptGeneration);
+                      yield* advanceRuntimeCallbackGeneration;
+                      yield* cancelPendingRuntimeRequests();
                       yield* finalizeTurn(context, "failed", sessionFailure);
                       return;
                     }
@@ -7422,14 +7494,13 @@ export function makeAcpAdapterV2(
                   promptGeneration,
                   Effect.gen(function* () {
                     if (context.finalized) return;
+                    const squashed = Cause.squash(cause);
+                    const failure =
+                      flavor.promptFailure?.(squashed) ?? defaultAcpPromptFailure(squashed);
                     yield* finalizeTurn(
                       context,
                       context.interrupted ? "interrupted" : "failed",
-                      flavor.promptFailure?.(Cause.squash(cause)) ??
-                        makeProviderFailure({
-                          cause: Cause.squash(cause),
-                          class: "provider_error",
-                        }),
+                      failure,
                     ).pipe(
                       Effect.andThen(
                         Effect.logWarning("orchestration-v2.acp-prompt-failed", {
@@ -7437,7 +7508,7 @@ export function makeAcpAdapterV2(
                           providerSessionId: input.providerSessionId,
                           providerThreadId: turnInput.providerThread.id,
                           providerTurnId,
-                          cause,
+                          ...acpPromptFailureLogDetails(cause, failure),
                         }),
                       ),
                     );

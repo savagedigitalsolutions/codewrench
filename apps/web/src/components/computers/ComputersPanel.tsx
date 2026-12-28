@@ -1,3 +1,4 @@
+import { computerFailureMessage } from "@t3tools/client-runtime/state/computers";
 import {
   SHARED_BROWSER_AGENT_ID,
   type ComputerCommand,
@@ -24,15 +25,12 @@ import { Skeleton } from "../ui/skeleton";
 import { useWorkbenchStore } from "../workbench/workbenchStore";
 import { BringSignInsButton } from "./BringSignIns";
 import { ComputerLiveView } from "./ComputerLiveView";
-import {
-  computerCards,
-  computerFailureMessage,
-  groupComputerCards,
-  stateLabel,
-} from "./computers.logic";
+import { computerCards, groupComputerCards, stateLabel } from "./computers.logic";
 import { useCanControlComputer } from "./useCanControlComputer";
 
 const REFRESH_MS = 15_000;
+/** The panel can load before the connection is up, and someone may be waiting for the screen. */
+const RETRY_MS = 2_000;
 
 /**
  * Every agent's own computer: whether it runs, start and stop, and the live view in place.
@@ -92,11 +90,13 @@ export function ComputersPanel(props: {
     [environmentId, run],
   );
 
+  const unreachable = listError !== null;
   useEffect(() => {
     void send({ _tag: "list" });
-    const timer = setInterval(() => void send({ _tag: "list" }), REFRESH_MS);
+    const everyMs = unreachable ? RETRY_MS : REFRESH_MS;
+    const timer = setInterval(() => void send({ _tag: "list" }), everyMs);
     return () => clearInterval(timer);
-  }, [send]);
+  }, [send, unreachable]);
 
   const act = async (agentId: string, tag: "start" | "stop") => {
     setBusy(agentId);
@@ -165,7 +165,10 @@ export function ComputersPanel(props: {
       ) : (
         groupComputerCards(cards).map((group) => (
           <section key={group.key} aria-label={group.label} className="flex flex-col gap-2">
-            <h3 className="text-sm font-medium text-muted-foreground">{group.label}</h3>
+            {/* The shared browser is one card that already has this name. */}
+            {group.key !== "shared" && (
+              <h3 className="text-sm font-medium text-muted-foreground">{group.label}</h3>
+            )}
             <ul className="grid gap-3 lg:grid-cols-2">
               {group.cards.map((card) => (
                 <ComputerCard
@@ -207,58 +210,78 @@ function ComputerCard(props: {
   const { card } = props;
   const state = card.status?.state ?? "absent";
   const running = state === "running";
+  const watched = props.watching && running;
+  const item = useRef<HTMLLIElement | null>(null);
+  // The live screen is sized to fit the window, so bring all of it into view when it opens.
+  useEffect(() => {
+    if (watched) item.current?.scrollIntoView?.({ block: "nearest" });
+  }, [watched]);
+  const heading = (
+    <>
+      <span className="min-w-0 truncate font-medium">{card.name}</span>
+      <Badge variant={running ? "success" : state === "unhealthy" ? "error" : "secondary"}>
+        {stateLabel(state)}
+      </Badge>
+      {card.status?.humanInControl === true && <Badge variant="warning">You Have Control</Badge>}
+      {card.status?.storage === "shared" && <Badge variant="outline">Shared Storage</Badge>}
+    </>
+  );
+  const actions = (
+    <>
+      {running ? (
+        <>
+          <Button size="sm" variant="outline" onClick={() => props.onWatch(!props.watching)}>
+            {props.watching ? <EyeOff aria-hidden /> : <Eye aria-hidden />}
+            {props.watching ? "Close Live View" : "Watch"}
+          </Button>
+          <Button size="sm" variant="ghost" disabled={props.busy} onClick={props.onStop}>
+            <Square aria-hidden />
+            {props.busy ? "Stopping…" : "Stop"}
+          </Button>
+        </>
+      ) : (
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={props.busy || !props.enabled}
+          onClick={props.onStart}
+        >
+          <Play aria-hidden />
+          {props.busy ? "Starting…" : "Start Computer"}
+        </Button>
+      )}
+      {card.agentId === SHARED_BROWSER_AGENT_ID && props.enabled && (
+        <BringSignInsButton environmentId={props.environmentId} />
+      )}
+    </>
+  );
   return (
     <li
+      ref={item}
       className="flex min-w-0 flex-col gap-3 rounded-lg border p-3 data-[watching=true]:lg:col-span-2"
       data-watching={props.watching}
     >
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="min-w-0 truncate font-medium">{card.name}</span>
-        <Badge variant={running ? "success" : state === "unhealthy" ? "error" : "secondary"}>
-          {stateLabel(state)}
-        </Badge>
-        {card.status?.humanInControl === true && <Badge variant="warning">You have control</Badge>}
-        {card.status?.storage === "shared" && <Badge variant="outline">Shared storage</Badge>}
-        <span className="ml-auto text-xs text-muted-foreground">
-          {card.status?.lastActiveAt != null
-            ? `Used ${formatRelativeTimeLabel(card.status.lastActiveAt)}`
-            : null}
-        </span>
-      </div>
-      <div className="flex flex-wrap gap-2">
-        {running ? (
-          <>
-            <Button size="sm" variant="outline" onClick={() => props.onWatch(!props.watching)}>
-              {props.watching ? <EyeOff aria-hidden /> : <Eye aria-hidden />}
-              {props.watching ? "Close live view" : "Watch"}
-            </Button>
-            <Button size="sm" variant="ghost" disabled={props.busy} onClick={props.onStop}>
-              <Square aria-hidden />
-              {props.busy ? "Stopping…" : "Stop"}
-            </Button>
-          </>
-        ) : (
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={props.busy || !props.enabled}
-            onClick={props.onStart}
-          >
-            <Play aria-hidden />
-            {props.busy ? "Starting…" : "Start computer"}
-          </Button>
-        )}
-        {card.agentId === SHARED_BROWSER_AGENT_ID && props.enabled && (
-          <BringSignInsButton environmentId={props.environmentId} />
-        )}
-      </div>
-      {props.watching && running && (
+      {watched ? (
         <ComputerLiveView
           environmentId={props.environmentId}
           agentId={card.agentId}
           agentName={card.name}
           canControl={props.isOwner}
+          heading={heading}
+          actions={actions}
         />
+      ) : (
+        <>
+          <div className="flex flex-wrap items-center gap-2">
+            {heading}
+            <span className="ml-auto text-xs text-muted-foreground">
+              {card.status?.lastActiveAt != null
+                ? `Used ${formatRelativeTimeLabel(card.status.lastActiveAt)}`
+                : null}
+            </span>
+          </div>
+          <div className="flex flex-wrap gap-2">{actions}</div>
+        </>
       )}
     </li>
   );

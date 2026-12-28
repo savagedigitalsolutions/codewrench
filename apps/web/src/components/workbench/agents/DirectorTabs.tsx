@@ -1,13 +1,17 @@
 /* oxlint-disable shadcn/no-unknown-classes -- The Calm Inbox classes are defined in workbench.css. */
-import { ListChecks, MessagesSquare, Monitor, Sun, Users } from "lucide-react";
+import { Check, Ellipsis, Inbox, ListChecks, MessagesSquare, Monitor, Users } from "lucide-react";
+import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../../ui/menu";
 import type { AgentView } from "../workbenchStore";
 import type { CalmInbox } from "./calmInbox.logic";
 
 const tabs = [
-  { view: "today", label: "Today", Icon: Sun },
-  { view: "sessions", label: "Sessions", Icon: MessagesSquare },
-  { view: "team", label: "Team", Icon: Users },
+  { view: "today", label: "Inbox", Icon: Inbox },
   { view: "work", label: "Work", Icon: ListChecks },
+  { view: "team", label: "Team", Icon: Users },
+] as const;
+
+const tools = [
+  { view: "sessions", label: "Sessions", Icon: MessagesSquare },
   { view: "computers", label: "Computers", Icon: Monitor },
 ] as const;
 
@@ -20,6 +24,7 @@ export function DirectorTabs({
   inbox: CalmInbox;
   onSelect: (view: AgentView) => void;
 }) {
+  const currentTool = tools.find((tool) => tool.view === view);
   return (
     <div data-wb-segmented="" role="group" aria-label="View">
       {tabs.map(({ view: tab, label, Icon }) => (
@@ -34,6 +39,30 @@ export function DirectorTabs({
           )}
         </button>
       ))}
+      <Menu>
+        <MenuTrigger
+          render={(props, state) => <button {...props} aria-expanded={state.open} />}
+          aria-current={currentTool ? "true" : undefined}
+          aria-label={currentTool ? `Tools, ${currentTool.label}` : undefined}
+        >
+          <Ellipsis size={16} aria-hidden />
+          Tools
+        </MenuTrigger>
+        <MenuPopup align="end">
+          {tools.map(({ view: tool, label, Icon }) => (
+            <MenuItem
+              key={tool}
+              data-wb-director-tool=""
+              aria-current={view === tool ? "page" : undefined}
+              onClick={() => onSelect(tool)}
+            >
+              <Icon aria-hidden />
+              {label}
+              {view === tool && <Check className="ml-auto" aria-hidden />}
+            </MenuItem>
+          ))}
+        </MenuPopup>
+      </Menu>
     </div>
   );
 }

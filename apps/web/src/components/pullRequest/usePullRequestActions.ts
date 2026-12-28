@@ -294,6 +294,7 @@ export function usePullRequestHandoffs({
       branch: prepared.value.branch,
       worktreePath: prepared.value.worktreePath,
       envMode: prepared.value.worktreePath === null ? "local" : "worktree",
+      keepsView: true,
     }).then(
       (session) => session !== null,
       () => false,

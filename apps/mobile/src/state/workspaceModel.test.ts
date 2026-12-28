@@ -2,6 +2,7 @@ import type { EnvironmentShellSummary } from "@t3tools/client-runtime/state/shel
 import {
   BearerConnectionProfile,
   BearerConnectionTarget,
+  RelayConnectionTarget,
 } from "@t3tools/client-runtime/connection";
 import { EnvironmentId } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
@@ -14,34 +15,48 @@ const ENVIRONMENT_ID = EnvironmentId.make("environment-1");
 
 function environment(
   phase: EnvironmentPresentation["connection"]["phase"],
+  options?: { readonly credentialRejected?: boolean; readonly relayManaged?: boolean },
 ): EnvironmentPresentation {
+  const relayManaged = options?.relayManaged ?? false;
   const connectionId = `bearer:${ENVIRONMENT_ID}`;
   return {
     environmentId: ENVIRONMENT_ID,
     label: "Julius's MacBook Pro",
-    displayUrl: "https://environment.example.test",
-    relayManaged: false,
-    entry: {
-      target: new BearerConnectionTarget({
-        environmentId: ENVIRONMENT_ID,
-        label: "Julius's MacBook Pro",
-        connectionId,
-      }),
-      profile: Option.some(
-        new BearerConnectionProfile({
-          connectionId,
-          environmentId: ENVIRONMENT_ID,
-          label: "Julius's MacBook Pro",
-          httpBaseUrl: "https://environment.example.test",
-          wsBaseUrl: "wss://environment.example.test",
-        }),
-      ),
-      enabled: true,
-    },
+    displayUrl: relayManaged ? null : "https://environment.example.test",
+    relayManaged,
+    entry: relayManaged
+      ? {
+          target: new RelayConnectionTarget({
+            environmentId: ENVIRONMENT_ID,
+            label: "Julius's MacBook Pro",
+          }),
+          profile: Option.none(),
+          enabled: true,
+        }
+      : {
+          target: new BearerConnectionTarget({
+            environmentId: ENVIRONMENT_ID,
+            label: "Julius's MacBook Pro",
+            connectionId,
+          }),
+          profile: Option.some(
+            new BearerConnectionProfile({
+              connectionId,
+              environmentId: ENVIRONMENT_ID,
+              label: "Julius's MacBook Pro",
+              httpBaseUrl: "https://environment.example.test",
+              wsBaseUrl: "wss://environment.example.test",
+            }),
+          ),
+          enabled: true,
+        },
     connection: {
       phase,
       error: phase === "error" ? "Connection failed." : null,
       traceId: phase === "error" ? "trace-1" : null,
+      ...(options?.credentialRejected === undefined
+        ? {}
+        : { credentialRejected: options.credentialRejected }),
     },
     serverConfig: null,
   };
@@ -115,5 +130,30 @@ describe("mobile workspace projection", () => {
     expect(state.hasPendingShellSnapshot).toBe(true);
     expect(state.hasReadyEnvironment).toBe(false);
     expect(state.connectionState).toBe("reconnecting");
+  });
+
+  it("includes credential-rejected bearer environments in pairingExpiredEnvironments while excluding relay-managed environments", () => {
+    const bearerEnvId = EnvironmentId.make("environment-bearer");
+    const relayEnvId = EnvironmentId.make("environment-relay");
+    const environments = [
+      projectWorkspaceEnvironment(
+        bearerEnvId,
+        environment("error", { credentialRejected: true, relayManaged: false }),
+      ),
+      projectWorkspaceEnvironment(
+        relayEnvId,
+        environment("error", { credentialRejected: true, relayManaged: true }),
+      ),
+    ];
+    const state = projectWorkspaceState({
+      isReady: true,
+      networkStatus: "online",
+      environments,
+      shellSummary: EMPTY_SHELL_SUMMARY,
+    });
+
+    expect(state.pairingExpiredEnvironments?.map((item) => item.environmentId)).toEqual([
+      bearerEnvId,
+    ]);
   });
 });

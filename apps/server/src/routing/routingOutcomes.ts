@@ -22,6 +22,8 @@ const SIGN_IN_FAILURE_CODES: ReadonlySet<string> = new Set([
   "claude_access_denied",
 ]);
 
+const TASK_QUALITY_FAILURE_CODES: ReadonlySet<string> = new Set(["repeated_tool_call"]);
+
 /** The provider refused the account or key itself; another turn on it fails the same way. */
 export const isSignInFailureCode = (code: string | null | undefined): boolean =>
   code != null && SIGN_IN_FAILURE_CODES.has(code);
@@ -43,6 +45,9 @@ export function deriveAttemptOutcome(input: {
   if (input.status !== "failed") return "unknown";
   if (input.failureClass === "usage_limit") return "quota_failure";
   if (isSignInFailureCode(input.failureCode)) return "auth_failure";
+  if (input.failureCode != null && TASK_QUALITY_FAILURE_CODES.has(input.failureCode)) {
+    return "task_quality_failure";
+  }
   if (
     ["transport_error", "provider_error", "permission_error", "validation_error"].includes(
       input.failureClass ?? "",

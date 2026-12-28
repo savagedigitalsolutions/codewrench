@@ -1,7 +1,7 @@
 import { CompanyFilter, useDirectorCompany } from "../director/CompanyFilter";
 import { useEnvironments } from "../../state/environments";
 import { DirectorSection } from "./DirectorSection";
-import { useCallback, useState } from "react";
+import { Fragment, useCallback, useState } from "react";
 import { useFocusEffect, useNavigation } from "@react-navigation/native";
 import { Pressable, TextInput, View } from "react-native";
 import { summarizeAgentBoard } from "@t3tools/client-runtime/state/agent-board";
@@ -11,6 +11,7 @@ import { ActionButton } from "./components/ActionButton";
 import { AgentBoardRow } from "../agents/AgentBoardRow";
 import { AgentConversationList } from "../agents/AgentConversationList";
 import { DirectorCallSection } from "../agents/DirectorCallSection";
+import { DirectorRingSection } from "../agents/DirectorRingSection";
 import type { MobileAgentBoardEntry } from "../../state/agent-board-entries";
 import { AgentCampaignsLinks } from "../campaigns/AgentCampaignsLinks";
 import { AgentCheckInsLink } from "./AgentCheckInsLink";
@@ -319,12 +320,14 @@ export function SettingsAgentsRouteScreen() {
             {selectedTargets
               .filter((target) => target.serverConfig.settings.director2?.voiceDirectorCall)
               .map((target) => (
-                <DirectorCallSection
-                  key={`call:${target.environmentId}`}
-                  environmentId={target.environmentId}
-                  label={target.label}
-                  connected={target.connection.phase === "connected"}
-                />
+                <Fragment key={`call:${target.environmentId}`}>
+                  <DirectorCallSection
+                    environmentId={target.environmentId}
+                    label={target.label}
+                    connected={target.connection.phase === "connected"}
+                  />
+                  <DirectorRingSection target={target} />
+                </Fragment>
               ))}
             {environments
               .filter((target) => selectedIds === null || selectedIds.has(target.environmentId))

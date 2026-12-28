@@ -32,6 +32,7 @@ import { hasNativeForegroundThreadDelivery } from "../agent-awareness/remoteRegi
 import { registerForegroundNotifications } from "./foregroundDelivery";
 import {
   newNoticeEvents,
+  pickWorkspaceBanner,
   nonThreadNotices,
   noticeKey,
   noticeReadAllOps,
@@ -97,7 +98,7 @@ export function NotificationsProvider(props: {
     });
   }, []);
   const announce = useCallback((notices: ReadonlyArray<MobileNotice>) => {
-    const next = notices.find((notice) => {
+    const eligible = notices.filter((notice) => {
       const environment = input.current.environments.find(
         (entry) => entry.environmentId === notice.environmentId,
       );
@@ -115,7 +116,12 @@ export function NotificationsProvider(props: {
           }),
       });
     });
-    if (next) setBanner({ ...next, shownOnPath: input.current.pathname });
+    if (!eligible.length) return;
+    const shownOnPath = input.current.pathname;
+    setBanner((active) => {
+      const next = pickWorkspaceBanner(eligible, active);
+      return next ? { ...next, shownOnPath } : active;
+    });
   }, []);
   const notices = useMemo(
     () =>

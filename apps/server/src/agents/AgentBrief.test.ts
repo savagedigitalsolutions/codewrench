@@ -2,10 +2,14 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it } from "@effect/vitest";
 import {
   AGENT_BRIEF_TASK_ID,
+  AgentWorkspaceError,
   DEFAULT_SERVER_SETTINGS,
+  ProviderDriverKind,
   ProviderInstanceId,
   RunId,
+  ScheduledTaskId,
   ThreadId,
+  agentGoalTaskId,
   type AgentBriefSettings,
   type OrchestrationV2ThreadShell,
   type ProjectId,
@@ -24,6 +28,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
+import * as ProviderRegistry from "../provider/Services/ProviderRegistry.ts";
 import * as DevicePush from "../push/DevicePush.ts";
 import * as AgentAwarenessRelay from "../relay/AgentAwarenessRelay.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
@@ -31,12 +36,14 @@ import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as AgentBrief from "./AgentBrief.ts";
 import * as AgentDirector from "./AgentDirector.ts";
-import { AGENT_BRIEF_PROMPT } from "./agentBriefPrompt.ts";
+import { collectBriefFacts } from "./agentBriefFacts.ts";
+import { AGENT_BRIEF_PROMPT, briefInputs, composeBriefPrompt } from "./agentBriefPrompt.ts";
 import * as AgentWorkspace from "./AgentWorkspace.ts";
 
 const mainThread = ThreadId.make("main-thread");
 const projectId = "project-1" as ProjectId;
 const OFF = DEFAULT_SERVER_SETTINGS.agentBrief;
+const DIRECTOR = DEFAULT_SERVER_SETTINGS.director2;
 const ON: AgentBriefSettings = { ...OFF, enabled: true };
 
 const agent: WorkspaceAgent = {
@@ -55,6 +62,7 @@ const agent: WorkspaceAgent = {
   archive: null,
   recovery: { disposition: "ready", summary: "", blockers: [], verifiedAt: null, evidence: [] },
   memories: [],
+  routineOwnershipVerified: true,
   primaryThreadId: mainThread,
   updatedAt: "2026-10-24T00:00:00.000Z",
 };
@@ -161,10 +169,13 @@ const makeLayer = (fakes: Fakes) => {
       register: () => Effect.void,
       unregister: () => Effect.void,
       start: () => Effect.void,
+      canSendSummary: Effect.succeed(true),
       sendSummary: (alert, reachedByRelay) =>
         Ref.update(fakes.pushed, (all) => [...all, alert]).pipe(
           Effect.andThen(Ref.update(fakes.skipped, (all) => [...all, reachedByRelay])),
+          Effect.as("sent" as const),
         ),
+      sendCall: () => Effect.die("The brief never rings."),
     }),
   );
   const relay = Layer.mock(AgentAwarenessRelay.AgentAwarenessRelay)({
@@ -173,6 +184,25 @@ const makeLayer = (fakes: Fakes) => {
   });
   const base = Layer.mergeAll(
     AgentWorkspace.layer,
+    Layer.mock(ProviderRegistry.ProviderRegistry)({
+      getProviders: Effect.succeed([
+        {
+          instanceId: ProviderInstanceId.make("claude"),
+          driver: ProviderDriverKind.make("claudeAgent"),
+          enabled: true,
+          installed: true,
+          version: null,
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: agent.updatedAt,
+          models: [
+            { slug: "claude-opus-5-5", name: "Test model", isCustom: false, capabilities: null },
+          ],
+          slashCommands: [],
+          skills: [],
+        },
+      ]),
+    }),
     threads,
     Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
     NodeCrypto.layer,
@@ -353,6 +383,213 @@ it.effect("a brief run is sent the fixed request plus today's facts", () =>
   ),
 );
 
+const briefServices = Effect.gen(function* () {
+  return {
+    threads: yield* ThreadManagementService.ThreadManagementService,
+    agents: yield* AgentWorkspace.AgentWorkspace,
+    director: yield* AgentDirector.AgentDirector,
+    sql: yield* SqlClient.SqlClient,
+  };
+});
+
+it.effect("keeps private work in the owner's counts and out of the shared brief", () =>
+  withHarness((fakes) =>
+    Effect.gen(function* () {
+      yield* chooseMain;
+      const services = yield* briefServices;
+      const { agents, sql } = services;
+      const brief = yield* AgentBrief.AgentBrief;
+      yield* TestClock.setTime(Date.parse("2026-10-24T09:00:00.000Z"));
+      yield* brief.reconcile(OFF, ON);
+      assert.isNull(yield* brief.checkHeadline);
+      const lane = "org:finance-admin";
+      yield* agents.saveGoals({
+        expectedRevision: 0,
+        agent: {
+          ...agent,
+          profile: { ...agent.profile, id: lane },
+          primaryThreadId: "opaque-home",
+          threadIds: ["opaque-secondary", "director-worker:owned"],
+          archivedAt: agent.updatedAt,
+          goals: [
+            {
+              id: "opaque-goal",
+              title: "Restricted goal",
+              outcome: "Test",
+              schedule: { type: "fixed_time", timeOfDay: "12:00" },
+              status: "active",
+              autonomy: "propose",
+              scheduledTaskId: agentGoalTaskId("opaque-goal"),
+              createdAt: agent.updatedAt,
+              updatedAt: agent.updatedAt,
+            },
+          ],
+        },
+      });
+      yield* Ref.update(fakes.shells, (all) => [
+        ...all,
+        asking("seo", "req"),
+        shell({
+          ...asking("opaque-home", "private"),
+          title: "Restricted home",
+          latestVisibleMessage: { role: "assistant", text: "Restricted reply" },
+        }),
+        shell({ id: "opaque-secondary", status: "failed", lastError: "Restricted error" }),
+        shell({ id: "agent:" + lane, title: "Restricted canonical", activeRunId: "active" }),
+        shell({
+          id: "fork",
+          title: "Restricted copy",
+          lineage: {
+            parentThreadId: "opaque-secondary",
+            rootThreadId: "opaque-secondary",
+            relationshipToParent: "fork",
+          },
+          latestRunId: "finished",
+          latestRunCompletedAt: at("2026-10-24T08:00:00Z"),
+        }),
+      ]);
+      yield* sql`
+        INSERT INTO workbench_agent_checkins
+          (id, agent_id, goal_id, thread_id, created_at, summary, needs_from_owner, source, status)
+        VALUES
+          ('one', ${lane}, 'old-goal', 'old-thread', '2026-10-24', 'Test', 'Restricted owner', 'agent', 'pending'),
+          ('two', 'agent-1', 'opaque-goal', 'old-wake', '2026-10-24', 'Test', 'Restricted goal', 'agent', 'pending'),
+          ('three', 'agent-1', 'g3', 'director-worker:owned', '2026-10-24', 'Test', 'Restricted worker', 'agent', 'pending'),
+          ('four', 'agent-1', 'g4', ${mainThread}, '2026-10-24', 'Test', 'Review the report?', 'agent', 'pending')
+      `;
+      assert.equal(yield* brief.checkHeadline, "1 thing in progress and 7 that need you");
+      const facts = yield* collectBriefFacts(services);
+      assert.deepEqual(
+        facts.shells.map((s) => s.id),
+        [mainThread, "seo"],
+      );
+      assert.deepEqual(
+        facts.checkIns.map((c) => c.id),
+        ["four"],
+      );
+      const base = (yield* briefTask)!;
+      const inputs = briefInputs({
+        facts,
+        tasks: [
+          { id: "agent-goal:opaque-goal" },
+          { id: "agent-goal:" + lane },
+          { id: "previous", runThreadId: ThreadId.make("opaque-secondary") },
+          { id: "bound", threadId: ThreadId.make("opaque-home") },
+          {
+            id: "wake",
+            threadId: ThreadId.make("director-worker:wake:agent-goal:opaque-goal:123:scheduled"),
+          },
+          { id: "public", title: "Publish report" },
+        ].map((task) => ({
+          ...base,
+          threadId: null,
+          title: "Restricted schedule",
+          ...task,
+          id: ScheduledTaskId.make(task.id),
+          nextRunAt: "2026-10-24T12:00:00.000Z",
+        })),
+        sinceMs: null,
+        nowMs: Date.parse("2026-10-24T09:00:00Z"),
+        endOfDayMs: Date.parse("2026-10-24T23:59:59Z"),
+      });
+      assert.deepEqual(
+        inputs.scheduledToday.map((t) => t.title),
+        ["Publish report"],
+      );
+      assert.equal(inputs.headline, "Nothing in progress and 2 that need you");
+      assert.notInclude(composeBriefPrompt(AGENT_BRIEF_PROMPT, inputs), "Restricted");
+      yield* (yield* ScheduledTaskService.ScheduledTaskService).runNow({ id: AGENT_BRIEF_TASK_ID });
+      const [sent] = yield* Ref.get(fakes.sent);
+      assert.include(sent!.text, "Task seo: A question is waiting.");
+      assert.include(sent!.text, "Review the report?");
+      assert.notInclude(sent!.text, "Restricted");
+    }),
+  ),
+);
+
+it.effect("resolves reassigned workers, old goal wakes and uncertain runs before counting", () =>
+  withHarness((fakes) =>
+    Effect.gen(function* () {
+      yield* chooseMain;
+      const services = yield* briefServices;
+      const { sql } = services;
+      const lane = "org:finance-admin";
+      yield* sql`
+        INSERT INTO director_items
+          (id, title, spec, state, priority, origin, created_at, updated_at, lane_agent_id, requested_by_agent_id, thread_id)
+        VALUES
+          ('owned', 'Test', 'Test', 'done', 'normal', 'owner', '2026-10-24', '2026-10-24', ${lane}, NULL, 'old-binding'),
+          ('asked', 'Test', 'Test', 'done', 'normal', 'owner', '2026-10-24', '2026-10-24', 'agent-1', ${lane}, NULL)
+      `;
+      yield* sql`
+        INSERT INTO agent_director_runs
+          (id, task_id, worker_thread_id, message_id, status, created_at)
+        VALUES ('run', 'task', 'director-worker:item:asked:on:local', 'message', 'uncertain', '2026-10-24')
+      `;
+      yield* sql`
+        INSERT INTO workbench_agent_checkins
+          (id, agent_id, goal_id, thread_id, created_at, summary, needs_from_owner, source, status)
+        VALUES ('history', ${lane}, 'retired', 'old-home', '2026-10-23', 'Test', NULL, 'agent', 'dismissed'),
+          ('public', 'agent-1', 'goal', ${mainThread}, '2026-10-23', 'Test', 'Public question', 'agent', 'pending')
+      `;
+      yield* sql`
+        INSERT INTO workbench_agent_checkins
+          (id, agent_id, goal_id, thread_id, created_at, summary, needs_from_owner, source, status)
+        WITH RECURSIVE numbers(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM numbers WHERE n < 50)
+        SELECT 'item-' || n, 'agent-1', 'another', 'director-worker:item:owned:on:local',
+               '2026-10-24', 'Test', 'Restricted question', 'agent', 'pending' FROM numbers
+      `;
+      yield* sql`
+        INSERT INTO scheduled_tasks
+          (task_id, title, prompt, enabled, schedule_json, project_id, thread_id, run_thread_id,
+           workspace_strategy_json, model_selection_json, runtime_mode, interaction_mode,
+           created_by, creation_source, created_at, updated_at, last_run_status, run_count)
+        VALUES
+          (${agentGoalTaskId(lane)}, 'Test', 'Test', 0, '{"type":"interval","everyMs":60000}',
+           ${projectId}, 'former-home', 'former-run', '{"type":"root"}',
+           '{"instanceId":"local","model":"test"}', 'full-access', 'default',
+           'user', 'server', ${agent.updatedAt}, ${agent.updatedAt}, 'never', 0)
+      `;
+      yield* Ref.update(fakes.shells, (all) => [
+        ...all,
+        asking("former-home", "old1"),
+        asking("former-run", "old2"),
+        asking("old-binding", "r1"),
+        asking("old-home", "r2"),
+        asking("director-worker:wake:agent-goal:retired:123:manual", "r3"),
+        asking("director-worker:item:asked:on:local", "r4"),
+        asking("public-work", "r5"),
+      ]);
+      const facts = yield* collectBriefFacts(services);
+      assert.deepEqual(facts.uncertainRuns, []);
+      assert.deepEqual(facts.checkIns, [
+        { id: "public", title: "Check-in", detail: "Public question" },
+      ]);
+      assert.deepEqual(
+        facts.shells.map((s) => s.id),
+        [mainThread, "public-work"],
+      );
+    }),
+  ),
+);
+
+it.effect("does not build a shared brief from threads with unreadable ownership", () =>
+  withHarness(() =>
+    Effect.gen(function* () {
+      yield* chooseMain;
+      const services = yield* briefServices;
+      const failure = new AgentWorkspaceError({ reason: "storage" });
+      const result = yield* Effect.result(
+        collectBriefFacts({
+          ...services,
+          agents: { ...services.agents, list: Effect.fail(failure) },
+        }),
+      );
+      assert.equal(result._tag, "Failure");
+    }),
+  ),
+);
+
 it.effect("the headline goes out on a new question, then at most once per 30 minutes", () =>
   withHarness((fakes) =>
     Effect.gen(function* () {
@@ -407,6 +644,67 @@ it.effect("with every alert switched off, the headline reads nothing", () =>
       yield* Ref.update(fakes.shells, (all) => [...all, asking("a", "r1")]);
       assert.isNull(yield* brief.checkHeadline);
       assert.equal(yield* Ref.get(fakes.snapshotReads), 0);
+    }),
+  ),
+);
+
+it.effect("a thread once asked for on a Director call is news again for anything else", () =>
+  withHarness((fakes) =>
+    Effect.gen(function* () {
+      const settings = yield* ServerSettings.ServerSettingsService;
+      const brief = yield* AgentBrief.AgentBrief;
+      const sql = yield* SqlClient.SqlClient;
+      const at = "2026-10-24T08:00:00.000Z";
+      const reported = asking("a", "told").id;
+      yield* sql`
+        INSERT INTO director_voice_work (id, call_id, kind, thread_id, title, state, result_key, created_at, updated_at)
+        VALUES ('a', 'call-1', 'session', ${reported}, 'Test job', 'done', 'asked:told', ${at}, ${at})
+      `;
+      yield* settings.updateSettings({
+        director2: { ...DIRECTOR, voiceDirectorReportsBack: true },
+      });
+      assert.isNull(yield* brief.checkHeadline);
+      yield* Ref.update(fakes.shells, (all) => [...all, asking("a", "told")]);
+      assert.isNull(yield* brief.checkHeadline);
+      yield* Ref.update(fakes.shells, (all) => [
+        ...all.filter(({ id }) => id !== reported),
+        asking("a", "days later"),
+      ]);
+      assert.equal(yield* brief.checkHeadline, "Nothing in progress and 1 that needs you");
+    }),
+  ),
+);
+
+it.effect("work asked for on a Director call has its own alert, so the headline stays quiet", () =>
+  withHarness((fakes) =>
+    Effect.gen(function* () {
+      const settings = yield* ServerSettings.ServerSettingsService;
+      const brief = yield* AgentBrief.AgentBrief;
+      const sql = yield* SqlClient.SqlClient;
+      const at = "2026-10-24T08:00:00.000Z";
+      for (const id of ["a", "b"]) {
+        const threadId = asking(id, "r").id;
+        yield* sql`
+          INSERT INTO director_voice_work (id, call_id, kind, thread_id, title, state, created_at, updated_at)
+          VALUES (${id}, 'call-1', 'session', ${threadId}, 'Test job', 'open', ${at}, ${at})
+        `;
+      }
+      yield* settings.updateSettings({
+        director2: { ...DIRECTOR, voiceDirectorReportsBack: true },
+      });
+      assert.isNull(yield* brief.checkHeadline);
+      yield* Ref.update(fakes.shells, (all) => [...all, asking("a", "r1")]);
+      assert.isNull(yield* brief.checkHeadline);
+      // Other work is still news, and the count includes everything.
+      yield* Ref.update(fakes.shells, (all) => [...all, asking("other", "r2")]);
+      assert.equal(yield* brief.checkHeadline, "Nothing in progress and 2 that need you");
+      // Switched off, it alerts as it always did.
+      yield* settings.updateSettings({
+        director2: { ...DIRECTOR, voiceDirectorReportsBack: false },
+      });
+      yield* TestClock.adjust("40 minutes");
+      yield* Ref.update(fakes.shells, (all) => [...all, asking("b", "r3")]);
+      assert.equal(yield* brief.checkHeadline, "Nothing in progress and 3 that need you");
     }),
   ),
 );

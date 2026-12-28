@@ -378,11 +378,13 @@ unprocessed audio. Retry transcription, download the audio parts, or explicitly 
 text and discard the audio before sending. Download anything you need before reloading
 or leaving the thread; this audio recovery lasts only while the composer stays open.
 
-**Verbatim** keeps the recognized words. **Cleanup** adjusts punctuation and wording;
-**Polished** offers a broader rewrite. These modes use the environment's configured text
-AI service and may send the dictated text and recent conversation context to that provider.
-Changes that could alter meaning require your acceptance. You can keep the original or
-undo polish. If no service is configured or a request fails, your original words remain.
+Dictation defaults to **Verbatim**, which keeps the recognized words. The recognizer
+can refine the current phrase as you speak. A pause keeps the earlier text in the draft.
+If you previously selected **Cleanup** or **Polished**, processing starts only after you
+stop. Those modes can send the dictated text and recent conversation context to the
+environment's configured AI provider. Changes that could alter meaning require your
+acceptance. You can keep the original or undo polish. If processing fails, your original
+words remain.
 
 Transcription runs on your computer and the audio never leaves it. On a Mac, dictation uses
 Apple's built-in on-device speech by default: nothing to install, and words appear as you
@@ -643,3 +645,10 @@ the work, that agent receives the result and continues too; you do not need to s
 The agent can fill an allowed browser page using the secret's name; the value stays
 out of conversation messages. Storage is on the selected environment's server.
 An agent with unrestricted shell access on that machine can still access its files.
+
+## Review notes while an agent is waiting
+
+You can comment on a diff, file or browser page while an agent waits for your answer or approval.
+The notes stay in the draft, and the composer says how many are saved. They go with your next
+message, not with the answer. A note older than the newest checkpoint is marked **Stale** in the
+**Review Draft** list. With **Inbox Home** on, a change to a single file opens expanded.

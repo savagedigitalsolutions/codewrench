@@ -1,14 +1,12 @@
 /* oxlint-disable shadcn/no-unknown-classes -- The shared Calm Inbox classes are defined in workbench.css. */
-import {
-  isProviderNativeSubagentThread,
-  type OrchestrationV2ThreadProjection,
-  type ScopedThreadRef,
-} from "@t3tools/contracts";
+import { type OrchestrationV2ThreadProjection, type ScopedThreadRef } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import { useId, useRef, useState } from "react";
 
+import { openVoiceConversation } from "../../../voice/voiceActions";
 import { newMessageId } from "../../../lib/utils";
-import { useThreadShell } from "../../../state/entities";
+import type { workStatus } from "@t3tools/client-runtime/voice-conversation/work-updates";
+import { useServerConfigs } from "../../../state/entities";
 import { useEnvironmentQuery } from "../../../state/query";
 import { serverEnvironment } from "../../../state/server";
 import { useAtomCommand } from "../../../state/use-atom-command";
@@ -16,60 +14,65 @@ import { Button } from "../../ui/button";
 import { Textarea } from "../../ui/textarea";
 import { useWorkbenchStartTurn } from "../useWorkbenchStartTurn";
 import { calmText, titleCaseLabel } from "./calmInbox.logic";
-import { SessionStopButton } from "./SessionStopButton";
+
 import { useDirectorBoard } from "./useDirector2";
 
 /** Uses the composer's send path and only offers handoff when the board permits reassignment. */
 export function SessionWatchControls({
   target,
   projection,
+  status,
 }: {
   target: ScopedThreadRef;
   projection: OrchestrationV2ThreadProjection;
+  status: ReturnType<typeof workStatus>;
 }) {
   const id = useId();
-  const shell = useThreadShell(target);
+  const enabled = useServerConfigs().get(target.environmentId)?.settings.director2
+    ?.voiceDirectorCall;
+
   const startTurn = useWorkbenchStartTurn();
   const reassign = useAtomCommand(serverEnvironment.directorCommand, {
     reportFailure: false,
     reportDefect: false,
   });
-  const board = useDirectorBoard(target.environmentId, true);
+  const running = status === "Working";
+  const waiting = status === "Waiting on You";
+  const canSteer = running || status === "Ready";
+  // A running session cannot be handed off. Leave both subscriptions idle.
+  const checkHandoff =
+    status === "Ready" ||
+    ((status === "Queued" || waiting) &&
+      !projection.runs.some((run) => ["running", "starting", "preparing"].includes(run.status)));
+  const board = useDirectorBoard(target.environmentId, checkHandoff);
+  const item = checkHandoff
+    ? board.data?.items.find((candidate) => candidate.threadId === target.threadId)
+    : undefined;
+  const eligible = item && (item.state === "queued" || item.state === "needs_owner");
   const agents = useEnvironmentQuery(
-    serverEnvironment.agentList({ environmentId: target.environmentId, input: {} }),
+    eligible
+      ? serverEnvironment.agentList({ environmentId: target.environmentId, input: {} })
+      : null,
   );
-  const item = board.data?.items.find((candidate) => candidate.threadId === target.threadId);
-  const destinations =
-    agents.data?.filter(
-      (agent) =>
-        !agent.archivedAt &&
-        agent.profile.id !== item?.laneAgentId &&
-        board.data?.lanes.some((lane) => lane.agentId === agent.profile.id && !lane.paused),
-    ) ?? [];
-  const running = projection.runs.some((run) =>
-    ["running", "starting", "preparing"].includes(run.status),
-  );
-  const canReassign =
-    item &&
-    !running &&
-    (item.state === "queued" || item.state === "needs_owner") &&
-    destinations.length > 0;
-  const waiting =
-    !!shell?.source.pendingAccessRequest ||
-    projection.runtimeRequests.some((request) => request.status === "pending");
-  const canSteer =
-    !isProviderNativeSubagentThread(projection.thread) &&
-    !waiting &&
-    !projection.thread.archivedAt &&
-    !projection.thread.deletedAt;
+  const destinations = eligible
+    ? (agents.data?.filter(
+        (agent) =>
+          !agent.archivedAt &&
+          agent.profile.id !== item.laneAgentId &&
+          board.data?.lanes.some((lane) => lane.agentId === agent.profile.id && !lane.paused),
+      ) ?? [])
+    : [];
+  const canReassign = eligible && destinations.length > 0;
   const [note, setNote] = useState("");
   const [choosing, setChoosing] = useState(false);
   const [busy, setBusy] = useState(false);
   const inFlight = useRef(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [technical, setTechnical] = useState<string | null>(null);
+  // A held start can be stopped but cannot receive steering or handoff yet.
+  if (status === "Queued" && !checkHandoff && !note && !busy && !feedback) return null;
   return (
-    <div className="calm-section">
+    <div className="watch-controls">
       <form
         onSubmit={async (event) => {
           event.preventDefault();
@@ -98,20 +101,38 @@ export function SessionWatchControls({
               setFeedback("Your note could not be sent. It is kept here so you can try again.");
               setTechnical(String(Cause.squash(result.cause)));
             }
+          } catch {
+            setFeedback("Delivery unconfirmed. Check the thread before retrying.");
           } finally {
             inFlight.current = false;
             setBusy(false);
           }
         }}
       >
-        <label htmlFor={`${id}-note`}>Steer It</label>
         <Textarea
+          unstyled
           id={`${id}-note`}
-          placeholder="Send This Session a Note"
+          aria-label="Message This Session"
+          rows={2}
+          placeholder={running ? "Guide the agent…" : "Message the agent…"}
+          onKeyDown={(event) => {
+            if (
+              event.key === "Enter" &&
+              (event.metaKey || event.ctrlKey) &&
+              !event.nativeEvent.isComposing
+            ) {
+              event.preventDefault();
+              event.currentTarget.form?.requestSubmit();
+            }
+          }}
           value={note}
           disabled={!canSteer || busy}
           maxLength={16000}
-          onChange={(event) => setNote(event.target.value)}
+          onChange={(event) => {
+            setNote(event.target.value);
+            setFeedback(null);
+            setTechnical(null);
+          }}
         />
         {!canSteer && (
           <p className="calm-summary">
@@ -121,13 +142,25 @@ export function SessionWatchControls({
           </p>
         )}
         <div className="calm-actions">
-          <Button size="sm" type="submit" disabled={!canSteer || busy || !note.trim()}>
+          {enabled && (
+            <Button
+              size="lg"
+              type="button"
+              variant="outline"
+              disabled={!canSteer || busy}
+              onClick={() =>
+                openVoiceConversation({ ...target, kind: "work", name: projection.thread.title })
+              }
+            >
+              Call Director
+            </Button>
+          )}
+          <Button size="lg" type="submit" disabled={!canSteer || busy || !note.trim()}>
             {busy ? "Sending…" : "Send Note"}
           </Button>
         </div>
       </form>
       <div className="calm-actions">
-        {running && <SessionStopButton target={target} />}
         {canReassign && (
           <Button
             size="sm"

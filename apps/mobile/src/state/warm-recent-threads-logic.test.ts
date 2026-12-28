@@ -59,6 +59,25 @@ describe("pickThreadsToWarm", () => {
     expect(picked.map((t) => t.id)).toEqual(["changed"]);
   });
 
+  it("keeps stable order on ties, ignores invalid dates and compares offsets by instant", () => {
+    const rows = [
+      thread("first", 4),
+      thread("invalid", 1, { lastVisitedAt: "bad" }),
+      thread("second", 4),
+      thread("newest", 3, { lastVisitedAt: "2026-10-25T08:12:00-01:00" }),
+      thread("old", 1),
+    ];
+    const pick = (limit: number) =>
+      pickThreadsToWarm({
+        threads: rows,
+        connectedEnvironmentIds: connected,
+        warmedAt: new Map(),
+        limit,
+      });
+    expect(pick(3).map((t) => t.id)).toEqual(["newest", "first", "second"]);
+    expect(pick(0)).toEqual([]);
+  });
+
   it("keeps a conversation that dropped out of the recent ones out of the work", () => {
     const picked = pickThreadsToWarm({
       threads: [thread("a", 3), thread("b", 2), thread("c", 1)],

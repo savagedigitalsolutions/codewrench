@@ -10,8 +10,8 @@ either EXPO_TOKEN or the server's signed-in ~/.expo/state.json session. For each
 (ios, android):
 
   1. Computes the local native fingerprint via `eas fingerprint:generate --platform <p> --environment <channel>`.
-  2. Does nothing when an update on `<channel>` for `<p>` with that exact `runtimeVersion` already
-     names `<release-commit>` in its message.
+  2. Checks the newest update for that platform and runtime. Only publishes over an ancestor
+     of the requested commit, so a delayed server release cannot undo a mobile fix.
   3. Verifies `<p>` has a live shipped binary matching that fingerprint — either the active
      `<channel>` update stream for `<p>` already uses `runtimeVersion == fingerprint` (covering
      local Xcode / `eas build --local` installs) or a finished EAS production build exists with
@@ -28,6 +28,7 @@ than failing Desktop releases.
 from __future__ import annotations
 
 import argparse
+import fcntl
 from dataclasses import dataclass
 import json
 import os
@@ -39,7 +40,6 @@ from typing import Any
 
 COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
 FULL_COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
-HEX_TOKEN_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{7,40}(?![0-9a-fA-F])")
 DEFAULT_PLATFORMS = ("ios", "android")
 
 
@@ -93,44 +93,33 @@ def split_platforms(raw_platforms: Any) -> set[str]:
     return set()
 
 
-def message_mentions_commit(message: str | None, full_commit: str) -> bool:
-    commit = full_commit.lower()
-    require(FULL_COMMIT_RE.match(commit), f"Expected 40-char commit SHA, got {full_commit!r}")
-    for token in HEX_TOKEN_RE.findall(message or ""):
-        if commit.startswith(token.lower()):
-            return True
-    return False
-
-
 def format_update_message(subject: str, full_commit: str) -> str:
     clean_subject = " ".join((subject or "CodeWrench mobile update").split())
     trimmed = clean_subject[:110].rstrip()
     return f"{trimmed} ({full_commit[:12]})"
 
 
-def find_published_for_commit(
-    platform_updates: list[dict[str, Any]],
-    runtime_version: str,
-    full_commit: str,
+def latest_update(
+    updates: list[dict[str, Any]], platform: str, runtime: str
 ) -> dict[str, Any] | None:
-    for update in platform_updates:
-        if update.get("runtimeVersion") != runtime_version:
-            continue
-        if message_mentions_commit(update.get("message"), full_commit):
-            return update
-    return None
+    # EAS returns groups newest first. Older matching entries are only history.
+    return next((
+        u for u in updates
+        if platform in split_platforms(u.get("platforms")) and u.get("runtimeVersion") == runtime
+    ), None)
 
 
 @dataclass(frozen=True)
 class PlatformPlan:
     platform: str
-    status: str  # "current" | "publish" | "skipped_drift" | "skipped_unshipped"
+    status: str
     runtime: str
     reason: str
     group: str | None = None
 
 
 def evaluate_platform(
+    runner: EasRunner,
     *,
     platform: str,
     local_hash: str,
@@ -145,16 +134,28 @@ def evaluate_platform(
         for update in channel_updates
         if platform in split_platforms(update.get("platforms"))
     ]
-    existing = find_published_for_commit(platform_updates, local_hash, full_commit)
+    existing = latest_update(channel_updates, platform, local_hash)
     if existing is not None:
-        group = str(existing.get("group") or existing.get("id") or "unknown")
-        return PlatformPlan(
-            platform=platform,
-            status="current",
-            runtime=local_hash,
-            group=group,
-            reason=f"group {group} (runtime {local_hash[:12]})",
-        )
+        live = runner.published_commit(existing, platform)
+        group = str(existing["group"])
+        if live == full_commit:
+            return PlatformPlan(
+                platform=platform,
+                status="current",
+                runtime=local_hash,
+                group=group,
+                reason=f"group {group} (runtime {local_hash[:12]})",
+            )
+        base = runner.git("merge-base", live, full_commit)
+        if base == full_commit:
+            return PlatformPlan(
+                platform=platform,
+                status="skipped_newer",
+                runtime=local_hash,
+                group=group,
+                reason=f"{platform} already has newer commit {live[:12]} in group {group}",
+            )
+        require(base == live, f"Refusing to replace divergent {platform} update {live[:12]}")
 
     latest_runtime = (
         str(platform_updates[0].get("runtimeVersion") or "")
@@ -195,10 +196,8 @@ def evaluate_platform(
 def summarize_plans(plans: list[PlatformPlan]) -> tuple[int, str]:
     """Return (exit_code, summary_line) once all 'publish' plans have either completed or been left as dry-run."""
     active = [p for p in plans if p.status in ("current", "published", "publish")]
-    drifted = [p for p in plans if p.status == "skipped_drift"]
-    unshipped = [p for p in plans if p.status == "skipped_unshipped"]
     if not active:
-        reasons = [p.reason for p in drifted] or [p.reason for p in unshipped] or ["no eligible mobile platform"]
+        reasons = [p.reason for p in plans] or ["no eligible mobile platform"]
         return 3, f"skipped: {'; '.join(reasons)}."
 
     parts = [f"{p.platform}: {p.status} ({p.reason})" for p in plans]
@@ -263,6 +262,22 @@ class EasRunner:
         page = payload.get("currentPage") or []
         require(isinstance(page, list), "Expected currentPage list from eas update:list")
         return page
+
+    def published_commit(self, update: dict[str, Any], platform: str) -> str:
+        # update:list decorates the message and omits gitCommitHash. Use Expo's
+        # actual source revision, even for republished updates with a new title.
+        group = str(update.get("group") or "")
+        require(bool(group), "Missing Expo update group")
+        rows = parse_eas_json(self.eas("update:view", group, "--json").stdout)
+        require(isinstance(rows, list), "Expected a list from eas update:view")
+        commit = next((
+            row.get("gitCommitHash") for row in rows
+            if row.get("group") == group and row.get("platform") == platform
+            and row.get("runtimeVersion") == update.get("runtimeVersion")
+        ), None)
+        require(isinstance(commit, str) and FULL_COMMIT_RE.fullmatch(commit) is not None,
+                f"Cannot verify source commit for {platform} group {group}")
+        return commit
 
     def generate_fingerprint(self, platform: str, environment: str) -> str:
         proc = self.eas(
@@ -351,6 +366,7 @@ def run_release(
         if latest_runtime != local_hash and not allow_new_runtime:
             matching_builds = runner.list_matching_builds(platform, channel, local_hash)
         plan = evaluate_platform(
+            runner,
             platform=platform,
             local_hash=local_hash,
             channel_updates=channel_updates,
@@ -384,13 +400,10 @@ def run_release(
             if plan.status != "publish":
                 verified_plans.append(plan)
                 continue
-            plat_updates = [
-                u for u in refreshed if plan.platform in split_platforms(u.get("platforms"))
-            ]
-            verified = find_published_for_commit(plat_updates, plan.runtime, full_commit)
+            verified = latest_update(refreshed, plan.platform, plan.runtime)
             require(
-                verified is not None,
-                f"Published {plan.platform} OTA for {full_commit[:12]}, but update:list did not return it on {channel}",
+                verified is not None and runner.published_commit(verified, plan.platform) == full_commit,
+                f"Published {plan.platform} OTA for {full_commit[:12]}, but it is not the latest on {channel}",
             )
             group = str(verified.get("group") or verified.get("id") or "unknown")
             verified_plans.append(
@@ -432,14 +445,19 @@ def main(argv: list[str] | None = None) -> int:
     repo_root = Path(__file__).resolve().parent.parent
     runner = EasRunner(repo_root)
     try:
-        rc, summary = run_release(
-            runner,
-            args.commit,
-            channel=args.channel,
-            platforms=platforms,
-            dry_run=args.dry_run,
-            allow_new_runtime=args.allow_new_runtime,
-        )
+        # Server releases and manual hotfixes run in separate worktrees. Hold
+        # one lock from the channel read through publication and verification.
+        common = Path(runner.git("rev-parse", "--path-format=absolute", "--git-common-dir"))
+        with (common / "codewrench-mobile-ota.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            rc, summary = run_release(
+                runner,
+                args.commit,
+                channel=args.channel,
+                platforms=platforms,
+                dry_run=args.dry_run,
+                allow_new_runtime=args.allow_new_runtime,
+            )
         print(summary, flush=True)
         return rc
     except SkipRelease as exc:

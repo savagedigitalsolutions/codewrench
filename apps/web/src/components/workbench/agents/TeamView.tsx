@@ -1,9 +1,10 @@
-import type {
-  DirectorBoard,
-  DirectorItem,
-  DirectorLane,
-  EnvironmentId,
-  WorkspaceAgent,
+import {
+  DIRECTOR_LANE_CONCURRENCY_MAX,
+  type DirectorBoard,
+  type DirectorItem,
+  type DirectorLane,
+  type EnvironmentId,
+  type WorkspaceAgent,
 } from "@t3tools/contracts";
 import { Archive, ArchiveRestore, ArrowLeft, Crown, Plus } from "lucide-react";
 import { useId, useMemo, useState, type ReactNode } from "react";
@@ -15,6 +16,7 @@ import { AgentAvatar } from "../AgentAvatar";
 import type { OpenTarget } from "../AgentTaskCard";
 import { agentName } from "../agentTasks.logic";
 import type { AgentProfile } from "../workbenchPreferences";
+import { BoardCapacity } from "./BoardCapacity";
 import { BoardSpending } from "./BoardSpending";
 import { DirectorItemCard } from "./DirectorItemCard";
 import {
@@ -22,7 +24,6 @@ import {
   type DepartmentGroup,
   batchChoices,
   batchKey,
-  type AgentNow,
   type OrgChart,
   NO_DEPARTMENT,
   agentNow,
@@ -34,6 +35,7 @@ import {
 } from "./director2.logic";
 import type { useDirectorCommand } from "./useDirector2";
 import { formatModelSlugName } from "@t3tools/shared/model";
+import { teamActivity, type TeamActivity, type TeamSignals } from "./teamActivity";
 
 const groupKey = (group: DepartmentGroup<unknown>) => `${group.company ?? ""}:${group.department}`;
 const groupTitle = (group: DepartmentGroup<unknown>, company: string | null) =>
@@ -56,7 +58,12 @@ export function TeamView({
   profiles,
   team,
   command,
-  statusOf,
+  threads,
+  tasks,
+  counts,
+  checkIns,
+  connected,
+  directorCallLive,
   openAgentId,
   details,
   busy,
@@ -66,7 +73,7 @@ export function TeamView({
   onNewAgent,
   onArchiveUnused,
   onRestore,
-}: {
+}: TeamSignals & {
   environmentId: EnvironmentId | null;
   shownCompany: string | null;
   agents: ReadonlyArray<WorkspaceAgent>;
@@ -78,8 +85,6 @@ export function TeamView({
   /** Agents work can be handed to. */
   team: ReadonlyArray<AgentProfile>;
   command: ReturnType<typeof useDirectorCommand>;
-  /** One line on what the agent is doing, for its row. */
-  statusOf: (agentId: string) => string;
   /** The agent whose page is open, or null for the roster. */
   openAgentId: string | null;
   /** The open agent's page. */
@@ -108,17 +113,30 @@ export function TeamView({
       ),
     [agents, directorAgentId, shownCompany],
   );
-  if (openAgentId)
+  if (openAgentId) {
+    const model = profiles.get(openAgentId)?.modelSelection?.model;
+    const current =
+      board &&
+      connected &&
+      agentNow(board.items, openAgentId, model ? formatModelSlugName(model) : null, nowMs);
     return (
       <section data-wb-d2-team="" aria-label="Agent">
         <Button variant="ghost" size="sm" onClick={onCloseAgent} data-wb-d2-back="">
           <ArrowLeft size={14} aria-hidden />
           Team
         </Button>
+        {current && (
+          <p>{[current.title, current.model, current.step].filter(Boolean).join(" · ")}</p>
+        )}
         {details}
       </section>
     );
-  const lanes = new Map((board?.lanes ?? []).map((lane) => [lane.agentId, lane]));
+  }
+  const activity = teamActivity(
+    board,
+    { threads, tasks, counts, checkIns, connected, directorCallLive },
+    nowMs,
+  );
   const departmentsNamed = companies.length > 0;
   return (
     <section data-wb-d2-team="" aria-labelledby={`${id}-title`}>
@@ -143,7 +161,15 @@ export function TeamView({
           </Button>
         </div>
       </header>
-      {board && <BoardSpending board={board} command={command} />}
+      {board && (
+        <details data-wb-d2-team-settings="">
+          <summary>Capacity and Spending</summary>
+          <div data-wb-d2-board-controls="">
+            <BoardCapacity board={board} agents={agents} command={command} />
+            <BoardSpending board={board} command={command} />
+          </div>
+        </details>
+      )}
       {board && environmentId && departmentsNamed && (
         <DepartmentNeeds
           environmentId={environmentId}
@@ -162,23 +188,8 @@ export function TeamView({
           chart={chart}
           departmentsNamed={departmentsNamed}
           directorAgentId={directorAgentId}
-          member={(agent) => (
-            <TeamMember
-              agent={agent}
-              director={agent.profile.id === directorAgentId}
-              lane={lanes.get(agent.profile.id)}
-              now={agentNow(
-                board?.items ?? [],
-                agent.profile.id,
-                agent.profile.modelSelection
-                  ? formatModelSlugName(agent.profile.modelSelection.model)
-                  : null,
-                nowMs,
-              )}
-              status={statusOf(agent.profile.id)}
-              onOpen={() => onOpenAgent(agent.profile.id)}
-            />
-          )}
+          activity={activity}
+          onOpenAgent={onOpenAgent}
         />
       )}
       {archived.length > 0 && (
@@ -221,14 +232,27 @@ function OrgChartView({
   chart,
   departmentsNamed,
   directorAgentId,
-  member,
+  activity,
+  onOpenAgent,
 }: {
   chart: OrgChart<WorkspaceAgent>;
   departmentsNamed: boolean;
   directorAgentId: string | null;
-  member: (agent: WorkspaceAgent) => ReactNode;
+  activity: ReturnType<typeof teamActivity>;
+  onOpenAgent: (id: string) => void;
 }) {
   const id = useId();
+  const member = (agent: WorkspaceAgent) => {
+    const director = agent.profile.id === directorAgentId;
+    return (
+      <TeamMember
+        agent={agent}
+        director={director}
+        activity={activity(agent.profile.id, director, agent.threadIds, agent.primaryThreadId)}
+        onOpen={() => onOpenAgent(agent.profile.id)}
+      />
+    );
+  };
   const roster = (members: ReadonlyArray<WorkspaceAgent>) => (
     <ul data-wb-d2-roster="">
       {members.map((agent) => (
@@ -287,43 +311,26 @@ function OrgChartView({
   );
 }
 
-/**
- * One agent on the chart: its avatar, name and what it is doing now (the item, its model and
- * step), or its usual status line when it has nothing on the Director's list. Opens its page,
- * where its account, model, spending limit and Archive are.
- */
 function TeamMember({
   agent,
   director,
-  lane,
-  now,
-  status,
+  activity,
   onOpen,
 }: {
   agent: WorkspaceAgent;
   director: boolean;
-  lane: DirectorLane | undefined;
-  now: AgentNow | null;
-  status: string;
+  activity: TeamActivity;
   onOpen: () => void;
 }) {
+  const { status, active, notes, wake, lastCheckIn } = activity;
   const name = agentName(agent.profile.name);
-  const spend =
-    lane && lane.dailyCapUsd !== null
-      ? `${formatUsd(lane.spentTodayUsd)} of ${formatUsd(lane.dailyCapUsd)} today`
-      : null;
+  const role = director
+    ? "Plans the work and hands it to your agents"
+    : agent.profile.description.trim() || agent.profile.org?.department || "No role assigned";
   return (
-    <button
-      type="button"
-      data-wb-d2-member=""
-      data-wb-d2-member-state={now?.item.state}
-      aria-label={`${name}${director ? ", Director" : ""}: ${
-        now ? `${now.title}, ${now.step}` : status
-      }. Open its page`}
-      onClick={onOpen}
-    >
+    <button type="button" data-wb-d2-member="" data-wb-d2-member-state={status} onClick={onOpen}>
       <AgentAvatar agent={agent.profile} size={director ? 44 : 36} />
-      <span>
+      <span data-wb-d2-member-body="">
         <strong>
           {name}
           {director && (
@@ -332,18 +339,27 @@ function TeamMember({
               Director
             </span>
           )}
+          <span data-wb-d2-member-status="">
+            {status}
+            {active.length > 1 ? ` · ${active.length} Active` : null}
+          </span>
         </strong>
-        {now ? (
-          <>
-            <span data-wb-d2-member-now="">{now.title}</span>
-            <small>{[now.model, now.step].filter(Boolean).join(" · ")}</small>
-          </>
-        ) : (
-          <small>{status}</small>
-        )}
-        {(lane?.paused || spend) && (
-          <small>{[lane?.paused ? "Paused" : null, spend].filter(Boolean).join(" · ")}</small>
-        )}
+        <small>{role}</small>
+        {active.map(({ key, title }) => (
+          <span key={key} data-wb-d2-member-now="">
+            {title}
+          </span>
+        ))}
+        {notes.map((note) => (
+          <span key={note} data-wb-d2-member-note="">
+            {note}
+          </span>
+        ))}
+        <small data-wb-d2-member-times="">
+          <span>Next Wake · {wake}</span>
+          <span>Last Check-In · {lastCheckIn}</span>
+        </small>
+        <span className="sr-only">Open Agent Details</span>
       </span>
     </button>
   );
@@ -537,8 +553,13 @@ export function LaneSettings({
             save({ maxConcurrent: Number(event.target.value) }, `Saved ${agentLabel}'s limits`)
           }
         >
-          <option value={1}>1</option>
-          <option value={2}>2</option>
+          {Array.from({ length: DIRECTOR_LANE_CONCURRENCY_MAX }, (_, index) => index + 1).map(
+            (n) => (
+              <option key={n} value={n}>
+                {n}
+              </option>
+            ),
+          )}
         </select>
       </div>
       <form

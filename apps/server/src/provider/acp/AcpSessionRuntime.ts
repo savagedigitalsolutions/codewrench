@@ -634,6 +634,16 @@ function readLinuxChildPids(pid: number): ReadonlyArray<number> {
   return [...childPids];
 }
 
+/**
+ * Every process in `/proc`, by name only. Asking for file types makes Node look at an entry again when
+ * its process has just exited, and one that is gone by then fails the whole listing.
+ */
+export function listLinuxPids(): ReadonlyArray<number> {
+  return NodeFS.readdirSync("/proc")
+    .filter((entry) => /^[1-9][0-9]*$/.test(entry))
+    .map(Number);
+}
+
 function makeLinuxProcessTreeController(): AcpPosixProcessTreeController {
   return {
     childPidsOf: readLinuxChildPids,
@@ -644,9 +654,8 @@ function makeLinuxProcessTreeController(): AcpPosixProcessTreeController {
       }),
     identity: readLinuxProcessIdentity,
     snapshot: () =>
-      NodeFS.readdirSync("/proc", { withFileTypes: true }).flatMap((entry) => {
-        if (!entry.isDirectory() || !/^[1-9][0-9]*$/.test(entry.name)) return [];
-        const identity = readLinuxProcessIdentity(Number(entry.name));
+      listLinuxPids().flatMap((pid) => {
+        const identity = readLinuxProcessIdentity(pid);
         return identity === undefined ? [] : [identity];
       }),
     signalProcess: (pid, signal) => process.kill(pid, signal),

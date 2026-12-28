@@ -45,7 +45,8 @@ describe("session status", () => {
     const nowMs = Date.parse(start) + 5 * 60_000;
     expect(status({ runtime: { status: "running", updatedAt: start }, nowMs })).toMatchObject({
       kind: "waiting",
-      label: "No activity for 5m · progress unconfirmed",
+      label: "No activity for 5m",
+      quietMinutes: 5,
       isSpinning: false,
     });
     expect(

@@ -5,6 +5,9 @@ import {
   EventId,
   MessageId,
   NodeId,
+  promptTooLongRecoveryMessageId,
+  unsupportedHistoryRecoveryMessageId,
+  wakeRetryMessageId,
   type OrchestrationV2AppThread,
   type OrchestrationV2Run,
   ProjectId,
@@ -27,6 +30,7 @@ import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { restartContinuationRun } from "./RestartContinuation.ts";
+import { findSupersededQueuedRuns } from "./SupersededQueuedRuns.ts";
 
 const TestLayer = Layer.mergeAll(ProjectionStore.layer, EffectOutbox.layer).pipe(
   Layer.provideMerge(SqlitePersistenceMemory),
@@ -548,5 +552,168 @@ it.effect(
     `;
       assert.deepEqual(yield* projections.getRecoveryThreadIds("runtime-reconcile"), [liveThread]);
       assert.deepEqual(yield* projections.getRecoveryThreadIds("runtime-active"), []);
+    }).pipe(Effect.provide(TestLayer)),
+);
+
+it.effect(
+  "runtime-reconcile selects a thread with a stranded lower-ordinal queued run and loads its superseding non-continuation run",
+  () =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = yield* createThread("stranded-behind-limit-move");
+      yield* createRun(threadId, "failed", { ordinal: 31 });
+      const queuedRunId = yield* createRun(threadId, "queued", {
+        ordinal: 32,
+        queuePosition: 1,
+        queueHeld: true,
+        startedAt: null,
+        completedAt: null,
+      });
+      const fresh39Id = yield* createRun(threadId, "failed", { ordinal: 39 });
+      yield* createRun(threadId, "completed", {
+        ordinal: 40,
+        userMessageId: MessageId.make(`limit-move:${threadId}:${fresh39Id}`),
+      });
+
+      assert.deepEqual(yield* projections.getRecoveryThreadIds("runtime-reconcile"), [threadId]);
+      const recoveryProjection = yield* projections.getRuntimeRecoveryProjection(threadId);
+      assert.deepEqual(
+        findSupersededQueuedRuns(recoveryProjection.runs).map((run) => run.id),
+        [queuedRunId],
+      );
+    }).pipe(Effect.provide(TestLayer)),
+);
+
+it.effect(
+  "runtime-reconcile skips preservesHeldQueue and legacy recovery runs when loading the superseding run",
+  () =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+
+      // Case A: only preservesHeldQueue and legacy recovery runs follow a held queued run.
+      const preservedThread = yield* createThread("held-behind-recovery-and-maintenance");
+      const rootRunId = yield* createRun(preservedThread, "failed", { ordinal: 1 });
+      yield* createRun(preservedThread, "queued", {
+        ordinal: 2,
+        queuePosition: 1,
+        queueHeld: true,
+        startedAt: null,
+        completedAt: null,
+      });
+      yield* createRun(preservedThread, "completed", {
+        ordinal: 3,
+        preservesHeldQueue: true,
+      });
+      yield* createRun(preservedThread, "completed", {
+        ordinal: 4,
+        userMessageId: MessageId.make(promptTooLongRecoveryMessageId("retry", rootRunId)),
+      });
+      yield* createRun(preservedThread, "completed", {
+        ordinal: 5,
+        userMessageId: MessageId.make(unsupportedHistoryRecoveryMessageId(rootRunId)),
+      });
+      yield* createRun(preservedThread, "completed", {
+        ordinal: 6,
+        userMessageId: MessageId.make(wakeRetryMessageId(rootRunId)),
+      });
+
+      const preservedProjection = yield* projections.getRuntimeRecoveryProjection(preservedThread);
+      assert.deepEqual(findSupersededQueuedRuns(preservedProjection.runs), []);
+
+      // Case B: a genuine fresh run (ordinal 3) precedes preservesHeldQueue (ordinal 4) and
+      // wake-retry (ordinal 5), so SQL recovery selects ordinal 3 as superseding.
+      const supersededThread = yield* createThread("superseded-behind-fresh-then-maintenance");
+      yield* createRun(supersededThread, "failed", { ordinal: 1 });
+      const queuedRunId = yield* createRun(supersededThread, "queued", {
+        ordinal: 2,
+        queuePosition: 1,
+        queueHeld: true,
+        startedAt: null,
+        completedAt: null,
+      });
+      const freshRunId = yield* createRun(supersededThread, "failed", { ordinal: 3 });
+      yield* createRun(supersededThread, "completed", {
+        ordinal: 4,
+        preservesHeldQueue: true,
+      });
+      yield* createRun(supersededThread, "completed", {
+        ordinal: 5,
+        userMessageId: MessageId.make(wakeRetryMessageId(freshRunId)),
+      });
+
+      const supersededProjection =
+        yield* projections.getRuntimeRecoveryProjection(supersededThread);
+      assert.deepEqual(
+        findSupersededQueuedRuns(supersededProjection.runs).map((run) => run.id),
+        [queuedRunId],
+      );
+    }).pipe(Effect.provide(TestLayer)),
+);
+
+it.effect(
+  "runtime-reconcile ignores unexecuted cancelled queued runs and preserves unheld reordered queues",
+  () =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+
+      // Case A: queued-run.cancel / promote-to-steer leaves status='cancelled', startedAt=null.
+      const cancelledQueueThread = yield* createThread("held-before-cancelled-queued-run");
+      yield* createRun(cancelledQueueThread, "failed", { ordinal: 1 });
+      yield* createRun(cancelledQueueThread, "queued", {
+        ordinal: 2,
+        queuePosition: 1,
+        queueHeld: true,
+        startedAt: null,
+        completedAt: null,
+      });
+      yield* createRun(cancelledQueueThread, "cancelled", {
+        ordinal: 3,
+        queuePosition: null,
+        queueHeld: false,
+        startedAt: null,
+      });
+      const cancelledProjection =
+        yield* projections.getRuntimeRecoveryProjection(cancelledQueueThread);
+      assert.deepEqual(findSupersededQueuedRuns(cancelledProjection.runs), []);
+
+      // Case B: a genuine executed run (ordinal 3) precedes a later cancelled queued run (ordinal 4);
+      // SQL recovery skips ordinal 4 and loads ordinal 3 so held ordinal 2 is reconciled.
+      const supersededBeforeCancelThread = yield* createThread("held-before-fresh-then-cancelled");
+      yield* createRun(supersededBeforeCancelThread, "failed", { ordinal: 1 });
+      const heldId = yield* createRun(supersededBeforeCancelThread, "queued", {
+        ordinal: 2,
+        queuePosition: 1,
+        queueHeld: true,
+        startedAt: null,
+        completedAt: null,
+      });
+      yield* createRun(supersededBeforeCancelThread, "completed", { ordinal: 3 });
+      yield* createRun(supersededBeforeCancelThread, "cancelled", {
+        ordinal: 4,
+        queuePosition: null,
+        queueHeld: false,
+        startedAt: null,
+      });
+      const supersededProjection = yield* projections.getRuntimeRecoveryProjection(
+        supersededBeforeCancelThread,
+      );
+      assert.deepEqual(
+        findSupersededQueuedRuns(supersededProjection.runs).map((run) => run.id),
+        [heldId],
+      );
+
+      // Case C: queued-run.reorder lets ordinal 3 run ahead of unheld ordinal 2; startup preserves ordinal 2.
+      const reorderedThread = yield* createThread("unheld-reordered-queue");
+      yield* createRun(reorderedThread, "completed", { ordinal: 1 });
+      yield* createRun(reorderedThread, "queued", {
+        ordinal: 2,
+        queuePosition: 2,
+        queueHeld: false,
+        startedAt: null,
+        completedAt: null,
+      });
+      yield* createRun(reorderedThread, "running", { ordinal: 3 });
+      const reorderedProjection = yield* projections.getRuntimeRecoveryProjection(reorderedThread);
+      assert.deepEqual(findSupersededQueuedRuns(reorderedProjection.runs), []);
     }).pipe(Effect.provide(TestLayer)),
 );

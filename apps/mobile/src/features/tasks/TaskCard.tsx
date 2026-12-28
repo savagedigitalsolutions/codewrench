@@ -69,11 +69,15 @@ export function TaskCard(props: {
   readonly result: string | null;
   readonly onHandled: (result: string) => void;
   readonly onOpen: (environmentId: EnvironmentId, threadId: ThreadId) => void;
+  readonly onNotNow?: (() => void) | undefined;
+  readonly onBringBack?: (() => void) | undefined;
 }) {
   const { item, environmentId } = props.row;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const actions = props.result ? [] : mobileTaskActions(item);
+  const showNotNow = !props.result && item.section === "needs-you" && Boolean(props.onNotNow);
+  const showBringBack = !props.result && item.section === "needs-you" && Boolean(props.onBringBack);
   const context: CardContext = {
     environmentId,
     item,
@@ -87,7 +91,7 @@ export function TaskCard(props: {
   };
   const owner = props.agentName ?? item.ownerLabel ?? (item.agentId ? "Agent" : "Thread");
   const when = taskWhen(item, props.now);
-  const subtitle = [owner, when, props.row.environmentLabel].filter(Boolean).join(" · ");
+  const subtitle = [owner, when, props.row.environmentLabel].filter(Boolean).join(" \u00b7 ");
   const hint = props.result ? null : taskHint(item);
   const threadId = item.threadId;
   const threadShell = useThreadShell(
@@ -141,7 +145,7 @@ export function TaskCard(props: {
       ) : null}
       {actions.includes("answer") ? <AnswerForm {...context} /> : null}
       {actions.includes("review-check-in") ? <CheckInActions {...context} /> : null}
-      {actions.length > 0 ? (
+      {actions.length > 0 || showNotNow || showBringBack ? (
         <View className="flex-row flex-wrap gap-2">
           {actions.includes("access") ? <AccessButtons {...context} /> : null}
           {actions.includes("approval") ? <ApprovalButtons {...context} /> : null}
@@ -155,6 +159,22 @@ export function TaskCard(props: {
               label="Open"
               accessibilityLabel={`Open ${item.title}`}
               onPress={() => props.onOpen(environmentId, ThreadId.make(threadId))}
+            />
+          ) : null}
+          {showNotNow && props.onNotNow ? (
+            <ActionButton
+              label="Not Now"
+              accessibilityLabel={`Not now: ${item.title}`}
+              disabled={busy}
+              onPress={props.onNotNow}
+            />
+          ) : null}
+          {showBringBack && props.onBringBack ? (
+            <ActionButton
+              label="Bring Back"
+              accessibilityLabel={`Bring back: ${item.title}`}
+              disabled={busy}
+              onPress={props.onBringBack}
             />
           ) : null}
         </View>
@@ -190,7 +210,7 @@ function RequestBody({ item }: { readonly item: AgentTaskItem }) {
             <Text key={file.name} className="font-mono text-sm text-foreground" numberOfLines={1}>
               {file.name}
               {file.additions !== undefined || file.deletions !== undefined
-                ? `  +${file.additions ?? 0} −${file.deletions ?? 0}`
+                ? `  +${file.additions ?? 0} \u2212${file.deletions ?? 0}`
                 : ""}
             </Text>
           ))}
@@ -230,8 +250,8 @@ function AccessBody({ item }: { readonly item: AgentTaskItem }) {
 }
 
 /**
- * Sign-in: open the page, then Done or Dismiss. Spend: Approve (after a confirmation) or Not
- * now. The same answers the web's approval cards send.
+ * Sign-in: open the page, then Done or Dismiss. Spend: Approve (after a confirmation) or Deny.
+ * The same answers the web's approval cards send.
  */
 function AccessButtons({ environmentId, item, busy, setBusy, onDone, onError }: CardContext) {
   const answer = useAtomCommand(serverEnvironment.agentApprovalsAnswer, { reportFailure: false });
@@ -259,6 +279,7 @@ function AccessButtons({ environmentId, item, busy, setBusy, onDone, onError }: 
         ) : null}
         <ActionButton
           label="Done"
+          accessibilityLabel={`Done: ${item.title}`}
           disabled={busy}
           onPress={() =>
             void send({ _tag: "sign_in", id: access.requestId, decision: "done" }, "Done")
@@ -266,6 +287,7 @@ function AccessButtons({ environmentId, item, busy, setBusy, onDone, onError }: 
         />
         <ActionButton
           label="Dismiss"
+          accessibilityLabel={`Dismiss: ${item.title}`}
           disabled={busy}
           onPress={() =>
             void send({ _tag: "sign_in", id: access.requestId, decision: "dismiss" }, "Dismissed")
@@ -275,10 +297,12 @@ function AccessButtons({ environmentId, item, busy, setBusy, onDone, onError }: 
     );
   }
   const amount = accessAmount(access);
+  const approveLabel = amount ? `Approve ${amount}` : "Approve";
   return (
     <>
       <ActionButton
-        label={amount ? `Approve ${amount}` : "Approve"}
+        label={approveLabel}
+        accessibilityLabel={`${approveLabel}: ${item.title}`}
         disabled={busy}
         onPress={() =>
           Alert.alert(
@@ -299,10 +323,12 @@ function AccessButtons({ environmentId, item, busy, setBusy, onDone, onError }: 
         }
       />
       <ActionButton
-        label="Not Now"
+        label="Deny"
+        accessibilityLabel={`Deny: ${item.title}`}
+        tone="danger"
         disabled={busy}
         onPress={() =>
-          void send({ _tag: "spend", id: access.requestId, decision: "deny" }, "Not now")
+          void send({ _tag: "spend", id: access.requestId, decision: "deny" }, "Denied")
         }
       />
     </>
@@ -320,7 +346,7 @@ function ApprovalButtons({ environmentId, item, busy, setBusy, onDone, onError }
       threadId: ThreadId.make(item.threadId!),
       requestId: request.id,
       decision,
-      label: `Your approval for “${item.title}”`,
+      label: `Your approval for \u201c${item.title}\u201d`,
     });
     setBusy(false);
     if (result.status === "failed")
@@ -354,7 +380,7 @@ function AnswerForm({ environmentId, item, busy, setBusy, onDone, onError }: Car
       threadId: ThreadId.make(item.threadId!),
       requestId: item.request!.id,
       answers,
-      label: `Your answer to “${item.title}”`,
+      label: `Your answer to \u201c${item.title}\u201d`,
     });
     setBusy(false);
     if (result.status === "failed")
@@ -433,7 +459,7 @@ function AnswerForm({ environmentId, item, busy, setBusy, onDone, onError }: Car
       })}
       <View className="flex-row">
         <ActionButton
-          label={busy ? "Sending…" : "Send Answer"}
+          label={busy ? "Sending\u2026" : "Send Answer"}
           accessibilityLabel={`Send answer: ${item.title}`}
           tone="primary"
           disabled={busy || answers === null}
@@ -521,7 +547,7 @@ function StopButton({ environmentId, item, busy, setBusy, onDone, onError }: Car
   const target = stopTarget(item)!;
   return (
     <ActionButton
-      label={busy ? "Stopping…" : "Stop"}
+      label={busy ? "Stopping\u2026" : "Stop"}
       accessibilityLabel={`Stop ${item.title}`}
       tone="danger"
       disabled={busy}

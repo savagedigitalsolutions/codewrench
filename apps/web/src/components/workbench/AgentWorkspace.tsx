@@ -10,7 +10,7 @@ import {
 } from "@t3tools/contracts";
 import { primaryEnvironmentIdAtom } from "../../state/primaryEnvironment";
 import { projectEnvironment } from "../../state/projects";
-import { threadEnvironment } from "../../state/threads";
+import { environmentThreadShells, threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { deriveProviderInstanceEntries } from "../../providerInstances";
 import { CampaignsView } from "../campaigns/CampaignsView";
@@ -19,7 +19,7 @@ import { AgentCheckInInbox } from "./AgentCheckInInbox";
 import { AgentTeamBoard } from "./AgentTeamBoard";
 import { buildAgentBoard } from "@t3tools/client-runtime/state/agent-board";
 import { countPendingByAgent } from "@t3tools/client-runtime/operations/agent-check-ins";
-import { usePendingCheckIns } from "./useAgentCheckIns";
+import { useAllCheckIns, usePendingCheckIns } from "./useAgentCheckIns";
 import type { AgentTasksState } from "@t3tools/client-runtime/operations/agent-tasks";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
@@ -31,6 +31,7 @@ import { AgentUpdatesPanel } from "./AgentUpdatesPanel";
 import { latestBrief } from "./agentBrief.logic";
 import { useEnvironmentThread } from "../../state/threads";
 import * as Option from "effect/Option";
+import { Atom } from "effect/unstable/reactivity";
 import { AgentMakeView, type PostTarget } from "./AgentMakeView";
 import { AgentTasksView, type OpenTarget } from "./AgentTasksView";
 import {
@@ -49,6 +50,7 @@ import { TASKS_NEED_SERVER_UPDATE } from "@t3tools/client-runtime/errors";
 import { agentKickoffMessage } from "@t3tools/client-runtime/operations/agent-kickoff";
 import { selectOldTransferCopies } from "@t3tools/client-runtime/operations/agent-conversation-sync";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { useClientSettings } from "../../hooks/useSettings";
 import { useThreadActions } from "../../hooks/useThreadActions";
 import { AGENTS_CHANGED_EVENT } from "./useAgentWorkspace";
 import {
@@ -56,6 +58,7 @@ import {
   resolveRememberedConversation,
   type NewAgentConversationRequest,
 } from "./agentConversationTabs.logic";
+import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { AgentAvatar } from "./AgentAvatar";
 import { useAgentWorkspace } from "./useAgentWorkspace";
@@ -78,6 +81,7 @@ import { FirstRun } from "./agents/FirstRun";
 import { LaneSettings, TeamView } from "./agents/TeamView";
 import { DirectorElsewhereBanner } from "./agents/DirectorElsewhereBanner";
 import { AccountMeters } from "./agents/AccountMeters";
+import { NextDecision } from "./agents/NextDecision";
 import { CalmDecision } from "./agents/CalmDecision";
 import { DirectorTabs } from "./agents/DirectorTabs";
 import { SessionsView } from "./agents/SessionsView";
@@ -119,6 +123,7 @@ import {
   Sparkles,
   ToggleRight,
   Wrench,
+  ChevronDown,
 } from "lucide-react";
 import { useProjects, useServerConfigs, useThreadShells } from "../../state/entities";
 import { useUiStateStore } from "../../uiStateStore";
@@ -138,6 +143,8 @@ import {
   useWorkbenchPreferences,
   type AgentProfile,
 } from "./workbenchPreferences";
+
+const NO_TEAM_THREADS = Atom.make(new Map<ThreadId, never>());
 
 /** What the Director does, shown under its name with Director 2.0 on. */
 const DIRECTOR_ROLE = "Plans the work and hands it to your agents";
@@ -864,11 +871,24 @@ export function AgentWorkspace({ railOnly = false }: { railOnly?: boolean }) {
     if (scopeAgent) setAllChannelsBy((current) => ({ ...current, [scopeAgent.id]: value }));
   };
   const manageMenu = useRef<HTMLDetailsElement>(null);
-  // Manage is a pop-up menu on a phone; choosing from it closes it. On a desktop it stays open.
-  const closeManageOnPhone = () => {
-    if (manageMenu.current && window.matchMedia("(max-width: 700px)").matches)
+  const compactRail = useClientSettings((settings) => settings.workspaceInboxEnabled);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  // Manage is a pop-up menu on a phone and beside the workspace sidebar; choosing from it closes
+  // it. In a column of its own it stays open.
+  const closeManageMenu = () => {
+    if (manageMenu.current && (compactRail || window.matchMedia("(max-width: 700px)").matches))
       manageMenu.current.open = false;
   };
+  useEffect(() => {
+    if (!compactRail) return;
+    const closeOutside = (event: PointerEvent) => {
+      const menu = manageMenu.current;
+      if (menu?.open && event.target instanceof Node && !menu.contains(event.target))
+        menu.open = false;
+    };
+    document.addEventListener("pointerdown", closeOutside);
+    return () => document.removeEventListener("pointerdown", closeOutside);
+  }, [compactRail]);
   const [sessionQuestionId, setSessionQuestionId] = useState<string | null>(null);
   const sessionQuestion = sessionQuestionId
     ? board?.items.find((item) => item.id === sessionQuestionId && item.state === "needs_owner")
@@ -879,7 +899,7 @@ export function AgentWorkspace({ railOnly = false }: { railOnly?: boolean }) {
     setCampaignFocus(null);
     setSessionQuestionId(null);
     setAgentView(view);
-    closeManageOnPhone();
+    closeManageMenu();
   };
   const selectChannel = (id: string) => {
     setMainPicked(false);
@@ -993,6 +1013,24 @@ export function AgentWorkspace({ railOnly = false }: { railOnly?: boolean }) {
         ];
 
   const mainLabel = director2On ? "Director" : "Main";
+  // Director 2.0's other pages cover the whole team, so there the menu names an agent only while
+  // its conversation is open beside the page.
+  const peekedAgent =
+    agentPeek !== null && routedThread
+      ? agents.find((agent) => agent.id === owners.get(routedThread.threadId))
+      : undefined;
+  const pickerLabel =
+    director2On && agentView !== "conversation" && agentView !== "details"
+      ? peekedAgent
+        ? peekedAgent.id === mainAgent?.id
+          ? mainLabel
+          : agentName(peekedAgent.name)
+        : "All Agents"
+      : isMain || !selected
+        ? mainLabel
+        : agentName(selected.name);
+  const titleRepeatsPicker =
+    compactRail && agentView !== "first-run" && agentView !== "switches" ? "" : undefined;
   const showMoreCompleted = () => {
     const next = completedLimit + AGENT_TASKS_COMPLETED_PAGE;
     if (liveTasks) setHeldTasks({ key: `${workspace.environmentId}:${next}`, value: liveTasks });
@@ -1000,6 +1038,14 @@ export function AgentWorkspace({ railOnly = false }: { railOnly?: boolean }) {
   };
 
   // Director 2.0: Today, Work, Team and Computers.
+  const teamVisible = !railOnly && director2On && agentView === "team" && workspace.connected;
+  // The ordinary thread list and Tasks both omit the background planner.
+  const teamThreads = useAtomValue(
+    teamVisible && workspace.environmentId
+      ? environmentThreadShells.environmentThreadIndexAtom(workspace.environmentId)
+      : NO_TEAM_THREADS,
+  );
+  const teamReports = useAllCheckIns(workspace.environmentId, workspace.connected, teamVisible);
   const [teamAgentId, setTeamAgentId] = useState<string | null>(null);
   const [workFilter, setWorkFilter] = useState<string | null>(null);
   const companyTeam = companyIds ? agents.filter((a) => companyIds.has(a.id)) : agents;
@@ -1288,6 +1334,127 @@ export function AgentWorkspace({ railOnly = false }: { railOnly?: boolean }) {
     </>
   );
 
+  // The list of agents: a column of its own, or a menu on the bar beside the workspace sidebar.
+  const agentNav = (
+    <div data-wb-agent-nav="">
+      <p data-wb-eyebrow="">{mainLabel}</p>
+      <button
+        type="button"
+        data-wb-agent-row=""
+        data-wb-agent-main=""
+        disabled={busy || mainState.kind === "loading" || mainState.kind === "unavailable"}
+        aria-pressed={railShows(mainAgent?.id ?? null, isMain)}
+        onClick={() => {
+          setPickerOpen(false);
+          openMain();
+        }}
+      >
+        {mainAgent ? (
+          <AgentAvatar
+            agent={mainAgent}
+            size={36}
+            state={avatarStates.get(mainAgent.id) ?? "idle"}
+          />
+        ) : (
+          <Crown size={20} />
+        )}
+        <span>
+          <strong>
+            {director2On ? "Director" : mainAgent ? agentName(mainAgent.name) : mainLabel}
+          </strong>
+          <small>
+            {mainAgent
+              ? director2On
+                ? "Runs the Team for You"
+                : railStatus(mainAgent)
+              : mainState.kind === "loading"
+                ? "Loading…"
+                : mainState.kind === "unavailable"
+                  ? "Director Status Unavailable"
+                  : director2.supported
+                    ? "Choose a Director Agent"
+                    : "Update the Server to Choose a Director"}
+          </small>
+        </span>
+        {mainAgent && (countsByAgent.get(mainAgent.id)?.needs ?? 0) > 0 && (
+          <span data-wb-count="">
+            {countsByAgent.get(mainAgent.id)?.needs}
+            <span className="sr-only"> need you</span>
+          </span>
+        )}
+      </button>
+      <p data-wb-eyebrow="">{director2On ? "Agents" : "Channels"}</p>
+      <ul data-wb-channel-list="" aria-label={director2On ? "Agents" : "Channels"}>
+        {channels.map((a) => {
+          const needs = countsByAgent.get(a.id)?.needs ?? 0;
+          return (
+            <li key={a.id}>
+              <button
+                type="button"
+                data-wb-agent-row=""
+                disabled={busy}
+                aria-pressed={railShows(a.id, !isMain && a.id === selected?.id)}
+                onClick={() => {
+                  setPickerOpen(false);
+                  selectChannel(a.id);
+                }}
+              >
+                <AgentAvatar agent={a} size={32} state={avatarStates.get(a.id) ?? "idle"} />
+                <span>
+                  <strong>{agentName(a.name)}</strong>
+                  <small>{railStatus(a)}</small>
+                </span>
+                {needs > 0 && (
+                  <span data-wb-count="">
+                    {needs}
+                    <span className="sr-only"> need you</span>
+                  </span>
+                )}
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+      {!agents.length && workspace.ready && (
+        <p data-wb-rail-note="">A channel is an agent with its own instructions and workspace.</p>
+      )}
+      <button
+        type="button"
+        data-wb-new-channel=""
+        disabled={busy}
+        onClick={() => {
+          setPickerOpen(false);
+          newAgent();
+        }}
+      >
+        <Plus size={15} />
+        {director2On ? "New Agent" : "New Channel"}
+      </button>
+    </div>
+  );
+  const environmentPicker = !railOnly && environmentOptions.length > 1 && (
+    <label data-wb-agent-environment="">
+      Environment
+      <select
+        value={environmentId ?? ""}
+        disabled={busy}
+        onChange={(e) => {
+          selectAgentEnvironment(e.target.value);
+          setEditing(null);
+          setError(null);
+        }}
+      >
+        {environmentOptions.map((e) => (
+          <option key={e.environmentId} value={e.environmentId}>
+            {e.label}
+            {e.environmentId === primaryEnvironmentId ? " (This Device)" : ""}
+            {connectedIds.includes(e.environmentId) ? "" : " (Offline)"}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+
   return (
     <section
       data-wb-agents=""
@@ -1295,6 +1462,28 @@ export function AgentWorkspace({ railOnly = false }: { railOnly?: boolean }) {
       data-wb-agent-rail-only={railOnly ? "true" : undefined}
       aria-label="Agent Workspace"
     >
+      {(agentView !== "today" || editing) && (
+        <NextDecision
+          key={JSON.stringify([workspace.environmentId, company, agentView])}
+          environmentId={workspace.environmentId}
+          decisions={todayInbox.decisions}
+          loading={boardQuery.isPending || !workspace.ready}
+          unavailable={
+            !!editing ||
+            !director2On ||
+            !workspace.connected ||
+            !!workspace.error ||
+            !!boardQuery.error
+          }
+          profiles={profilesById}
+          team={companyTeam}
+          command={directorCommand}
+          agentNames={agentNames}
+          nowMs={Date.parse(nowMinute + ":00Z")}
+          onOpen={openTask}
+          onVoiceAskDone={markVoiceAskDone}
+        />
+      )}
       <aside
         data-wb-agent-rail=""
         aria-label={director2On ? "Director and agents" : "Main and channels"}
@@ -1326,116 +1515,38 @@ export function AgentWorkspace({ railOnly = false }: { railOnly?: boolean }) {
             )}
           </select>
         </label>
-        <div data-wb-agent-nav="">
-          <p data-wb-eyebrow="">{mainLabel}</p>
-          <button
-            type="button"
-            data-wb-agent-row=""
-            data-wb-agent-main=""
-            disabled={busy || mainState.kind === "loading" || mainState.kind === "unavailable"}
-            aria-pressed={railShows(mainAgent?.id ?? null, isMain)}
-            onClick={openMain}
-          >
-            {mainAgent ? (
-              <AgentAvatar
-                agent={mainAgent}
-                size={36}
-                state={avatarStates.get(mainAgent.id) ?? "idle"}
-              />
-            ) : (
-              <Crown size={20} />
-            )}
-            <span>
-              <strong>
-                {director2On ? "Director" : mainAgent ? agentName(mainAgent.name) : mainLabel}
-              </strong>
-              <small>
-                {mainAgent
-                  ? director2On
-                    ? "Runs the Team for You"
-                    : railStatus(mainAgent)
-                  : mainState.kind === "loading"
-                    ? "Loading…"
-                    : mainState.kind === "unavailable"
-                      ? "Director status unavailable"
-                      : director2.supported
-                        ? "Choose a Director Agent"
-                        : "Update the server to choose a Director"}
-              </small>
-            </span>
-            {mainAgent && (countsByAgent.get(mainAgent.id)?.needs ?? 0) > 0 && (
-              <span data-wb-count="">
-                {countsByAgent.get(mainAgent.id)?.needs}
-                <span className="sr-only"> need you</span>
-              </span>
-            )}
-          </button>
-          <p data-wb-eyebrow="">{director2On ? "Agents" : "Channels"}</p>
-          <ul data-wb-channel-list="" aria-label={director2On ? "Agents" : "Channels"}>
-            {channels.map((a) => {
-              const needs = countsByAgent.get(a.id)?.needs ?? 0;
-              return (
-                <li key={a.id}>
-                  <button
-                    type="button"
-                    data-wb-agent-row=""
-                    disabled={busy}
-                    aria-pressed={railShows(a.id, !isMain && a.id === selected?.id)}
-                    onClick={() => selectChannel(a.id)}
-                  >
-                    <AgentAvatar agent={a} size={32} state={avatarStates.get(a.id) ?? "idle"} />
-                    <span>
-                      <strong>{agentName(a.name)}</strong>
-                      <small>{railStatus(a)}</small>
-                    </span>
-                    {needs > 0 && (
-                      <span data-wb-count="">
-                        {needs}
-                        <span className="sr-only"> need you</span>
-                      </span>
-                    )}
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
-          {!agents.length && workspace.ready && (
-            <p data-wb-rail-note="">
-              A channel is an agent with its own instructions and workspace.
-            </p>
-          )}
-          <button type="button" data-wb-new-channel="" disabled={busy} onClick={newAgent}>
-            <Plus size={15} />
-            {director2On ? "New Agent" : "New Channel"}
-          </button>
-        </div>
-        {director2On && (
+        {compactRail ? (
+          <Popover open={pickerOpen} onOpenChange={setPickerOpen}>
+            <PopoverTrigger data-wb-agent-picker="">
+              <span>{pickerLabel}</span>
+              <ChevronDown size={15} aria-hidden />
+            </PopoverTrigger>
+            <PopoverPopup
+              align="start"
+              width="md"
+              padding="compact"
+              aria-label={director2On ? "Director and Agents" : "Main and Channels"}
+            >
+              <div data-wb-agents="" data-wb-agent-menu="">
+                {agentNav}
+                {environmentPicker}
+                {director2On && (
+                  <div data-wb-calm-rail-accounts="">
+                    <AccountMeters environmentId={workspace.environmentId} />
+                  </div>
+                )}
+              </div>
+            </PopoverPopup>
+          </Popover>
+        ) : (
+          agentNav
+        )}
+        {director2On && !compactRail && (
           <div data-wb-calm-rail-accounts="">
             <AccountMeters environmentId={workspace.environmentId} />
           </div>
         )}
-        {!railOnly && environmentOptions.length > 1 && (
-          <label data-wb-agent-environment="">
-            Environment
-            <select
-              value={environmentId ?? ""}
-              disabled={busy}
-              onChange={(e) => {
-                selectAgentEnvironment(e.target.value);
-                setEditing(null);
-                setError(null);
-              }}
-            >
-              {environmentOptions.map((e) => (
-                <option key={e.environmentId} value={e.environmentId}>
-                  {e.label}
-                  {e.environmentId === primaryEnvironmentId ? " (This Device)" : ""}
-                  {connectedIds.includes(e.environmentId) ? "" : " (Offline)"}
-                </option>
-              ))}
-            </select>
-          </label>
-        )}
+        {compactRail ? null : environmentPicker}
         <details
           data-wb-manage=""
           ref={manageMenu}
@@ -1456,7 +1567,7 @@ export function AgentWorkspace({ railOnly = false }: { railOnly?: boolean }) {
               data-wb-phone-only=""
               disabled={busy}
               onClick={() => {
-                closeManageOnPhone();
+                closeManageMenu();
                 newAgent();
               }}
             >
@@ -1474,10 +1585,10 @@ export function AgentWorkspace({ railOnly = false }: { railOnly?: boolean }) {
               >
                 <Settings2 size={15} />
                 {isMain
-                  ? `${mainLabel} agent settings`
+                  ? `${mainLabel} Agent Settings`
                   : director2On
-                    ? "Agent settings"
-                    : "Channel settings"}
+                    ? "Agent Settings"
+                    : "Channel Settings"}
               </button>
             )}
             {director2On && board && (
@@ -1549,7 +1660,7 @@ export function AgentWorkspace({ railOnly = false }: { railOnly?: boolean }) {
                 <button
                   type="button"
                   onClick={() => {
-                    closeManageOnPhone();
+                    closeManageMenu();
                     void setup.turnOff();
                   }}
                 >
@@ -1593,8 +1704,8 @@ export function AgentWorkspace({ railOnly = false }: { railOnly?: boolean }) {
         {workspace.error && <p role="alert">{workspace.error}</p>}
       </aside>
       {director2On ? (
-        <nav data-wb-agent-bar="" data-wb-d2-bar="" aria-label="Agent views">
-          <span data-wb-agent-bar-title="">
+        <nav data-wb-agent-bar="" data-wb-d2-bar="" aria-label="Agent Views">
+          <span data-wb-agent-bar-title="" data-wb-title-repeats={titleRepeatsPicker}>
             {agentView === "conversation" && selected && !isMain ? (
               <AgentAvatar agent={selected} size={24} />
             ) : (
@@ -1602,9 +1713,9 @@ export function AgentWorkspace({ railOnly = false }: { railOnly?: boolean }) {
             )}
             <strong>
               {agentView === "first-run"
-                ? "Set up the Director"
+                ? "Set Up the Director"
                 : agentView === "switches"
-                  ? "Director switches"
+                  ? "Director Switches"
                   : agentView === "conversation"
                     ? isMain
                       ? "Director"
@@ -1613,7 +1724,7 @@ export function AgentWorkspace({ railOnly = false }: { railOnly?: boolean }) {
                         : "Agents"
                     : "Agents"}
             </strong>
-            {board?.mode === "shadow" && <small>Suggest mode</small>}
+            {board?.mode === "shadow" && <small>Suggest Mode</small>}
           </span>
           <DirectorTabs
             view={agentView}
@@ -1635,7 +1746,7 @@ export function AgentWorkspace({ railOnly = false }: { railOnly?: boolean }) {
             </span>
           ) : (
             <>
-              <span data-wb-agent-bar-title="">
+              <span data-wb-agent-bar-title="" data-wb-title-repeats={titleRepeatsPicker}>
                 {isMain ? (
                   <Crown size={18} aria-hidden />
                 ) : (
@@ -1845,6 +1956,8 @@ export function AgentWorkspace({ railOnly = false }: { railOnly?: boolean }) {
                 <CallDirectorButton environmentId={workspace.environmentId} size="composer" />
               }
               onAddOutcome={addOutcome}
+              decisionLoading={!workspace.ready}
+              decisionUnavailable={!workspace.connected || !!workspace.error}
               focusPendingCompanyReset={focusHiddenByCompany}
               onAskDirector={askDirector}
               onFinishSetup={() => showView("first-run")}
@@ -1932,11 +2045,13 @@ export function AgentWorkspace({ railOnly = false }: { railOnly?: boolean }) {
               )}
               unusedCount={companyIds ? 0 : unusedAgents.length}
               directorAgentId={mainAgent?.id ?? null}
-              board={board}
-              statusOf={(id) => {
-                const profile = profilesById.get(id);
-                return profile ? railStatus(profile) : "";
-              }}
+              board={boardQuery.error ? null : board}
+              threads={teamThreads}
+              tasks={tasksQuery.error ? null : baseTasks}
+              counts={countsByAgent}
+              directorCallLive={directorCallLive}
+              connected={workspace.connected}
+              checkIns={teamReports.loaded && !teamReports.error ? teamReports.checkIns : null}
               openAgentId={
                 teamAgentId !== null && selected?.id === teamAgentId ? teamAgentId : null
               }

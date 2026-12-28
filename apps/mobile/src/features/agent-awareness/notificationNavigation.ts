@@ -12,8 +12,6 @@ import { sendOrQueueThreadAction } from "../../state/thread-action-outbox";
 import {
   extractAgentNotificationDeepLink,
   extractAgentNotificationRequestId,
-  extractDirectorNotificationTarget,
-  isAgentSummaryNotification,
 } from "./notificationPayload";
 import { useEffect, useLayoutEffect, useRef } from "react";
 import * as Notifications from "expo-notifications";
@@ -27,6 +25,7 @@ import {
   threadDeepLinkOnScreen,
 } from "./notificationPayload";
 import { consumeLastAgentNotificationResponse } from "./notificationResponseConsumer";
+import { setDirectorCallTap } from "../voice/directorCallTap";
 
 export function useAgentNotificationNavigation(pathname: string): void {
   const linkTo = useLinkTo();
@@ -112,18 +111,12 @@ export function useAgentNotificationNavigation(pathname: string): void {
       if (pending) return pending;
       const deepLink = extractAgentNotificationDeepLink(response);
       if (!deepLink) {
-        const directorTarget = extractDirectorNotificationTarget(response);
-        if (directorTarget) {
-          linkTo(
-            `/director?environmentId=${encodeURIComponent(directorTarget.environmentId)}&focusDecisionKey=${encodeURIComponent(directorTarget.focusDecisionKey)}&focusNonce=${Date.now()}`,
-          );
-          handledResponseIds.current.add(identifier);
-          return;
-        }
-        if (isAgentSummaryNotification(response)) {
-          linkTo("/notifications");
-          handledResponseIds.current.add(identifier);
-        }
+        routeAgentNotificationResponseOnce({
+          handledResponseIds: handledResponseIds.current,
+          response,
+          navigate: linkTo,
+          callDirector: setDirectorCallTap,
+        });
         return;
       }
       const parts = deepLink.split("/");
@@ -196,6 +189,7 @@ export function useAgentNotificationNavigation(pathname: string): void {
           handledResponseIds: handledResponseIds.current,
           response,
           navigate: linkTo,
+          callDirector: setDirectorCallTap,
         });
       })();
       inFlight.current.set(identifier, operation);

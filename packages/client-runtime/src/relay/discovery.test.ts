@@ -65,7 +65,7 @@ const makeHarness = Effect.fn("RelayDiscoveryTest.makeHarness")(function* () {
   const sessionIdentity = { accountId: "account-1" };
   const wakeups = yield* SubscriptionRef.make<{
     readonly sequence: number;
-    readonly reason: "application-active" | "credentials-changed";
+    readonly reason: ConnectionWakeups.ConnectionWakeup;
   }>({
     sequence: 0,
     reason: "application-active",
@@ -169,7 +169,7 @@ const makeHarness = Effect.fn("RelayDiscoveryTest.makeHarness")(function* () {
     networkStatus,
     secondListCall,
     statusRequests,
-    wake: (reason: "application-active" | "credentials-changed") =>
+    wake: (reason: ConnectionWakeups.ConnectionWakeup) =>
       SubscriptionRef.update(wakeups, (event) => ({
         sequence: event.sequence + 1,
         reason,
@@ -350,6 +350,106 @@ describe("RelayEnvironmentDiscovery", () => {
         expect(Option.isSome(failed.error)).toBe(true);
       }).pipe(Effect.provide(harness.layer));
     }),
+  );
+
+  it.effect("recovers failed discovery automatically on mobile foreground wakeup", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness();
+      yield* Effect.gen(function* () {
+        const discovery = yield* RelayEnvironmentDiscovery.RelayEnvironmentDiscovery;
+        const requests = yield* Ref.get(harness.statusRequests);
+        for (const environment of environments) {
+          yield* Deferred.succeed(
+            requests.get(environment.environmentId)!,
+            status(environment, "online"),
+          );
+        }
+        yield* Ref.set(
+          harness.listFailure,
+          new ManagedRelay.ManagedRelayRequestFailedError({
+            action: "list relay-managed environments",
+            cause: new Error("Relay request failed while backgrounding."),
+          }),
+        );
+        yield* discovery.refresh;
+        expect(Option.isSome((yield* SubscriptionRef.get(discovery.state)).error)).toBe(true);
+
+        yield* Ref.set(harness.listFailure, null);
+        yield* Effect.yieldNow;
+        yield* harness.wake("application-active-probe");
+
+        const recovered = yield* SubscriptionRef.changes(discovery.state).pipe(
+          Stream.filter(
+            (state) => state.environments.size === environments.length && !state.refreshing,
+          ),
+          Stream.runHead,
+          Effect.map(Option.getOrThrow),
+        );
+        expect(Option.isNone(recovered.error)).toBe(true);
+        expect(yield* Ref.get(harness.listCalls)).toBe(2);
+      }).pipe(Effect.provide(harness.layer), Effect.scoped);
+    }),
+  );
+
+  it.effect(
+    "recovers per-environment status lookup failures automatically on mobile foreground wakeup",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness();
+        yield* Effect.gen(function* () {
+          const discovery = yield* RelayEnvironmentDiscovery.RelayEnvironmentDiscovery;
+          const requests = yield* Ref.get(harness.statusRequests);
+          yield* Deferred.fail(
+            requests.get(environments[0]!.environmentId)!,
+            new ManagedRelay.ManagedRelayRequestTimeoutError({
+              activity: "Relay environment status request",
+              timeoutMs: ManagedRelay.MANAGED_RELAY_REQUEST_TIMEOUT_MS,
+              traceId: null,
+            }),
+          );
+          yield* Deferred.succeed(
+            requests.get(environments[1]!.environmentId)!,
+            status(environments[1]!, "online"),
+          );
+
+          yield* discovery.refresh;
+          const initial = yield* SubscriptionRef.get(discovery.state);
+          expect(Option.isNone(initial.error)).toBe(true);
+          expect(initial.environments.get(environments[0]!.environmentId)?.availability).toBe(
+            "error",
+          );
+          expect(initial.environments.get(environments[1]!.environmentId)?.availability).toBe(
+            "online",
+          );
+
+          const recoveredStatus = yield* Deferred.make<
+            RelayEnvironmentStatusResponse,
+            ManagedRelay.ManagedRelayClientError
+          >();
+          yield* Deferred.succeed(recoveredStatus, status(environments[0]!, "online"));
+          yield* Ref.update(harness.statusRequests, (current) => {
+            const next = new Map(current);
+            next.set(environments[0]!.environmentId, recoveredStatus);
+            return next;
+          });
+
+          yield* Effect.yieldNow;
+          yield* harness.wake("application-active-probe");
+
+          const recovered = yield* SubscriptionRef.changes(discovery.state).pipe(
+            Stream.filter(
+              (state) =>
+                !state.refreshing &&
+                state.environments.get(environments[0]!.environmentId)?.availability === "online" &&
+                state.environments.get(environments[1]!.environmentId)?.availability === "online",
+            ),
+            Stream.runHead,
+            Effect.map(Option.getOrThrow),
+          );
+          expect(Option.isNone(recovered.error)).toBe(true);
+          expect(yield* Ref.get(harness.listCalls)).toBe(2);
+        }).pipe(Effect.provide(harness.layer), Effect.scoped);
+      }),
   );
 
   it.effect("refreshes proactively when credentials change before any manual refresh", () =>
